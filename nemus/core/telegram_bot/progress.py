@@ -28,6 +28,12 @@ DRAFT_KEEPALIVE = 10.0
 #: сколько подряд сбоев keepalive терпим до отката на обычный прогресс
 DRAFT_KEEPALIVE_FAILS = 2
 
+#: сколько раз пробуем снять черновик после ответа
+DRAFT_CLEAR_ATTEMPTS = 3
+
+#: пауза между попытками снятия черновика, сек
+DRAFT_CLEAR_BACKOFF = 0.3
+
 
 class _Progress:
     """Одно редактируемое сообщение: «Думаю…», инструменты, хвост ответа."""
@@ -335,13 +341,16 @@ class _DraftProgress:
         self._clear_text()
         if self._fallback is not None:
             await self._fallback.close()
-        else:
-            # Черновик остаётся на экране, если его не снять: пустой текст
-            # убирает «Думаю…» и статус «печатает…» после ответа или сбоя.
-            try:
-                await self._send("")
-            except Exception as exc:  # noqa: BLE001
-                logger.debug(f"Telegram: черновик не снят: {exc}")
+            return
+        # Черновик остаётся на экране, если его не снять: пустой текст
+        # убирает «Думаю…» и анимацию точек после ответа. Один неудачный
+        # запрос раньше оставлял точки бегать, поэтому повторяем.
+        for attempt in range(DRAFT_CLEAR_ATTEMPTS):
+            if await self._send(""):
+                return
+            if attempt + 1 < DRAFT_CLEAR_ATTEMPTS:
+                await asyncio.sleep(DRAFT_CLEAR_BACKOFF * (attempt + 1))
+        logger.warning("Telegram: черновик не снят — точки могли остаться")
 
 
     async def fail(self, text: str, reply_markup: Any | None = None) -> None:

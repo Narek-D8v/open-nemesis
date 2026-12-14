@@ -39,6 +39,7 @@ from nemus.core.language import (
 from nemus.core.llm import LLMClient, retry_after_seconds
 from nemus.core.permissions import Decision, PermissionManager
 from nemus.core.providers import Message, ProviderError, ToolCall
+from nemus.core.telegram_format import clean_reply
 from nemus.core.telegram_voice import asks_for_voice
 from nemus.core.todo import TodoList, current_todo
 from nemus.core.tools.base import Tool, ToolResult
@@ -1993,7 +1994,7 @@ class Agent:
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"Быстрый ответ не удался, иду обычным путём: {exc}")
             return False
-        text = (response.content or "").strip()
+        text = clean_reply((response.content or "").strip())
         if not text:
             logger.warning("Быстрый ответ пуст — иду обычным путём")
             return False

@@ -269,6 +269,38 @@ def latex_to_text(text: str) -> str:
     return _tidy_math(result)
 
 
+#: мусор, который модели иногда подмешивают в русский текст: иероглифическая
+#: запятая посреди слова («зай、мёмся»), полноширинные знаки, невидимки
+_STRAY_CHARS = {
+    "\u3000": " ",
+    "\u3001": "",
+    "\u3002": "",
+    "\u30fb": "",
+    "\uff0c": "",
+    "\uff01": "",
+    "\uff1f": "",
+    "\u200b": "",
+    "\u200c": "",
+    "\u200d": "",
+    "\ufeff": "",
+}
+
+
+def clean_reply(text: str) -> str:
+    """Убирает из ответа чужие знаки и лишние пробелы.
+
+    Было: «На месте, Нар! Чем зай、мёмся?» — иероглифическая запятая внутри
+    слова. Такие знаки не бывают осмысленными в русском ответе.
+    """
+    if not text:
+        return text
+    # str.translate ждёт коды символов, а не сами символы
+    cleaned = text.translate({ord(ch): repl for ch, repl in _STRAY_CHARS.items()})
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
+    return cleaned.strip()
+
+
 def utf16_len(text: str) -> int:
     """Длина в единицах UTF-16, как считает лимиты Telegram."""
     return len((text or "").encode("utf-16-le")) // 2

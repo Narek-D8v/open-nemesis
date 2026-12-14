@@ -16,7 +16,12 @@ from typing import TYPE_CHECKING, Any, AsyncIterator
 from nemus.core.agent import AgentEvent
 from nemus.core.brainstorm import parse_choices, parse_grilling_choices
 from nemus.core.language import looks_like_skills_question
-from nemus.core.telegram_format import html_chunks, quote_excerpt, strip_html
+from nemus.core.telegram_format import (
+    clean_reply,
+    html_chunks,
+    quote_excerpt,
+    strip_html,
+)
 from nemus.core.telegram_rich import RichTextTooLong, build_rich_markdown
 from nemus.core.telegram_ux import error_rows, error_text, main_menu_rows
 from nemus.core.telegram_voice import asks_for_voice, clip_for_speech
@@ -1252,7 +1257,7 @@ class MessagingMixin:
                         )
                     return
                 if stopped:
-                    final_text = (final_text or "").strip()
+                    final_text = clean_reply((final_text or "").strip())
                     stopped_text = (
                         f"{final_text}\n\n⏹ Остановлено."
                         if final_text
@@ -1277,7 +1282,7 @@ class MessagingMixin:
                         reply_markup=self._error_keyboard(chat_id),
                     )
                     return
-                final_text = (final_text or "").strip()
+                final_text = clean_reply((final_text or "").strip())
                 if not final_text:
                     await progress.fail(
                         error_text(
