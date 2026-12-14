@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Чаты пользователей — Немуся</title>
+
+
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&subset=cyrillic&display=swap">
+<link rel="stylesheet" href="/webapp/chats.css">
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="side-head">
+      <div class="brand">
+        <div class="brand-logo">Н</div>
+        <div><b>Немуся</b><small>переписки с пользователями</small></div>
+      </div>
+      <label class="search">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input id="search" type="search" placeholder="Поиск по имени или ID  ( / )" autocomplete="off">
+      </label>
+    </div>
+    <div class="chat-list" id="chat-list"><div class="empty-list">Загружаю чаты…</div></div>
+  </aside>
+
+  <main class="chat">
+    <header class="chat-head">
+      <button class="icon-btn mobile-back" id="back" title="К списку чатов">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 5 8 12l7 7"/></svg>
+      </button>
+      <div class="avatar sm" id="head-ava">?</div>
+      <div class="head-info">
+        <div class="head-name" id="head-name">Выберите чат</div>
+        <div class="head-sub" id="head-sub">Кто-то из пользователей Немуси</div>
+      </div>
+      <div class="head-actions">
+        <button class="icon-btn" id="contexts-btn" title="Контексты диалога">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m12 3 9 5-9 5-9-5 9-5z"/><path d="m3 13 9 5 9-5M3 17l9 5 9-5"/></svg>
+        </button>
+        <button class="icon-btn" id="notes-btn" title="Заметки о пользователе (notes.md)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 3h9l4 4v14H6z"/><path d="M15 3v5h5M9 12h7M9 16h7"/></svg>
+        </button>
+        <button class="icon-btn" id="refresh-btn" title="Обновить">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 11a8 8 0 1 0-2.3 6.3"/><path d="M20 5v6h-6"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="banner view-banner" id="view-banner">
+      <div class="body" id="view-text"></div>
+      <button id="view-close" title="Вернуться к живому чату">✕</button>
+    </div>
+
+    <div class="messages" id="messages">
+      <div class="empty-chat"><div>Выберите чат слева, чтобы прочитать переписку.</div></div>
+    </div>
+
+    <div class="composer-wrap" id="composer-wrap" hidden>
+      <button class="jump" id="jump" type="button" title="К последнему сообщению" aria-label="К последнему сообщению"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+      <div class="banner" id="reply-banner">
+        <div class="body" id="reply-text"></div>
+        <button id="reply-cancel" title="Отменить">✕</button>
+      </div>
+      <div class="banner" id="edit-banner">
+        <div class="body" id="edit-text"></div>
+        <button id="edit-cancel" title="Отменить">✕</button>
+      </div>
+      <div class="composer">
+        <textarea id="input" rows="1" placeholder="Написать от имени Немуси…"></textarea>
+        <button class="send-btn" id="send" title="Отправить">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M3.4 20.4 21.8 12 3.4 3.6 3.4 10l12.4 2-12.4 2z"/></svg>
+        </button>
+      </div>
+      <div class="hint">Enter — отправить, Shift+Enter — новая строка, ↑ — изменить последнее</div>
+    </div>
+  </main>
+</div>
+
+<div class="ctx" id="ctx">
+  <div class="ctx-reacts" id="ctx-reacts"></div>
+  <button class="ctx-item" id="ctx-reply"><span>Ответить</span></button>
+  <button class="ctx-item" id="ctx-edit"><span>Редактировать</span></button>
+  <button class="ctx-item danger" id="ctx-delete"><span>Удалить</span></button>
+</div>
+
+<div class="overlay" id="lightbox"><img alt="Изображение" id="lightbox-img"></div>
+
+<div class="drawer" id="drawer">
+  <div class="drawer-head">
+    <b>Заметки о пользователе</b>
+    <button class="icon-btn" id="drawer-close">✕</button>
+  </div>
+  <textarea id="notes" spellcheck="false" placeholder="# Заметки о пользователе&#10;&#10;- имя, привычки, важные договорённости"></textarea>
+  <div class="drawer-foot">
+    <button class="btn" id="notes-cancel">Отмена</button>
+    <button class="btn primary" id="notes-save">Сохранить notes.md</button>
+  </div>
+</div>
+
+<div class="drawer" id="contexts-drawer">
+  <div class="drawer-head">
+    <b>Контексты диалога</b>
+    <button class="icon-btn" id="contexts-close">✕</button>
+  </div>
+  <div class="ctx-list" id="contexts-list"></div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script src="/webapp/chats.js" defer></script>
+</body>
+</html>

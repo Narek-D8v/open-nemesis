@@ -61,6 +61,10 @@ INTERACTIVE_TIMEOUT = 45.0
 #: общий бюджет остаётся запасным предохранителем; реальный потолок
 #: задаёт связка «4 попытки × 45 с».
 INTERACTIVE_BUDGET = TARGET_BUDGET
+#: бесплатный резерв из каталога: одна попытка и короткий таймаут. Здесь
+#: важнее быстро дойти до следующей модели, чем выжимать одну: 3.8-flash
+#: под нагрузкой может отдавать 503 и задерживать ответ на минуты.
+ROTATION_TIMEOUT = 30.0
 
 #: причина ухода в фолбэк:
 #: ``limit`` — лимиты исчерпаны (повторять на этом же провайдере бесполезно),
@@ -77,6 +81,12 @@ _LIMIT_MARKERS = (
     "quota",
     "resource exhausted",
     "usage limit",
+)
+#: бесплатная модель OpenRouter делит upstream с другими пользователями:
+#: такой 429 не лечится нашими повторами — нужен свой ключ или другая модель
+_SHARED_POOL_MARKERS = (
+    "upstream_provider_shared_pool",
+    "add your own provider key",
 )
 #: 429 — слишком много запросов (число ищем как отдельное слово,
 #: иначе «4030 токенов» совпало бы с кодом 403)
@@ -106,6 +116,11 @@ _RETRY_DELAY_FIELD = re.compile(
 )
 #: потолок паузы из подсказки провайдера, сек
 MAX_RETRY_HINT = 90.0
+#: пауза после 429 без точного срока: пять минут переждать дешевле, чем
+#: агентские 10/30/60-повторы снова и снова дёргают тот же пул
+RATE_LIMIT_COOLDOWN = 300.0
+#: потолок паузы по подсказке провайдера (суточная квота может просить ~19 ч)
+MAX_COOLDOWN = 24 * 60 * 60
 #: признаки неповторяемых ошибок: ключ, прав, модель, окно контекста
 _FATAL_MARKERS = (
     "unauthorized",
@@ -122,6 +137,10 @@ _FATAL_MARKERS = (
     "context window",
     "context length",
     "prompt is too long",
+    # Пустой ответ/стрим: повтор на той же слабой модели обычно даёт то же.
+    # Сразу уходим в fallback/следующую модель.
+    "empty response",
+    "empty stream response",
 )
 #: 401/403 — неавторизован/доступ запрещён; 402 — нет денег;
 #: 419 — протухшая сессия/запрос, повторять бессмысленно (иначе 11 попыток
@@ -272,6 +291,45 @@ def retry_after_seconds(text: str) -> float:
     return min(_retry_after_raw(text), MAX_RETRY_HINT)
 
 
+def rate_limit_cooldown(text: str) -> float:
+    """Пауза для модели после исчерпания лимита.
+
+    Суточная квота Gemini присылает ``retryDelay`` в секундах — её уважаем
+    целиком (но не дольше суток). Короткий 429 без подсказки ставит модель
+    на ``RATE_LIMIT_COOLDOWN``, чтобы повторы агента не били по тому же пулу.
+    """
+    hint = _retry_after_raw(text)
+    if hint > MAX_RETRY_HINT:
+        return min(hint, MAX_COOLDOWN)
+    return RATE_LIMIT_COOLDOWN
+
+
+def _is_rate_limit_message(text: str) -> bool:
+    """Признак лимита в тексте ошибки — для паузы между запросами."""
+    low = text.lower()
+    return bool(_LIMIT_CODE.search(low)) or any(m in low for m in _LIMIT_MARKERS)
+
+
+def _is_own_rate_limit(text: str, model: str) -> bool:
+    """Лимит относится к самой модели, а не к чужой из обёртки litellm.
+
+    ``MidStreamFallbackError`` иногда несёт текст предыдущей ошибки другой
+    модели: по нему нельзя сажать текущую модель в суточную паузу.
+    """
+    if not _is_rate_limit_message(text):
+        return False
+    low = text.lower()
+    short = model.split("/", 1)[-1].lower()
+    if short in low:
+        return True
+    others = {
+        name.lower()
+        for name in re.findall(r"gemini-[\w.]+", text)
+        if name.lower() != short
+    }
+    return not others
+
+
 def error_kind(exc: Exception) -> ErrorKind:
     """К какому типу относится ошибка провайдера.
 
@@ -287,6 +345,8 @@ def error_kind(exc: Exception) -> ErrorKind:
     name = type(exc).__name__.lower()
     text = redact_secrets(str(exc)).lower()
     if any(m in text for m in _PERMANENT_LIMIT_MARKERS):
+        return "limit"
+    if any(m in text for m in _SHARED_POOL_MARKERS):
         return "limit"
     if "ratelimit" in name or _LIMIT_CODE.search(text) or any(
         m in text for m in _LIMIT_MARKERS
@@ -357,14 +417,95 @@ _THINK_BLOCK = re.compile(
 )
 _THINK_OPEN = re.compile(rf"<\s*(?:{_THINK_NAMES})\b[^>]*>", re.IGNORECASE)
 _THINK_CLOSE = re.compile(rf"<\s*/\s*(?:{_THINK_NAMES})\s*>", re.IGNORECASE)
+_THINK_UNCLOSED = re.compile(
+    rf"<(?P<tag>{_THINK_NAMES})\b[^>]*>.*\Z", re.DOTALL | re.IGNORECASE
+)
 _TAG_TAIL = re.compile(r"<[^>]*$")
 
 
+def _coerce_text(value: Any) -> str:
+    """Приводит content от провайдера к строке.
+
+    LiteLLM обычно отдаёт str, но некоторые OpenAI-совместимые провайдеры
+    (и малые модели через них) могут вернуть список блоков/словарь.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts: list[str] = []
+        for item in value:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text")
+                if isinstance(text, dict):
+                    text = text.get("value") or text.get("content") or text.get("text")
+                if text:
+                    parts.append(str(text))
+                elif item.get("type") == "text" and item.get("content"):
+                    parts.append(str(item["content"]))
+            else:
+                text = getattr(item, "text", None)
+                if text:
+                    parts.append(str(text))
+        return "".join(parts)
+    if isinstance(value, dict):
+        text = value.get("text")
+        if isinstance(text, dict):
+            text = text.get("value") or text.get("content") or text.get("text")
+        if not text:
+            text = value.get("content") or value.get("value") or ""
+        if isinstance(text, (list, dict)):
+            return _coerce_text(text)
+        return str(text) if text else ""
+    return str(value)
+
+
 def strip_reasoning(text: str) -> str:
-    """Убирает из ответа блоки рассуждений вида ``<thinking>…</thinking>``."""
+    """Убирает из ответа блоки рассуждений вида ``<thinking>…</thinking>``.
+
+    Незакрытый блок в конце (обрыв по лимиту токенов / ошибка модели)
+    тоже отрезается — иначе он утекает в ответ пользователю.
+    """
+    text = _coerce_text(text)
     if not text:
         return ""
-    return _THINK_BLOCK.sub("", text).strip()
+    text = _THINK_BLOCK.sub("", text)
+    text = _THINK_UNCLOSED.sub("", text)
+    return text.strip()
+
+
+def _fallback_visible_reasoning(text: str) -> str:
+    """Достаёт текст из ответа, где модель оставила только рассуждения.
+
+    Простые/малые модели иногда кладут весь ответ внутрь ``<think>`` или
+    возвращают только reasoning_content без обычного content. Тогда после
+    фильтрации видимый ответ пустой. Лучше показать очищенный текст, чем
+    уйти в цикл пустых ретраев.
+    """
+    if not text:
+        return ""
+    # Сначала берём содержимое закрытых блоков рассуждений.
+    parts: list[str] = []
+    for match in re.finditer(
+        rf"<(?P<tag>{_THINK_NAMES})\b[^>]*>(.*?)</(?P=tag)\s*>",
+        text,
+        re.DOTALL | re.IGNORECASE,
+    ):
+        parts.append(match.group(2))
+    if not parts:
+        # Незакрытый блок — частый случай при обрыве по max_tokens.
+        match = re.search(
+            rf"<(?:{_THINK_NAMES})\b[^>]*>(.*)\Z", text, re.DOTALL | re.IGNORECASE
+        )
+        if match:
+            parts.append(match.group(1))
+    cleaned = strip_reasoning(" ".join(parts) if parts else text)
+    # Если это не размеченные теги, а сырой reasoning_content — просто
+    # возвращаем сам текст.
+    return cleaned.strip()
 
 
 class _ReasoningFilter:
@@ -493,6 +634,17 @@ def _is_paid_fallback(target: ChatTarget) -> bool:
     return target.provider in _PAID_PROVIDERS
 
 
+#: провайдеры, которые пробуются после штатных, если у них есть ключ.
+#: Порядок — общий для всех: ни Gemini, ни OpenRouter не получают приоритет
+#: только потому, что они "главные" в старых настройках. Локальные серверы
+#: сюда не входят: их поднимает только явная настройка/фолбэк.
+_SPARE_ORDER = ("groq", "cerebras", "nvidia_nim", "openrouter", "gemini")
+
+#: пауза для свободной модели, которая уже не ответила: без неё агент
+#: каждым шагом заново тратит время на ту же сломанную/перегруженную модель
+AUTO_FAIL_COOLDOWN = 120.0
+
+
 class LLMClient:
     """Обёртка над LiteLLM с fallback-цепочкой."""
 
@@ -501,7 +653,27 @@ class LLMClient:
         self._target = ChatTarget(
             config.llm.default_provider, config.llm.default_model
         )
+        #: последние провайдер/модель, прочитанные из config: по нему
+        #: понимаем, что настройки действительно поменялись, а не были
+        #: выставлены вручную через set_model
+        self._cfg_seen = (
+            str(config.llm.default_provider),
+            str(config.llm.default_model),
+        )
+        logger.info(
+            "LLM: старт с провайдером "
+            f"{self._target.provider} ({self._target.model})"
+        )
         self._fallbacks: list[ChatTarget] = []
+        #: модели, получившие 429/лимит: до этого времени их не дёргаем
+        self._cooldowns: dict[str, float] = {}
+        #: модели, которые вернули пустой/битый ответ: короткая пауза
+        self._bad_until: dict[str, float] = {}
+        #: здоровье модели в текущем процессе: успехи/пустые/ошибки
+        self._health: dict[str, dict[str, float]] = {}
+        #: последний автоматический переход на бесплатную модель:
+        #: (с какой модели, на какую); агент показывает это в чате
+        self.last_switch: tuple[str, str] | None = None
         #: последнее предупреждение о недоступном провайдере — не повторяем его
         #: на каждом запросе, иначе журнал превращается в спам
         self._unavailable: dict[str, str] = {}
@@ -526,6 +698,97 @@ class LLMClient:
 
     def set_model(self, provider: str, model: str) -> None:
         self._target = ChatTarget(provider, model)
+        # смена модели/ключа — пользователь явно решил попробовать снова
+        self._cooldowns.pop(model, None)
+
+    def _default_model_for(self, provider: str) -> str:
+        """Лучшая известная модель провайдера: бесплатная и с инструментами."""
+        from nemus.core.providers.models import static_models
+
+        for name, is_free in static_models(provider):
+            if is_free:
+                return name
+        models = static_models(provider)
+        return models[0][0] if models else ""
+
+    def _model_for_provider(self, provider: str, model: str) -> str:
+        """Модель, соответствующая выбранному провайдеру.
+
+        ``llm.default_provider`` и ``llm.default_model`` — два отдельных поля,
+        а имя модели уже содержит префикс провайдера. Если человек переключил
+        провайдера в настройках, префикс остаётся от прежнего — и запрос уходит
+        не туда. В этом случае берём модель нового провайдера.
+        """
+        from nemus.core.providers.registry import PROVIDER_SPECS
+
+        name = (model or "").strip()
+        if not name:
+            return self._default_model_for(provider)
+        if name.startswith(f"{provider}/"):
+            return name
+        foreign = next(
+            (other for other in PROVIDER_SPECS if name.startswith(f"{other}/")),
+            "",
+        )
+        if foreign:
+            replacement = self._default_model_for(provider)
+            if replacement:
+                logger.warning(
+                    f"LLM: модель {name} принадлежит провайдеру {foreign}, а "
+                    f"выбран {provider} — беру {replacement}"
+                )
+                return replacement
+            return name
+        # имя без префикса — это модель выбранного провайдера
+        return f"{provider}/{name}"
+
+    def _sync_target(self) -> None:
+        """Подхватывает провайдера и модель из config.yaml без перезапуска.
+
+        Панель и веб-настройки пишут в тот же файл, а клиент живёт долго:
+        без этой синхронизации бот продолжал ходить в старую модель, хотя
+        в настройках уже выбран другой провайдер.
+        """
+        llm_cfg = self.config.llm
+        provider = str(
+            getattr(llm_cfg, "default_provider", "") or self._target.provider
+        )
+        model = str(
+            getattr(llm_cfg, "default_model", "") or self._target.model
+        )
+        if (provider, model) == self._cfg_seen:
+            return  # в настройках ничего нового
+        self._cfg_seen = (provider, model)
+        resolved = self._model_for_provider(provider, model)
+        if (provider, resolved) != (self._target.provider, self._target.model):
+            logger.info(
+                f"LLM: настройки изменились — работаю через {provider} "
+                f"({resolved})"
+            )
+            self._target = ChatTarget(provider, resolved)
+            self._cooldowns.pop(resolved, None)
+
+    def _provider_order(self) -> list[str]:
+        """Провайдеры для фолбэка: выбранный, резервы из настроек, остальные.
+
+        Штатные провайдеры берутся всегда (ключ может прийти из переменной
+        окружения), а остальные — только если в настройках есть ключ. Groq
+        и Cerebras в этом списке равны Gemini и OpenRouter, без отдельного
+        приоритета.
+        """
+        order: list[str] = []
+
+        def add(name: str) -> None:
+            if name and name not in order and name not in _PAID_PROVIDERS:
+                order.append(name)
+
+        add(self._target.provider)
+        for item in self._fallbacks:
+            add(item.provider)
+        for name in _SPARE_ORDER:
+            if self._provider_has_key(name):
+                add(name)
+        return order
 
     def close(self) -> None:
         """Гасит локальный сервер llama.cpp, если он запускался нами."""
@@ -545,12 +808,192 @@ class LLMClient:
         self._unavailable[target.model] = message
         logger.warning(f"Провайдер {target.model} не готов: {message}")
 
+    def _rotation_limit(self) -> int:
+        """Сколько бесплатных моделей максимум пробовать за запрос."""
+        if not getattr(self.config.llm, "auto_free_fallback", True):
+            return 0
+        try:
+            return max(0, int(getattr(self.config.llm, "auto_free_limit", 3)))
+        except (TypeError, ValueError):
+            return 3
+
+    def _health_of(self, model: str) -> dict[str, float]:
+        return self._health.setdefault(
+            model, {"ok": 0.0, "empty": 0.0, "error": 0.0, "latency": 0.0}
+        )
+
+    def _mark_success(self, model: str, started: float) -> None:
+        h = self._health_of(model)
+        h["ok"] += 1
+        h["latency"] = max(0.0, time.monotonic() - started)
+        self._bad_until.pop(model, None)
+        self._unavailable.pop(model, None)
+
+    def _mark_failure(self, model: str, kind: ErrorKind, message: str = "") -> None:
+        h = self._health_of(model)
+        h["error"] += 1
+        low = (message or "").lower()
+        # Пустой/битый ответ: короткая пауза, чтобы не крутить ту же слабую
+        # модель в цикле; но не длинная квотная пауза.
+        if "empty" in low or "пуст" in low:
+            h["empty"] += 1
+            self._bad_until[model] = time.monotonic() + 90.0
+
+    def _score_target(self, target: ChatTarget, *, has_tools: bool) -> tuple[float, float, str]:
+        h = self._health_of(target.model)
+        score = 0.0
+        if target.provider == self._target.provider:
+            score += 1.5
+        if has_tools and target.provider in ("groq", "cerebras", "nvidia_nim", "openrouter", "gemini", "openai", "anthropic"):
+            score += 0.5
+        # Предпочитаем модели, которые уже давали нормальный ответ.
+        score += min(h.get("ok", 0.0), 5.0) * 0.4
+        score -= min(h.get("empty", 0.0), 5.0) * 1.5
+        score -= min(h.get("error", 0.0), 5.0) * 0.4
+        # Меньше латентность — лучше для интерактива.
+        latency = float(h.get("latency", 0.0) or 0.0)
+        if latency > 0:
+            score -= min(latency, 30.0) / 30.0
+        # Явный configured fallback чуть приоритетнее случайной ротации.
+        return (-score, latency, target.model)
+
+    def _rotation_targets(
+        self, tried: set[str], limit: int
+    ) -> list[ChatTarget]:
+        """Новейшие бесплатные модели провайдеров как резерв после лимита.
+
+        Провайдеры перебираются в порядке настроек: текущий, резервы, затем
+        остальные с ключом (Groq, Cerebras и т.д.). Платные (OpenAI/Anthropic)
+        не берутся никогда, а модели без поддержки инструментов отсеивает
+        каталог.
+        """
+        from nemus.core.providers.models import rotation_candidates
+
+        found: list[ChatTarget] = []
+        for provider in self._provider_order():
+            if len(found) >= limit:
+                break
+            try:
+                names = rotation_candidates(
+                    provider,
+                    self.config,
+                    exclude=set(tried),
+                    limit=limit - len(found),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"Ротация: каталог {provider} недоступен: {exc}")
+                continue
+            for name in names:
+                if len(found) >= limit:
+                    break
+                target = ChatTarget(provider, name)
+                if target.model in tried:
+                    continue
+                until = self._cooldowns.get(target.model, 0.0)
+                if until > time.monotonic():
+                    continue
+                found.append(target)
+                tried.add(target.model)
+        return found
+
+    def _provider_has_key(self, provider: str) -> bool:
+        """Можно ли вообще обращаться к провайдеру: есть ключ в настройках."""
+        if provider in ("ollama", "llama_cpp"):
+            return True
+        try:
+            pc = self.config.llm.providers.get(provider)
+            return bool(pc and str(pc.api_key or "").strip())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _spare_targets(self, tried: set[str], limit: int) -> list[ChatTarget]:
+        """Запасные модели провайдеров с ключом — последняя линия обороны.
+
+        ``rotation_candidates`` отдаёт только модели, помеченные бесплатными,
+        а у Groq и Cerebras бесплатный tier есть у моделей из статического
+        списка. Без этого 503 у Gemini обрывал задачу, хотя ключ Groq в
+        настройках есть и он жив.
+        """
+        from nemus.core.providers.models import STATIC_MODELS
+
+        # Сначала провайдеры, которые в этом запросе ещё не пробовали:
+        # если у Gemini 503 на всех моделях, толку от ещё одной его модели
+        # нет, а живой Groq как раз ждёт своей очереди.
+        attempted = {name.split("/", 1)[0] for name in tried}
+        providers = self._provider_order()
+        providers = [p for p in providers if p not in attempted] + [
+            p for p in providers if p in attempted
+        ]
+
+        found: list[ChatTarget] = []
+        now = time.monotonic()
+        for provider in providers:
+            if len(found) >= limit:
+                break
+            if not self._provider_has_key(provider):
+                continue
+            names = [name for name, _free in STATIC_MODELS.get(provider, [])]
+            if provider == "gemini":
+                names = [
+                    name
+                    for name in names
+                    if name.split("/", 1)[-1].startswith("gemini")
+                ]
+            for name in names:
+                if len(found) >= limit:
+                    break
+                if name in tried:
+                    continue
+                until = max(
+                    float(self._cooldowns.get(name, 0.0) or 0.0),
+                    float(self._bad_until.get(name, 0.0) or 0.0),
+                )
+                if until > now:
+                    continue
+                found.append(ChatTarget(provider, name))
+                tried.add(name)
+        return found
+
     def _targets(self) -> list[ChatTarget]:
         seen: list[ChatTarget] = []
         for t in [self._target, *self._fallbacks]:
             if t not in seen:
                 seen.append(t)
         return seen
+
+    def _active_targets(
+        self, targets: list[ChatTarget]
+    ) -> tuple[list[ChatTarget], list[str]]:
+        """Отсечь модели, которые уже получили 429/пустые ответы и в паузе."""
+        if not self._cooldowns and not self._bad_until:
+            return targets, []
+        now = time.monotonic()
+        active: list[ChatTarget] = []
+        paused: list[str] = []
+        for target in targets:
+            until = max(
+                float(self._cooldowns.get(target.model, 0.0) or 0.0),
+                float(self._bad_until.get(target.model, 0.0) or 0.0),
+            )
+            if until > now:
+                reason = "лимита" if self._cooldowns.get(target.model, 0.0) > now else "нестабильных ответов"
+                paused.append(
+                    f"{target.model}: пауза после {reason} ещё {int(until - now)} с"
+                )
+            else:
+                active.append(target)
+        return active, paused
+
+    @staticmethod
+    def _paused_error(paused: list[str]) -> ProviderError:
+        """Все модели в паузе — отвечаем сразу, без агентских ретраев."""
+        return ProviderError(
+            "Все провайдеры на паузе после лимита:\n" + "\n".join(paused),
+            retryable=False,
+        )
+
+    def _pause_rate_limited(self, target: ChatTarget, message: str) -> None:
+        self._cooldowns[target.model] = time.monotonic() + rate_limit_cooldown(message)
 
     def _build_kwargs(self, target: ChatTarget, tools: list[dict] | None) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
@@ -568,13 +1011,18 @@ class LLMClient:
         # Gemini 3+ по умолчанию «думает» на полную и съедает max_tokens даже
         # на односложный ответ. Просим экономный режим: это в разы меньше
         # выходных токенов и расход лимитов.
-        if _is_gemini_3_plus(target.model):
+        # Экономный режим нужен и gpt-oss: по умолчанию он рассуждает
+        # дольше и тратит выходные токены на каждый шаг задачи.
+        if _is_gemini_3_plus(target.model) or "gpt-oss" in target.model.lower():
             effort = getattr(self.config.llm, "reasoning_effort", "")
             if effort:
                 kwargs["reasoning_effort"] = effort
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
+        # LiteLLM уберёт неподдерживаемые параметры/tools для конкретной модели,
+        # а не упадёт. Это важно для простых/локальных/OpenAI-совместимых моделей.
+        kwargs.setdefault("drop_params", True)
         return kwargs
 
     @staticmethod
@@ -603,6 +1051,7 @@ class LLMClient:
         на всю цепочку, если выбранная модель не ответила.
         """
         litellm = _import_litellm()
+        self._sync_target()
 
         payload = self._messages_payload(messages)
         failures: dict[str, str] = {}
@@ -619,8 +1068,58 @@ class LLMClient:
             ]
         if not fallback:
             targets = targets[:1]
+        targets, paused = self._active_targets(targets)
+        self.last_switch = None
+        rotation_budget = self._rotation_limit() if fallback else 0
+        auto_models: set[str] = set()
+        if not targets and paused and rotation_budget > 0:
+            # Все штатные модели в паузе — это ещё не повод сдаваться:
+            # бесплатные резервы из каталога в паузе не были.
+            rotation = self._rotation_targets(set(), rotation_budget)
+            if rotation:
+                targets = rotation
+                auto_models.update(item.model for item in rotation)
+                rotation_budget -= len(rotation)
+                logger.info(
+                    "Все штатные модели в паузе — пробую бесплатные: "
+                    + ", ".join(item.model for item in rotation)
+                )
+        if not targets:
+            raise self._paused_error(paused)
 
-        for target in targets:
+        # Умный порядок: сначала основной/самый здоровый, потом остальные.
+        has_tools = bool(tools)
+        if len(targets) > 1:
+            head, tail = targets[:1], targets[1:]
+            tail.sort(key=lambda t: self._score_target(t, has_tools=has_tools))
+            targets = head + tail
+
+        tried = {item.model for item in targets}
+        index = 0
+        spares_tried = False
+        while True:
+            if index >= len(targets):
+                # Штатные модели кончились не по лимиту (503, перегрузка,
+                # таймауты). Это не повод сдаваться: пробуем ключей у
+                # запасных провайдеров — Groq, Cerebras и т.д.
+                if spares_tried or rotation_budget <= 0:
+                    break
+                spares_tried = True
+                added = self._spare_targets(tried, rotation_budget)
+                if not added:
+                    break
+                auto_models.update(item.model for item in added)
+                targets.extend(added)
+                rotation_budget -= len(added)
+                logger.info(
+                    "Штатные модели не ответили — пробую запасные: "
+                    + ", ".join(item.model for item in added)
+                )
+                continue
+            target = targets[index]
+            index += 1
+            rate_limited = False
+            last_message = ""
             try:
                 self._prepare_target(target)
                 kwargs = self._build_kwargs(target, tools)
@@ -634,8 +1133,13 @@ class LLMClient:
             _strip_sampling(target.model, kwargs)
             local = target.provider == "llama_cpp"
             if not local and "timeout" not in overrides:
-                current = float(kwargs.get("timeout") or INTERACTIVE_TIMEOUT)
-                kwargs["timeout"] = min(current, INTERACTIVE_TIMEOUT)
+                timeout_cap = (
+                    ROTATION_TIMEOUT
+                    if target.model in auto_models
+                    else INTERACTIVE_TIMEOUT
+                )
+                current = float(kwargs.get("timeout") or timeout_cap)
+                kwargs["timeout"] = min(current, timeout_cap)
             max_attempts = max(
                 1,
                 int(
@@ -646,11 +1150,15 @@ class LLMClient:
             total_budget = float(
                 budget or (TARGET_BUDGET if local else INTERACTIVE_BUDGET)
             )
+            if target.model in auto_models:
+                max_attempts = 1
+                total_budget = min(total_budget, ROTATION_TIMEOUT)
             deadline = time.monotonic() + total_budget
             for attempt in range(1, max_attempts + 1):
                 logger.debug(
                     f"LLM → {target.model} (попытка {attempt}/{max_attempts})"
                 )
+                started = time.monotonic()
                 try:
                     resp = litellm.completion(messages=payload, **kwargs)
                     parsed = self._parse_response(resp)
@@ -662,6 +1170,10 @@ class LLMClient:
                             f"{usage.get('completion_tokens', '?')}, всего "
                             f"{usage.get('total_tokens')} токенов"
                         )
+                    if not (parsed.content or "").strip() and not parsed.tool_calls:
+                        # Пустой ответ: не крутим ту же модель, быстрее уходим в fallback.
+                        raise ProviderError("empty response", retryable=False)
+                    self._mark_success(target.model, started)
                     return parsed
                 except Exception as exc:  # noqa: BLE001
                     message = redact_secrets(str(exc))
@@ -669,8 +1181,12 @@ class LLMClient:
                         f"{target.model}: {message[:600]} "
                         f"(попытка {attempt}/{max_attempts})"
                     )
+                    last_message = message
+                    if _is_own_rate_limit(message, target.model):
+                        rate_limited = True
                     kind = error_kind(exc)
                     kinds.append(kind)
+                    self._mark_failure(target.model, kind, message)
                     logger.warning(
                         f"Провайдер {target.model}, попытка "
                         f"{attempt}/{max_attempts} ({kind}): {message}"
@@ -687,6 +1203,28 @@ class LLMClient:
                     if delay is None:
                         break
                     time.sleep(delay)
+
+            if rate_limited:
+                self._pause_rate_limited(target, last_message)
+                # Лимит — повод попробовать новые бесплатные модели, а не
+                # сдаваться: качество держим новыми версиями и tool-calling.
+                if rotation_budget > 0:
+                    added = self._rotation_targets(tried, rotation_budget)
+                    if added:
+                        auto_models.update(item.model for item in added)
+                        targets.extend(added)
+                        rotation_budget -= len(added)
+                        logger.info(
+                            "Лимит у модели — добавляю бесплатные резервы: "
+                            + ", ".join(item.model for item in added)
+                        )
+            elif target.model in auto_models:
+                # Свободная модель не ответила и не по лимиту (таймаут,
+                # 5xx, пустой ответ). Не тащим её снова каждый шаг задачи:
+                # иначе агент тратит на неё время на каждом инструменте.
+                self._cooldowns[target.model] = (
+                    time.monotonic() + AUTO_FAIL_COOLDOWN
+                )
 
         raise ProviderError(
             "Все провайдеры недоступны:\n" + "\n".join(failures.values()),
@@ -712,12 +1250,62 @@ class LLMClient:
         медленной попытке не следует съедать все повторы.
         """
         litellm = _import_litellm()
+        self._sync_target()
 
         payload = self._messages_payload(messages)
         failures: dict[str, str] = {}
         kinds: list[ErrorKind] = []
+        targets, paused = self._active_targets(self._targets())
+        self.last_switch = None
+        rotation_budget = self._rotation_limit()
+        auto_models: set[str] = set()
+        if not targets and paused and rotation_budget > 0:
+            # Все штатные модели в паузе — пробуем бесплатные резервы,
+            # иначе задача умирает, хотя свежие модели ещё доступны.
+            rotation = self._rotation_targets(set(), rotation_budget)
+            if rotation:
+                targets = rotation
+                auto_models.update(item.model for item in rotation)
+                rotation_budget -= len(rotation)
+                logger.info(
+                    "Все штатные модели в паузе — пробую бесплатные: "
+                    + ", ".join(item.model for item in rotation)
+                )
+        if not targets:
+            raise self._paused_error(paused)
 
-        for target in self._targets():
+        has_tools = bool(tools)
+        if len(targets) > 1:
+            head, tail = targets[:1], targets[1:]
+            tail.sort(key=lambda t: self._score_target(t, has_tools=has_tools))
+            targets = head + tail
+
+        tried = {item.model for item in targets}
+        index = 0
+        spares_tried = False
+        while True:
+            if index >= len(targets):
+                # Штатные модели кончились не по лимиту (503, перегрузка,
+                # таймауты). Это не повод сдаваться: пробуем ключей у
+                # запасных провайдеров — Groq, Cerebras и т.д.
+                if spares_tried or rotation_budget <= 0:
+                    break
+                spares_tried = True
+                added = self._spare_targets(tried, rotation_budget)
+                if not added:
+                    break
+                auto_models.update(item.model for item in added)
+                targets.extend(added)
+                rotation_budget -= len(added)
+                logger.info(
+                    "Штатные модели не ответили — пробую запасные: "
+                    + ", ".join(item.model for item in added)
+                )
+                continue
+            target = targets[index]
+            index += 1
+            rate_limited = False
+            last_message = ""
             try:
                 self._prepare_target(target)
                 kwargs = self._build_kwargs(target, tools)
@@ -731,8 +1319,13 @@ class LLMClient:
             kwargs["stream"] = True
             local = target.provider == "llama_cpp"
             if not local and "timeout" not in overrides:
-                current = float(kwargs.get("timeout") or INTERACTIVE_TIMEOUT)
-                kwargs["timeout"] = min(current, INTERACTIVE_TIMEOUT)
+                timeout_cap = (
+                    ROTATION_TIMEOUT
+                    if target.model in auto_models
+                    else INTERACTIVE_TIMEOUT
+                )
+                current = float(kwargs.get("timeout") or timeout_cap)
+                kwargs["timeout"] = min(current, timeout_cap)
             # просим провайдера прислать расход токенов последним чанком —
             # без этого в логе не видно, сколько съел каждый запрос
             if target.provider in ("gemini", "openai"):
@@ -740,9 +1333,13 @@ class LLMClient:
             _strip_sampling(target.model, kwargs)
             max_attempts = MAX_ATTEMPTS if local else INTERACTIVE_ATTEMPTS
             total_budget = TARGET_BUDGET if local else INTERACTIVE_BUDGET
+            if target.model in auto_models:
+                max_attempts = 1
+                total_budget = min(total_budget, ROTATION_TIMEOUT)
             deadline = time.monotonic() + total_budget
 
             for attempt in range(1, max_attempts + 1):
+                started = time.monotonic()
                 try:
                     logger.debug(
                         f"LLM (stream) → {target.model} "
@@ -755,8 +1352,12 @@ class LLMClient:
                         f"{target.model}: {message[:600]} "
                         f"(попытка {attempt}/{max_attempts})"
                     )
+                    last_message = message
+                    if _is_own_rate_limit(message, target.model):
+                        rate_limited = True
                     kind = error_kind(exc)
                     kinds.append(kind)
+                    self._mark_failure(target.model, kind, message)
                     logger.warning(
                         f"Стрим {target.model}, попытка {attempt}/{max_attempts} "
                         f"({kind}): {message}"
@@ -776,6 +1377,7 @@ class LLMClient:
                     continue
 
                 emitted = False
+                saw_tool_call = False
                 try:
                     for event in self._iter_stream(stream, target.model):
                         # «мысли» модели можно не сбрасывать, а вот видимый
@@ -783,7 +1385,15 @@ class LLMClient:
                         # пользователь увидит черновик дважды
                         if event.kind == "content":
                             emitted = True
+                        if event.kind == "final" and event.response and event.response.tool_calls:
+                            saw_tool_call = True
                         yield event
+                    if not emitted and not saw_tool_call:
+                        # Пустой стрим: не крутим ту же модель, быстрее уходим в fallback.
+                        raise ProviderError("empty stream response", retryable=False)
+                    self._mark_success(target.model, started)
+                    if target.model in auto_models:
+                        self.last_switch = (self._target.model, target.model)
                     return
                 except Exception as exc:  # noqa: BLE001
                     # Ошибка уже открытого стрима. Если пользователь успел
@@ -795,6 +1405,9 @@ class LLMClient:
                     failures[target.model] = (
                         f"{message[:600]} (попытка {attempt}/{max_attempts})"
                     )
+                    last_message = message
+                    if _is_own_rate_limit(message, target.model):
+                        rate_limited = True
                     if emitted:
                         logger.info(
                             f"{target.model}: после частичного ответа сбрасываю "
@@ -804,6 +1417,7 @@ class LLMClient:
                         emitted = False
                     kind = error_kind(exc)
                     kinds.append(kind)
+                    self._mark_failure(target.model, kind, message)
                     delay = next_delay(
                         kind,
                         attempt,
@@ -816,6 +1430,28 @@ class LLMClient:
                     if delay is None:
                         break
                     time.sleep(delay)
+
+            if rate_limited:
+                self._pause_rate_limited(target, last_message)
+                # Лимит — повод попробовать новые бесплатные модели, а не
+                # сдаваться: качество держим новыми версиями и tool-calling.
+                if rotation_budget > 0:
+                    added = self._rotation_targets(tried, rotation_budget)
+                    if added:
+                        auto_models.update(item.model for item in added)
+                        targets.extend(added)
+                        rotation_budget -= len(added)
+                        logger.info(
+                            "Лимит у модели — добавляю бесплатные резервы: "
+                            + ", ".join(item.model for item in added)
+                        )
+            elif target.model in auto_models:
+                # Свободная модель не ответила и не по лимиту (таймаут,
+                # 5xx, пустой ответ). Не тащим её снова каждый шаг задачи:
+                # иначе агент тратит на неё время на каждом инструменте.
+                self._cooldowns[target.model] = (
+                    time.monotonic() + AUTO_FAIL_COOLDOWN
+                )
 
         raise ProviderError(
             "Все провайдеры недоступны:\n" + "\n".join(failures.values()),
@@ -831,6 +1467,7 @@ class LLMClient:
         """
         accumulator = _ToolCallAccumulator()
         content_parts: list[str] = []
+        reasoning_parts: list[str] = []
         finish_reason = "stop"
         reasoning = _ReasoningFilter()
         usage: dict[str, Any] = {}
@@ -849,13 +1486,21 @@ class LLMClient:
             delta = choice.delta
             if choice.finish_reason:
                 finish_reason = choice.finish_reason
-            content = getattr(delta, "content", None)
-            if self._is_reasoning_delta(delta):
-                # дельты рассуждений: текст лежит в reasoning_content/reasoning
-                thought_text = content or getattr(delta, "reasoning_content", None)
-                thought_text = thought_text or getattr(delta, "reasoning", None)
-                if thought_text:
-                    yield StreamEvent(kind="thought", text=thought_text)
+            content = _coerce_text(getattr(delta, "content", None))
+            # Reasoning может приходить отдельным полем, а может быть
+            # размечен тегами <think> внутри обычного content.
+            explicit_reasoning = _coerce_text(
+                getattr(delta, "reasoning_content", None)
+                or getattr(delta, "reasoning", None)
+            )
+            if explicit_reasoning:
+                reasoning_parts.append(explicit_reasoning)
+                yield StreamEvent(kind="thought", text=explicit_reasoning)
+            if self._is_reasoning_delta(delta) and content and not explicit_reasoning:
+                # Некоторые провайдеры кладут мысль в content, но помечают
+                # дельту как reasoning — не теряем и не показываем как ответ.
+                reasoning_parts.append(content)
+                yield StreamEvent(kind="thought", text=content)
                 content = None
             if content:
                 content_parts.append(content)
@@ -864,6 +1509,7 @@ class LLMClient:
                     yield StreamEvent(kind="content", text=visible)
                 hidden = reasoning.take_hidden()
                 if hidden:
+                    reasoning_parts.append(hidden)
                     yield StreamEvent(kind="thought", text=hidden)
             tool_deltas = getattr(delta, "tool_calls", None)
             if tool_deltas:
@@ -874,11 +1520,29 @@ class LLMClient:
             yield StreamEvent(kind="content", text=tail)
         hidden = reasoning.take_hidden()
         if hidden:
+            reasoning_parts.append(hidden)
             yield StreamEvent(kind="thought", text=hidden)
 
+        raw_content = "".join(content_parts)
+        content = strip_reasoning(raw_content)
+        tool_calls = accumulator.result()
+        # Некоторые модели (особенно small/reasoning) кладут весь ответ в
+        # reasoning/think и оставляют content пустым. Не теряем ответ.
+        if not content and not tool_calls:
+            fallback = _fallback_visible_reasoning(
+                "".join(reasoning_parts) or raw_content
+            )
+            if fallback:
+                logger.debug(
+                    f"{model}: пустой content, использован текст из reasoning"
+                )
+                content = fallback
+                # Чтобы ответ был виден не только в final, но и в потоковом UI.
+                yield StreamEvent(kind="content", text=content)
+
         response = LLMResponse(
-            content=strip_reasoning("".join(content_parts)),
-            tool_calls=accumulator.result(),
+            content=content,
+            tool_calls=tool_calls,
             finish_reason=finish_reason,
             model=model,
             usage=usage,
@@ -913,8 +1577,19 @@ class LLMClient:
                 "total_tokens": getattr(resp.usage, "total_tokens", 0),
             }
 
+        raw_content = _coerce_text(getattr(msg, "content", "") or "")
+        content = strip_reasoning(raw_content)
+        if not content and not tool_calls:
+            thought = _coerce_text(
+                getattr(msg, "reasoning_content", None)
+                or getattr(msg, "reasoning", None)
+                or ""
+            )
+            fallback = _fallback_visible_reasoning(thought or raw_content)
+            if fallback:
+                content = fallback
         return LLMResponse(
-            content=strip_reasoning(getattr(msg, "content", "") or ""),
+            content=content,
             tool_calls=tool_calls,
             finish_reason=choice.finish_reason or "stop",
             model=getattr(resp, "model", ""),

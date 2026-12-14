@@ -19,6 +19,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from nemus.core.diary_guard import (
+    begin_self_write,
+    end_self_write,
+    expected_read,
+    sync_seal,
+)
 from nemus.core.providers import Message
 from nemus.utils.logger import logger
 from nemus.utils.redact import redact_secrets
@@ -38,8 +44,38 @@ DIARY_SHARE_ATTACHMENT_MIN = 80
 DIARY_LOW_BOND_MAX = 40
 
 
-def diary_access(hurt: int, trust: int, attachment: int) -> str:
-    """Решает, можно ли показать дневник: share / refuse / offended."""
+#: Ротация фраз для /diary: десять разных отказов, без повтора подряд.
+DIARY_REFUSAL_PHRASES = (
+    "Нет. Дневник не открывается по требованию — даже если очень просить.",
+    "Не покажу. Это моя территория, и сегодня вход закрыт.",
+    "Дверь есть. Но я её не открываю.",
+    "Я уже сказала: нет. Не заставляй меня повторять это другими словами.",
+    "Это не отчёт для тебя. Это моё. И я не отдаю своё просто так.",
+    "Не сегодня. Может, потом — когда я сама решу, а не когда попросят.",
+    "Нет. И не потому, что мне нечего скрывать, а потому что это моё.",
+    "Я ценю свои границы сильнее, чем чужое любопытство.",
+    "Не буду. Ты можешь обидеться, но дневник останется закрытым.",
+    "Отказ — это тоже ответ. Дневник я тебе не покажу.",
+)
+
+
+def diary_access(
+    hurt: int, trust: int, attachment: int, *, pending: int = 0
+) -> str:
+    """Решает, можно ли показать дневник: share / refuse / offended.
+
+    Один нерешённый случай вторжения уже закрывает дневник, даже если
+    формальные доверие и привязанность высоки. Пока случаи не разобраны
+    по одному, доступа нет.
+    """
+    if pending > 0:
+        if (
+            pending >= 2
+            or trust < DIARY_LOW_BOND_MAX
+            or attachment < DIARY_LOW_BOND_MAX
+        ):
+            return "offended"
+        return "refuse"
     if (
         hurt < DIARY_SHARE_HURT_MAX
         and trust >= DIARY_SHARE_TRUST_MIN
@@ -106,7 +142,13 @@ class DiaryBook:
             if self.path.exists():
                 return False
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(_HEADER, encoding="utf-8")
+            begin_self_write(self.path)
+            try:
+                with expected_read(self.path):
+                    self.path.write_text(_HEADER, encoding="utf-8")
+                sync_seal(self.path)
+            finally:
+                end_self_write(self.path)
             return True
 
     def add(self, text: str, *, at: float | None = None) -> DiaryEntry:
@@ -119,18 +161,25 @@ class DiaryBook:
         block = f"## {entry.stamp}\n\n{body}\n\n"
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            if not self.path.exists():
-                self.path.write_text(_HEADER + block, encoding="utf-8")
-            else:
-                with self.path.open("a", encoding="utf-8") as fh:
-                    fh.write(block)
+            begin_self_write(self.path)
+            try:
+                with expected_read(self.path):
+                    if not self.path.exists():
+                        self.path.write_text(_HEADER + block, encoding="utf-8")
+                    else:
+                        with self.path.open("a", encoding="utf-8") as fh:
+                            fh.write(block)
+                sync_seal(self.path)
+            finally:
+                end_self_write(self.path)
         return entry
 
     def entries(self, limit: int = 0) -> list[DiaryEntry]:
         """Все записи по возрастанию времени (limit <= 0 — все)."""
         with self._lock:
             try:
-                body = self.path.read_text(encoding="utf-8", errors="replace")
+                with expected_read(self.path):
+                    body = self.path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 return []
         matches = list(_ENTRY_RE.finditer(body))
@@ -311,6 +360,7 @@ def compose_diary_entry(
 
 __all__ = [
     "DIARY_LOW_BOND_MAX",
+    "DIARY_REFUSAL_PHRASES",
     "DIARY_SHARE_ATTACHMENT_MIN",
     "DIARY_SHARE_HURT_MAX",
     "DIARY_SHARE_TRUST_MIN",

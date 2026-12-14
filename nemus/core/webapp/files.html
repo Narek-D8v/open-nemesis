@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Файлы — Немуся</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&subset=cyrillic&display=swap">
+<link rel="stylesheet" href="/webapp/files.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <div class="brand-logo">Н</div>
+    <div><b>Файлы</b><small>без Telegram и его лимитов</small></div>
+  </div>
+  <div class="top-right">
+    <span class="disk" id="disk">—</span>
+    <button class="ghost" id="refresh" type="button" title="Обновить список">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 6v5h-5M4 18v-5h5"/><path d="M18.3 9A7 7 0 0 0 6 6.5L4 11m16 2-2 4.5A7 7 0 0 1 5.7 15"/></svg>
+    </button>
+    <a class="ghost" id="chats-link" href="/chats" title="Переписки">Чаты</a>
+  </div>
+</header>
+
+<main>
+  <section class="card">
+    <h2 id="h-upload">Кинуть Немусе</h2>
+    <p class="hint" id="hint-upload">
+      Файл идёт напрямую на этот компьютер, поэтому размер любой — 4 ГБ и
+      больше. Загрузка идёт кусками: если сеть оборвётся или закроешь вкладку,
+      выбери тот же файл снова — она продолжится с того же места.
+    </p>
+    <label class="drop" id="drop">
+      <input type="file" id="picker" multiple hidden>
+      <span class="drop-ico" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 16V4m0 0L7 9m5-5 5 5"/><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
+      </span>
+      <span class="drop-title">Выбери файл или перетащи сюда</span>
+      <span class="drop-sub" id="drop-sub">Считаю свободное место…</span>
+    </label>
+    <ul class="queue" id="queue"></ul>
+  </section>
+
+  <section class="card">
+    <h2 id="h-outbox">Забрать у Немуси</h2>
+    <p class="hint" id="hint-outbox">Файлы из её папки <code>outbox</code>. Скачивание с докачкой — можно прервать и продолжить.</p>
+    <ul class="files" id="outbox"><li class="empty">Пока пусто.</li></ul>
+  </section>
+
+  <section class="card">
+    <h2 id="h-incoming">Что я ей уже отправил</h2>
+    <p class="hint" id="hint-incoming">Папка <code>incoming</code>. Немуся видит эти файлы и может с ними работать.</p>
+    <ul class="files" id="incoming"><li class="empty">Пока пусто.</li></ul>
+  </section>
+</main>
+
+<div class="gate" id="gate" hidden>
+  <form class="gate-box" id="gate-form">
+    <h2>Нужен ключ</h2>
+    <p class="hint">Страница открыта снаружи. Вставь админский ключ из настроек бота — он запомнится в этой вкладке.</p>
+    <input id="gate-key" type="password" placeholder="админский ключ" autocomplete="current-password">
+    <button class="primary" type="submit">Открыть</button>
+    <p class="gate-error" id="gate-error" hidden></p>
+  </form>
+</div>
+
+<div class="toast" id="toast"></div>
+<script src="/webapp/files.js"></script>
+</body>
+</html>

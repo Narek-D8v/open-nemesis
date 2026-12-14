@@ -277,6 +277,38 @@ input[type=number]{font-variant-numeric:tabular-nums}
 .hf-bar>span{display:block;height:100%;width:0;border-radius:inherit;background:var(--accent);transition:width .2s}
 .hf-actions{display:flex;gap:7px;flex-wrap:wrap;margin-top:9px}
 
+/* Звонок */
+.call-note{padding:13px 15px;color:var(--muted);font-size:12px;line-height:1.5;border-bottom:1px solid var(--line)}
+.call-stage{display:flex;flex-direction:column;align-items:center;gap:12px;padding:34px 18px 26px}
+.call-button{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;width:132px;height:132px;border-radius:50%;border:1px solid var(--line-strong);background:var(--surface-2);color:var(--text);font-size:12.5px;font-weight:700;cursor:pointer;transition:transform .15s,background .15s,border-color .15s}
+.call-button:hover{border-color:var(--accent)}
+.call-button:active,.call-button.recording{transform:scale(.97);border-color:var(--danger);background:var(--danger-soft);color:var(--danger)}
+.call-button .icon{width:30px;height:30px}
+.call-button.recording .icon{animation:pulse 1.2s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+.call-status{color:var(--muted);font-size:12px;text-align:center;min-height:18px}
+.call-status.bad{color:var(--danger)}
+.call-transcript{display:flex;flex-direction:column;gap:8px;padding:0 15px 12px}
+.call-bubble{max-width:86%;padding:10px 13px;border-radius:15px;font-size:13px;line-height:1.5;background:var(--surface-2);border:1px solid var(--line)}
+.call-bubble.me{align-self:flex-end;background:var(--accent-soft);border-color:transparent;color:var(--text)}
+.call-bubble.her{align-self:flex-start}
+.call-stop{align-self:center;margin:0 auto 18px;display:block}
+.panel.is-busy .call-button{opacity:.6}
+
+/* Доступ (whitelist) */
+.whitelist-list{display:flex;flex-direction:column}
+.whitelist-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 15px;border-top:1px solid var(--line)}
+.whitelist-list>.whitelist-row:first-child{border-top:0}
+.whitelist-who{display:flex;align-items:center;gap:8px;min-width:0}
+.whitelist-id{font:12.5px/1.4 ui-monospace,SFMono-Regular,Consolas,monospace;min-width:0;word-break:break-all}
+.panel-note{padding:10px 15px;color:var(--muted);font-size:12px;line-height:1.45;word-break:break-word}
+.panel-note+.whitelist-list,.panel-note+.field-row{border-top:1px solid var(--line)}
+.whitelist-you{padding:2px 7px;border-radius:999px;background:var(--accent-soft);color:var(--accent);font-size:9.5px;font-weight:750;letter-spacing:.04em}
+.whitelist-add{display:flex;gap:7px;padding:12px 15px;border-top:1px solid var(--line);background:var(--surface-2)}
+.whitelist-add input{flex:1;min-width:0}
+.btn.ghost{background:transparent;border-color:var(--line);color:var(--muted);font-weight:600;padding:6px 11px;min-height:32px}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+
 /* MCP */
 .server{padding:14px 15px;border-top:1px solid var(--line)}
 .panel-head+.server,.server:first-child{border-top:0}
@@ -437,6 +469,10 @@ input[type=number]{font-variant-numeric:tabular-nums}
         <span id="connection-text">Загрузка</span>
       </div>
       <span class="version" id="version"></span>
+      <button class="icon-button" id="restart-btn" type="button"
+              title="Перезапустить Немусю" aria-label="Перезапустить Немусю" hidden>
+        <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+      </button>
       <button class="icon-button preview-only" id="theme-toggle" type="button"
               aria-label="Сменить тему" title="Сменить тему" hidden>
         <svg class="icon theme-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
@@ -486,13 +522,15 @@ input[type=number]{font-variant-numeric:tabular-nums}
   const connectionText = document.getElementById("connection-text");
   const demoBanner = document.getElementById("demo-banner");
   const themeButton = document.getElementById("theme-toggle");
+  const restartButton = document.getElementById("restart-btn");
 
   const GROUPS = [
     { id: "model", label: "Модель", icon: "spark", sections: ["llm"] },
     { id: "voice", label: "Голос", icon: "mic", sections: ["voice", "tts"] },
-    { id: "character", label: "Характер", icon: "heart", sections: ["character"] },
+    { id: "character", label: "Характер", icon: "heart", sections: ["character", "rituals"] },
     { id: "auto", label: "Авто", icon: "bolt", sections: ["autopilot", "healing"] },
-    { id: "channels", label: "Каналы", icon: "send", sections: ["telegram", "spotify"] },
+    { id: "channels", label: "Каналы", icon: "send", sections: ["telegram", "stickers", "spotify"] },
+    { id: "call", label: "Звонок", icon: "mic", sections: ["call"] },
     { id: "tools", label: "Инструменты", icon: "sliders", sections: ["tools", "mcp", "skills"] },
     { id: "about", label: "О программе", icon: "info", sections: ["about"] },
   ];
@@ -500,7 +538,8 @@ input[type=number]{font-variant-numeric:tabular-nums}
     llm: "spark", voice: "mic", tts: "volume", character: "heart",
     autopilot: "bolt", healing: "pulse",
     spotify: "music", telegram: "send", tools: "sliders", mcp: "plug",
-    skills: "book", about: "info",
+    skills: "book", about: "info", call: "mic", rituals: "moon",
+    stickers: "spark",
   };
 
   let state = null;
@@ -614,6 +653,42 @@ input[type=number]{font-variant-numeric:tabular-nums}
     connectionText.textContent = text;
     connectionEl.classList.toggle("offline", online === false);
     connectionEl.classList.toggle("pending", online === "pending");
+  }
+
+  async function restartApp() {
+    if (demoMode) return;
+    if (!window.confirm("Перезапустить Немусю? Она минуту не будет отвечать.")) {
+      return;
+    }
+    restartButton.disabled = true;
+    setConnection("Перезапуск…", "pending");
+    try {
+      await api("/api/restart", { method: "POST", body: "{}" }, 15000);
+    } catch (error) {
+      restartButton.disabled = false;
+      toast("Не удалось перезапустить: " + error.message, true);
+      return;
+    }
+    toast("Перезапускаюсь… подожди несколько секунд");
+    let tries = 0;
+    const timer = setInterval(async () => {
+      tries += 1;
+      try {
+        const response = await fetch("/api/health", { cache: "no-store" });
+        if (response.ok) {
+          clearInterval(timer);
+          setConnection("На связи", true);
+          location.reload();
+          return;
+        }
+      } catch (_) { /* сервер ещё не поднялся */ }
+      if (tries > 30) {
+        clearInterval(timer);
+        restartButton.disabled = false;
+        setConnection("Нет связи", false);
+        toast("Немуся не поднялась — проверь data/nemus.log", true);
+      }
+    }, 2000);
   }
 
   function toast(message, bad) {
@@ -747,6 +822,11 @@ input[type=number]{font-variant-numeric:tabular-nums}
     })).filter((group) => group.sections.length);
     if (extra.length) {
       groups.push({ id: "more", label: "Ещё", icon: "grid", sections: extra });
+    }
+    // «О программе» — всегда самая последняя вкладка
+    const aboutIndex = groups.findIndex((group) => group.id === "about");
+    if (aboutIndex >= 0 && aboutIndex !== groups.length - 1) {
+      groups.push(...groups.splice(aboutIndex, 1));
     }
   }
 
@@ -1232,7 +1312,7 @@ input[type=number]{font-variant-numeric:tabular-nums}
       ? (field.has_value ? "••••••  (не менять)" : "не задан")
       : (isModel
         ? "Выбери из списка или введи вручную"
-        : (field.kind === "ids" ? "123456789, 987654321" : ""));
+        : (field.placeholder || (field.kind === "ids" ? "123456789, 987654321" : "")));
     input.autocomplete = "off";
     input.spellcheck = false;
     input.setAttribute("aria-label", field.label);
@@ -1864,6 +1944,153 @@ input[type=number]{font-variant-numeric:tabular-nums}
     }
   }
 
+  function whitelistPanel() {
+    if (!state || !state.whitelist) return null;
+    const panel = make("div", "panel");
+    const head = make("div", "panel-head");
+    head.append(make("div", "panel-title", "Кому можно писать боту"));
+    head.append(make("span", "count-badge", String(state.whitelist.length)));
+    panel.append(head);
+    panel.append(make("div", "panel-note", "Только эти ID управляют компьютером — в личке и в группах. Добавляй тех, кому доверяешь свой ноутбук."));
+    const list = make("div", "whitelist-list");
+    if (!state.whitelist.length) {
+      list.append(make("div", "empty", "Список пуст — бот не запустится."));
+    }
+    const ownId = tg && tg.initDataUnsafe && tg.initDataUnsafe.user ? tg.initDataUnsafe.user.id : null;
+    for (const id of state.whitelist) {
+      const row = make("div", "whitelist-row");
+      const who = make("div", "whitelist-who");
+      who.append(make("span", "whitelist-id", String(id)));
+      if (ownId && Number(id) === Number(ownId)) who.append(make("span", "whitelist-you", "это ты"));
+      row.append(who);
+      const remove = make("button", "btn ghost", "Убрать");
+      remove.type = "button";
+      remove.disabled = ownId && Number(id) === Number(ownId);
+      remove.addEventListener("click", () => whitelistAction("remove", Number(id), row));
+      row.append(remove);
+      list.append(row);
+    }
+    panel.append(list);
+    const form = make("div", "whitelist-add");
+    const input = document.createElement("input");
+    input.type = "text";
+    input.inputMode = "numeric";
+    input.autocomplete = "off";
+    input.placeholder = "Telegram ID, например 123456789";
+    input.setAttribute("aria-label", "Новый Telegram ID");
+    const add = make("button", "btn", "Добавить");
+    add.type = "button";
+    const submit = () => {
+      const value = Number(input.value.trim());
+      if (!Number.isInteger(value) || value <= 0) {
+        toast("ID — это число из /id", true);
+        return;
+      }
+      whitelistAction("add", value, form);
+    };
+    add.addEventListener("click", submit);
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") { event.preventDefault(); submit(); }
+    });
+    form.append(input, add);
+    panel.append(form);
+    panel.append(make("div", "panel-note", "Свой ID человек узнает командой /id в личке с ботом."));
+    return panel;
+  }
+
+  async function whitelistAction(action, id, row) {
+    if (demoMode) { toast("Предпросмотр: изменения не сохраняются"); return; }
+    if (busy) return;
+    busy = true;
+    if (row) row.classList.add("is-saving");
+    try {
+      const data = await api("/api/whitelist", {
+        method: "POST",
+        body: JSON.stringify({ action, id }),
+      });
+      state = data.settings || state;
+      toast(data.message || "Готово");
+      haptic("light");
+      render({ keepScroll: true });
+    } catch (error) {
+      toast(error.message, true);
+      haptic("rigid");
+    } finally {
+      busy = false;
+      if (row) row.classList.remove("is-saving");
+    }
+  }
+
+  function stickerPacksPanel() {
+    if (!state || !state.sticker_packs) return null;
+    const panel = make("div", "panel");
+    const head = make("div", "panel-head");
+    head.append(make("div", "panel-title", "Стикерпаки по ссылкам"));
+    head.append(make("span", "count-badge", String(state.sticker_packs.length)));
+    panel.append(head);
+    panel.append(make("div", "panel-note", "Она сама берёт случайный набор и стикер под ситуацию — в личке и в группах. Можно добавить сколько угодно наборов."));
+    const list = make("div", "whitelist-list");
+    if (!state.sticker_packs.length) {
+      list.append(make("div", "empty", "Пока ни одного набора — работают только её собственные стикеры."));
+    }
+    for (const name of state.sticker_packs) {
+      const row = make("div", "whitelist-row");
+      const who = make("div", "whitelist-who");
+      who.append(make("span", "whitelist-id", String(name)));
+      row.append(who);
+      const remove = make("button", "btn ghost", "Убрать");
+      remove.type = "button";
+      remove.addEventListener("click", () => stickerPackAction("remove", name, row));
+      row.append(remove);
+      list.append(row);
+    }
+    panel.append(list);
+    const form = make("div", "whitelist-add");
+    const input = document.createElement("input");
+    input.type = "text";
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    input.placeholder = "https://t.me/addstickers/Name";
+    input.setAttribute("aria-label", "Ссылка на стикерпак");
+    const add = make("button", "btn", "Добавить");
+    add.type = "button";
+    const submit = () => {
+      const value = input.value.trim();
+      if (!value) { toast("Вставь ссылку на набор", true); return; }
+      stickerPackAction("add", value, form);
+    };
+    add.addEventListener("click", submit);
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") { event.preventDefault(); submit(); }
+    });
+    form.append(input, add);
+    panel.append(form);
+    return panel;
+  }
+
+  async function stickerPackAction(action, pack, row) {
+    if (demoMode) { toast("Предпросмотр: изменения не сохраняются"); return; }
+    if (busy) return;
+    busy = true;
+    if (row) row.classList.add("is-saving");
+    try {
+      const data = await api("/api/sticker-packs", {
+        method: "POST",
+        body: JSON.stringify({ action, pack }),
+      });
+      state = data.settings || state;
+      toast(data.message || "Готово");
+      haptic("light");
+      render({ keepScroll: true });
+    } catch (error) {
+      toast(error.message, true);
+      haptic("rigid");
+    } finally {
+      busy = false;
+      if (row) row.classList.remove("is-saving");
+    }
+  }
+
   function autostartPanel() {
     if (state.autostart === null || state.autostart === undefined) return null;
     const panel = make("div", "panel");
@@ -2357,6 +2584,153 @@ input[type=number]{font-variant-numeric:tabular-nums}
     return fragment;
   }
 
+  const callState = { recorder: null, chunks: [], stream: null, busy: false, player: null };
+
+  function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error("Не удалось прочитать запись."));
+      reader.onload = () => {
+        const result = String(reader.result || "");
+        resolve(result.slice(result.indexOf(",") + 1));
+      };
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  function stopCallPlayback() {
+    if (callState.player) {
+      try { callState.player.pause(); } catch (_) { /* уже остановлен */ }
+      callState.player = null;
+    }
+  }
+
+  function playCallAudio(base64, mime) {
+    if (!base64) return;
+    stopCallPlayback();
+    const player = new Audio("data:" + (mime || "audio/mpeg") + ";base64," + base64);
+    callState.player = player;
+    player.play().catch(() => toast("Нажми ещё раз — браузер не разрешил звук", true));
+  }
+
+  function callPanel() {
+    const panel = make("div", "panel");
+    const head = make("div", "panel-head");
+    head.append(make("div", "panel-title", "Голосовой разговор"));
+    panel.append(head);
+    panel.append(make("div", "call-note", "Тапни «Говорить» — запишу. Тапни ещё раз — отправлю и отвечу голосом. Это тот же диалог, что в чате."));
+
+    const stage = make("div", "call-stage");
+    const button = make("button", "call-button");
+    button.type = "button";
+    button.setAttribute("aria-label", "Говорить");
+    const buttonIcon = make("span", "call-button-icon");
+    buttonIcon.append(icon("mic"));
+    const buttonText = make("span", null, "Говорить");
+    button.append(buttonIcon, buttonText);
+    const status = make("div", "call-status", "Нажми и говори");
+    stage.append(button, status);
+    panel.append(stage);
+
+    const transcript = make("div", "call-transcript");
+    transcript.id = "call-transcript";
+    panel.append(transcript);
+
+    const setStatus = (text, bad) => {
+      status.textContent = text;
+      status.classList.toggle("bad", Boolean(bad));
+    };
+    const setBusy = (busy) => {
+      callState.busy = busy;
+      button.disabled = busy;
+      panel.classList.toggle("is-busy", busy);
+    };
+
+    const send = async (blob, mime) => {
+      setBusy(true);
+      setStatus("Слушаю тебя…");
+      try {
+        const audio = await blobToBase64(blob);
+        const data = await api("/api/call", {
+          method: "POST",
+          body: JSON.stringify({ audio, mime }),
+        }, 180000);
+        transcript.replaceChildren();
+        transcript.append(make("div", "call-bubble me", data.heard || "…"));
+        transcript.append(make("div", "call-bubble her", data.reply || "…"));
+        playCallAudio(data.audio, data.mime);
+        setStatus(data.audio ? "Говорю ответ…" : "Ответ можно прочитать");
+        haptic("light");
+      } catch (error) {
+        toast(error.message, true);
+        setStatus("Не получилось", true);
+        haptic("rigid");
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    const stopRecording = () => {
+      const recorder = callState.recorder;
+      if (!recorder) return;
+      callState.recorder = null;
+      try { recorder.stop(); } catch (_) { /* уже остановлен */ }
+      button.classList.remove("recording");
+      setStatus("Отправляю…");
+    };
+
+    const startRecording = async () => {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        toast("Микрофон недоступен в этом клиенте", true);
+        return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        callState.stream = stream;
+        const preferred = [
+          "audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus",
+        ];
+        const mime = preferred.find((item) => window.MediaRecorder && MediaRecorder.isTypeSupported(item)) || "";
+        const recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+        callState.chunks = [];
+        recorder.ondataavailable = (event) => {
+          if (event.data && event.data.size) callState.chunks.push(event.data);
+        };
+        recorder.onstop = () => {
+          stream.getTracks().forEach((track) => track.stop());
+          callState.stream = null;
+          const type = recorder.mimeType || mime || "audio/webm";
+          const blob = new Blob(callState.chunks, { type: type.split(";")[0] });
+          if (blob.size < 800) {
+            setStatus("Слишком коротко", true);
+            return;
+          }
+          send(blob, type.split(";")[0]);
+        };
+        callState.recorder = recorder;
+        recorder.start();
+        button.classList.add("recording");
+        setStatus("Говори — тапни, когда закончишь");
+        haptic("medium");
+      } catch (error) {
+        toast("Не удалось включить микрофон: " + (error.message || error), true);
+        setStatus("Микрофон недоступен", true);
+      }
+    };
+
+    button.addEventListener("click", () => {
+      if (callState.busy) return;
+      if (callState.recorder) stopRecording();
+      else startRecording();
+    });
+
+    const stop = make("button", "btn secondary call-stop", "Стоп звук");
+    stop.type = "button";
+    stop.addEventListener("click", () => { stopCallPlayback(); setStatus("Нажми и говори"); });
+    panel.append(stop);
+    return panel;
+  }
+
   function render(options) {
     if (!state) return;
     applyTheme();
@@ -2370,6 +2744,8 @@ input[type=number]{font-variant-numeric:tabular-nums}
     if (sectionNav) fragment.append(sectionNav);
     if (section.id === "about") {
       fragment.append(aboutPanel());
+    } else if (section.id === "call") {
+      fragment.append(callPanel());
     } else if (section.id === "skills") {
       fragment.append(renderSkills());
     } else if (section.id === "mcp") {
@@ -2383,8 +2759,14 @@ input[type=number]{font-variant-numeric:tabular-nums}
         fragment.append(hfPanel());
       }
       if (section.id === "telegram") {
+        const access = whitelistPanel();
+        if (access) fragment.append(access);
         const auto = autostartPanel();
         if (auto) fragment.append(auto);
+      }
+      if (section.id === "stickers") {
+        const packs = stickerPacksPanel();
+        if (packs) fragment.append(packs);
       }
     }
     content.replaceChildren(fragment);
@@ -2407,6 +2789,7 @@ input[type=number]{font-variant-numeric:tabular-nums}
       version: "0.2.0",
       assistant: "Немуся",
       autostart: true,
+      sticker_packs: [],
       models: {
         default_provider: "gemini",
         default_model: "gpt-4.1-mini",
@@ -2415,6 +2798,8 @@ input[type=number]{font-variant-numeric:tabular-nums}
           gemini: "Google Gemini",
           anthropic: "Anthropic Claude",
           openai: "OpenAI",
+          groq: "Groq",
+          cerebras: "Cerebras",
           ollama: "Ollama (локально)",
           llama_cpp: "llama.cpp (локально, GGUF)",
         },
@@ -2425,12 +2810,15 @@ input[type=number]{font-variant-numeric:tabular-nums}
           id: "llm", title: "LLM", icon: "🤖", note: "Ключи хранятся в keyring.",
           fields: [
             demoField("name", "Имя ассистента", "text", "Немуся"),
-            demoField("provider", "Провайдер", "choice", "openai", { choices: ["openai", "anthropic", "gemini"] }),
+            demoField("provider", "Провайдер", "choice", "openai", { choices: ["openai", "anthropic", "gemini", "groq", "cerebras", "nvidia_nim", "openrouter", "ollama", "llama_cpp"] }),
             demoField("model", "Модель", "text", "gpt-4.1-mini"),
             demoField("model_path", "Файл локальной модели", "text", "data/models/tiny.gguf"),
             demoField("temp", "Температура", "step", "0.7", { minimum: 0, maximum: 2, step: 0.1 }),
             demoField("max_tokens", "Max tokens", "step", "4096", { minimum: 256, maximum: 200000, step: 256 }),
             demoField("key_openai", "Ключ OpenAI", "text", "", { secret: true }),
+            demoField("key_groq", "Ключ Groq", "text", "", { secret: true }),
+            demoField("key_cerebras", "Ключ Cerebras", "text", "", { secret: true }),
+            demoField("key_nvidia_nim", "Ключ NVIDIA NIM", "text", "", { secret: true }),
           ],
         },
         {
@@ -2457,7 +2845,7 @@ input[type=number]{font-variant-numeric:tabular-nums}
             demoField("auto_enabled", "Автопилот включён", "bool", "true", { bool: true }),
             demoField("auto_poll", "Интервал проверки", "step", "30", { minimum: 2, maximum: 300, step: 2, unit: "с" }),
             demoField("auto_limit", "Лимит уведомлений в час", "step", "10", { minimum: 1, maximum: 100, step: 1 }),
-            demoField("auto_quiet", "Тихие часы", "text", "23:00–08:00"),
+            demoField("auto_quiet", "Тихие часы автопилота", "text", "01:00–06:00"),
           ],
         },
         {
@@ -2574,6 +2962,8 @@ input[type=number]{font-variant-numeric:tabular-nums}
     renderTabs();
     render();
   } else {
+    restartButton.hidden = false;
+    restartButton.addEventListener("click", restartApp);
     applyTheme();
     load();
   }

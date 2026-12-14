@@ -10,6 +10,9 @@
   Pro-модели платные (поэтому не выдаём их за бесплатные);
 - Ollama — локальный ``localhost:11434/api/tags`` (модели уже скачаны, они бесплатны);
 - llama.cpp — локальные ``.gguf`` из ``llm.llama_cpp.models_dir``;
+- Groq и Cerebras — OpenAI-совместимый ``/models`` с ключом в заголовке;
+  работают по бесплатному тарифу, поэтому модели помечаются бесплатными
+  (для них и существует авто-ротация, когда у Gemini кончился лимит);
 - Anthropic/OpenAI — публичных списков без ключа нет, всегда статический фолбэк.
 
 При ошибке сети или пустом ответе возвращается ``STATIC_MODELS`` — приложение
@@ -19,6 +22,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import urllib.request
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -63,6 +68,28 @@ STATIC_MODELS: dict[str, list[tuple[str, bool]]] = {
         ("gpt-5.4", False),
         ("gpt-5-pro", False),
     ],
+    # Groq и Cerebras бесплатны в пределах своего лимита — это ровно тот
+    # случай, когда авто-ротация полезна. Список ниже — живой каталог Groq
+    # на конец 2026: прежние llama-3.x-versatile из API уже удалены.
+    "groq": [
+        ("groq/openai/gpt-oss-120b", True),
+        ("groq/openai/gpt-oss-20b", True),
+        ("groq/qwen/qwen3.8-27b", True),
+    ],
+    "cerebras": [
+        ("cerebras/llama-3.3-70b", True),
+        ("cerebras/llama3.1-8b", True),
+        ("cerebras/qwen-3-32b", True),
+    ],
+    # NVIDIA NIM (integrate.api.nvidia.com): есть бесплатные лимиты/dev tier.
+    # Имена моделей — как в NIM API; LiteLLM берёт провайдера по префиксу.
+    "nvidia_nim": [
+        ("nvidia_nim/meta/llama-3.3-70b-instruct", True),
+        ("nvidia_nim/meta/llama-3.1-8b-instruct", True),
+        ("nvidia_nim/nvidia/llama-3.1-nemotron-70b-instruct", True),
+        ("nvidia_nim/qwen/qwen2.5-7b-instruct", True),
+        ("nvidia_nim/deepseek-ai/deepseek-r1", False),
+    ],
     "ollama": [
         ("ollama/llama3.2", True),
         ("ollama/qwen3", True),
@@ -81,8 +108,12 @@ def sort_models(models: list[tuple[str, bool]]) -> list[tuple[str, bool]]:
     return sorted(unique, key=lambda m: (not m[1], m[0].lower()))
 
 
-def _http_json(url: str, timeout: float = 6.0) -> Any:
-    request = urllib.request.Request(url, headers={"User-Agent": "nemus"})
+def _http_json(
+    url: str, timeout: float = 6.0, headers: dict[str, str] | None = None
+) -> Any:
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "nemus", **(headers or {})}
+    )
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.load(response)
 
@@ -175,6 +206,52 @@ def parse_gemini(data: Any) -> list[tuple[str, bool]]:
     return out
 
 
+#: минимальный контекст, с которым модель годится агенту: системный промпт
+#: и схемы инструментов уже занимают ~19k токенов, поэтому модели вроде
+#: allam-2-7b (4k) падают на первом же запросе
+MIN_CONTEXT = 16384
+
+#: служебные модели Groq/Cerebras, которые не годятся для чата и агента
+_OPENAI_COMPAT_SKIP = (
+    "whisper",
+    "tts",
+    "embedding",
+    "embed-",
+    "guard",
+    "moderation",
+    "rerank",
+)
+
+
+def parse_openai_compatible(
+    data: Any, provider: str
+) -> list[tuple[str, bool]]:
+    """Список моделей OpenAI-совместимого ``/models`` (Groq, Cerebras).
+
+    Идентификатор может содержать слэш (``openai/gpt-oss-120b``) — оставляем
+    его как есть: LiteLLM берёт провайдера из первого сегмента, остальное
+    для него — имя модели. Все модели бесплатные: у Groq и Cerebras работа
+    идёт по бесплатному тарифу. Служебные (whisper/tts) и слишком короткие
+    по контексту модели отсеиваются: агенту они не подходят.
+    """
+    out: list[tuple[str, bool]] = []
+    for item in (data or {}).get("data", []) or []:
+        mid = str(item.get("id") or "").strip()
+        if not mid:
+            continue
+        lowered = mid.lower()
+        if any(marker in lowered for marker in _OPENAI_COMPAT_SKIP):
+            continue
+        context = item.get("context_window") or item.get("context_length")
+        try:
+            if context and int(context) < MIN_CONTEXT:
+                continue
+        except (TypeError, ValueError):
+            pass
+        out.append((f"{provider}/{mid}", True))
+    return out
+
+
 def parse_ollama(data: Any) -> list[tuple[str, bool]]:
     """Локальные модели Ollama — работают офлайн, значит бесплатны."""
     return [
@@ -239,6 +316,29 @@ def fetch_models(provider: str, cfg: "Config | None" = None) -> list[tuple[str, 
                 f"?key={key}&pageSize=200"
             )
         )
+    if provider in ("groq", "cerebras", "nvidia_nim"):
+        key = ""
+        if cfg is not None:
+            pc = cfg.llm.providers.get(provider)
+            key = (pc.api_key if pc else "").strip()
+        env_key = PROVIDER_SPECS[provider].env_key
+        key = key or os.environ.get(env_key, "").strip()
+        if not key:
+            raise RuntimeError(f"нет ключа {PROVIDER_SPECS[provider].label or provider}")
+        if provider == "groq":
+            base = "https://api.groq.com/openai/v1"
+        elif provider == "cerebras":
+            base = "https://api.cerebras.ai/v1"
+        else:
+            base = "https://integrate.api.nvidia.com/v1"
+        if cfg is not None:
+            pc = cfg.llm.providers.get(provider)
+            if pc and (pc.api_base or "").strip():
+                base = pc.api_base.strip().rstrip("/")
+        return parse_openai_compatible(
+            _http_json(f"{base}/models", headers={"Authorization": f"Bearer {key}"}),
+            provider,
+        )
     if provider == "ollama":
         return parse_ollama(_http_json("http://localhost:11434/api/tags", timeout=2.0))
     if provider == "llama_cpp":
@@ -275,6 +375,73 @@ def static_models(provider: str) -> list[tuple[str, bool]]:
     return sort_models(STATIC_MODELS.get(provider, []))
 
 
+#: сколько живёт кеш списка моделей для авто-ротации, сек
+_ROTATION_TTL = 600.0
+_rotation_cache: dict[str, tuple[float, list[str]]] = {}
+
+#: признаки «облегчённой» модели: при равной версии она идёт после полной
+_LITE_MARKERS = ("lite", "mini", "nano", "small", "flash-8b", "1.5b", "3b")
+
+
+def _model_version(name: str) -> tuple[int, ...]:
+    """Числовая версия из имени модели: gemini-3.5-flash → (3, 5)."""
+    tail = str(name or "").split("/")[-1]
+    found = re.findall(r"\d+(?:\.\d+)?", tail)
+    numbers: list[int] = []
+    for item in found:
+        numbers.extend(int(part) for part in item.split("."))
+    return tuple(numbers[:3])
+
+
+def rotation_candidates(
+    provider: str,
+    cfg: "Config | None" = None,
+    *,
+    exclude: set[str] | tuple[str, ...] = (),
+    limit: int = 3,
+) -> list[str]:
+    """Новейшие бесплатные модели провайдера, которые умеют инструменты.
+
+    Список берётся из живого каталога (или статического фолбэка) и уже
+    отфильтрован: только бесплатные и только с tool-calling (OpenRouter
+    отдаёт это в ``supported_parameters``, Gemini — все чат-модели).
+    Сортировка: сначала новые версии, при равной версии — не «lite».
+
+    Нужна как резерв, когда штатные модели упёрлись в лимит: это не тихая
+    подмена выбранной модели, а осознанный переход с сообщением в чат.
+    """
+    import time
+
+    if provider in ("anthropic", "openai"):
+        return []  # у них нет бесплатных моделей: только чужие кредиты
+    now = time.monotonic()
+    cached = _rotation_cache.get(provider)
+    if cached is not None and now - cached[0] < _ROTATION_TTL:
+        names = cached[1]
+    else:
+        models, _live = list_models(provider, cfg)
+        free = [name for name, is_free in models if is_free]
+        if provider == "gemini":
+            # Gemma в Gemini API не умеет function calling: агенту без
+            # инструментов она не подходит, поэтому только gemini-*.
+            free = [
+                name
+                for name in free
+                if name.split("/", 1)[-1].startswith("gemini")
+            ]
+        free.sort(
+            key=lambda name: (
+                _model_version(name),
+                not any(marker in name.lower() for marker in _LITE_MARKERS),
+            ),
+            reverse=True,
+        )
+        names = free
+        _rotation_cache[provider] = (now, names)
+    banned = {str(item) for item in exclude}
+    return [name for name in names if name not in banned][: max(0, int(limit))]
+
+
 __all__ = [
     "STATIC_MODELS",
     "fetch_models",
@@ -282,7 +449,9 @@ __all__ = [
     "parse_gemini",
     "parse_openrouter",
     "parse_ollama",
+    "parse_openai_compatible",
     "parse_llama_cpp",
+    "rotation_candidates",
     "sort_models",
     "static_models",
 ]

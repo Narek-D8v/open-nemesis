@@ -12,9 +12,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from html import escape
 from pathlib import Path
@@ -28,12 +29,23 @@ from nemus.utils.logger import logger
 TICK_SECONDS = 60
 #: сколько минут тишины после её сообщения считаются нормальными
 IGNORE_GRACE_MINUTES = 7
+#: разрыв между записями состояния больше этого — приложение или ноут
+#: спали/были выключены, и это не игнор: человек физически не видел сообщение
+OFFLINE_GAP_SECONDS = 900.0
 #: базовая пауза после своего сообщения; скука и плохое настроение её сокращают
 FOLLOWUP_BASE_MINUTES = 90
 #: даже при сильной скуке она не долбит чат чаще, чем раз в столько минут
 FOLLOWUP_MIN_MINUTES = 20
 #: точка покоя меняющейся теплоты; в конфиге её больше нет
 DEFAULT_WARMTH = 65
+#: общая причина для любого молчания; по ней одна запись заменяет другую,
+#: а не плодит дубликаты
+SILENCE_REASON_PREFIX = "на моё сообщение не ответили"
+#: причина грубости: все оскорбления считаются одной категорией
+INSULT_REASON_PREFIX = "пользователь сказал"
+#: вторжения в дневник: каждый случай — отдельная причина, они не сливаются
+DIARY_REASON_PREFIX = "ты трогал мой дневник"
+_DIARY_REASON_RE = re.compile(r"случай\s*#(\d+)")
 
 #: только явно адресные оскорбления, а не слова вроде «хуже»:
 #: «эта ошибка хуже» — объяснение, а не грубость
@@ -110,6 +122,195 @@ def _advance_repair(state: "EmotionState", amount: float) -> None:
         state.repair_progress = _clamp(
             state.repair_progress + amount, 0, 100
         )
+
+
+def _reason_category(reason: str) -> str:
+    """Категория причины: однотипные заменяются, разные копятся."""
+    text = " ".join(str(reason).split()).strip()
+    if text.startswith(SILENCE_REASON_PREFIX):
+        return "silence"
+    if text.startswith(INSULT_REASON_PREFIX):
+        return "insult"
+    if text.startswith(DIARY_REASON_PREFIX):
+        match = _DIARY_REASON_RE.search(text)
+        return "diary:" + (match.group(1) if match else "0")
+    # Ручные причины без общей природы считаем разными, если различается
+    # текст: одинаковые перезаписываются, разные остаются.
+    return "manual:" + text.casefold()
+
+
+def _normalize_hurt_reasons(reasons: list[str]) -> list[str]:
+    """Оставляет по одной — последней — причине каждой категории."""
+    result: list[str] = []
+    for reason in reasons:
+        text = " ".join(str(reason).split()).strip()[:300]
+        if not text:
+            continue
+        category = _reason_category(text)
+        result = [
+            item for item in result if _reason_category(item) != category
+        ]
+        result.append(text)
+    return result
+
+
+def active_hurt_reasons(state: "EmotionState") -> list[str]:
+    """Все актуальные причины: разные категории не теряются."""
+    reasons = list(getattr(state, "hurt_reasons", []) or [])
+    if not reasons and state.hurt_reason:
+        reasons.append(state.hurt_reason)
+    return _normalize_hurt_reasons(reasons)
+
+
+#: чем объяснить остаточную обиду, когда все конкретные претензии уже сняты
+RESIDUAL_REASON = (
+    "осадок после ссоры — конкретную претензию уже обсудили и сняли, "
+    "но сама обида ещё не прошла"
+)
+
+
+def resolved_hurt_reason(state: "EmotionState") -> str:
+    """Причина, снятая ответом, пока обида ещё не прошла.
+
+    После ответа причина молчания перестаёт быть текущей, но сама обида
+    какое-то время остаётся. Карточка /emotions не должна показывать
+    «обида 19/100» без единого объяснения, поэтому берём последнюю
+    записанную причину конфликта.
+    """
+    if active_hurt_reasons(state) or state.hurt <= 0:
+        return ""
+    note = " ".join(str(getattr(state, "repair_note", "") or "").split())
+    if note:
+        return note[:300].strip()
+    # Обида осталась, а причина потерялась (извинение сняло претензию).
+    # Врать «причина не записана» нельзя — говорим, что это осадок.
+    if state.conflict_since > 0:
+        return RESIDUAL_REASON
+    return ""
+
+
+def _note_residual(state: "EmotionState") -> None:
+    """Не даёт обиде остаться без объяснения после снятой претензии."""
+    if state.hurt <= 0 or state.conflict_since <= 0:
+        return
+    if active_hurt_reasons(state):
+        return
+    if not str(getattr(state, "repair_note", "") or "").strip():
+        state.repair_note = RESIDUAL_REASON
+
+
+def _remember_hurt(state: "EmotionState", reason: str) -> None:
+    """Добавляет причину, заменяя только причину той же категории.
+
+    Молчание — одна продолжающаяся причина: её запись обновляется (8 мин → 2 д), а
+    грубость заменяет предыдущую грубость. Разные категории живут вместе.
+    """
+    text = " ".join((reason or "").split()).strip()[:300]
+    if not text:
+        return
+    category = _reason_category(text)
+    reasons = _normalize_hurt_reasons(active_hurt_reasons(state))
+    reasons = [
+        item for item in reasons if _reason_category(item) != category
+    ]
+    reasons.append(text)
+    state.hurt_reasons = reasons
+    state.hurt_reason = text
+
+
+def _resolve_one_hurt(
+    state: "EmotionState",
+    preferred: str = "",
+    *,
+    allow_diary: bool = False,
+) -> str:
+    """Снимает ровно одну причину — ту, которую только что обсудили.
+
+    Причины не исчезают сами: пока претензия не проговорена и не решена,
+    она остаётся в карточке. Первой снимаем ту же категорию, что человек
+    сейчас признал (``preferred``), иначе — самую старую. Вторжения в
+    дневник по умолчанию не снимаются: для них нужно отдельное извинение.
+    """
+    reasons = active_hurt_reasons(state)
+    eligible = [
+        reason
+        for reason in reasons
+        if allow_diary or not _reason_category(reason).startswith("diary:")
+    ]
+    if not eligible:
+        _note_residual(state)
+        return ""
+    wanted = _reason_category(preferred) if preferred.strip() else ""
+    remaining: list[str] = []
+    removed = ""
+    for reason in eligible:
+        if not removed and wanted and _reason_category(reason) == wanted:
+            removed = reason
+            continue
+        remaining.append(reason)
+    if not removed:
+        removed, remaining = eligible[0], eligible[1:]
+    skipped = [reason for reason in reasons if reason not in eligible]
+    remaining.extend(skipped)
+    state.hurt_reasons = remaining
+    state.hurt_reason = remaining[-1] if remaining else ""
+    if remaining:
+        # следующая претензия станет текущей — её и будут решать дальше
+        state.repair_note = state.hurt_reason
+    else:
+        # причина решена, но обида ещё может не пройти: оставляем текст
+        # как историю для карточки, а не как текущую претензию. Сам
+        # конфликт завершается, когда спадёт и обида.
+        state.repair_note = removed
+        if state.hurt <= 0:
+            state.conflict_since = 0.0
+            state.repair_progress = 0
+    return removed
+
+
+def _diary_reasons(state: "EmotionState") -> list[str]:
+    return [
+        reason
+        for reason in active_hurt_reasons(state)
+        if _reason_category(reason).startswith("diary:")
+    ]
+
+
+def _enforce_diary_bounds(
+    cfg: CharacterConfig, state: "EmotionState", now: float | None = None
+) -> None:
+    """Нерешённые вторжения держат обиду и потолок доверия.
+
+    Это не позволяет времени или /emotions reset «забыть» случаи раньше,
+    чем они разобраны по одному.
+    """
+    reasons = _diary_reasons(state)
+    if not reasons:
+        return
+    count = len(reasons)
+    state.hurt = max(state.hurt, min(60, 8 + 4 * count))
+    cap = max(20, int(cfg.base_trust) - min(35, 5 * count))
+    state.trust = min(state.trust, cap)
+    if state.conflict_since <= 0:
+        state.conflict_since = now if now is not None else time.time()
+    state.repair_note = state.hurt_reason or reasons[-1]
+
+
+def _clear_hurt_reasons(
+    state: "EmotionState", *, keep_diary: bool = True
+) -> None:
+    """Очищает обычные причины, но не долги за дневник."""
+    reasons = active_hurt_reasons(state)
+    if keep_diary:
+        reasons = [
+            reason
+            for reason in reasons
+            if _reason_category(reason).startswith("diary:")
+        ]
+    else:
+        reasons = []
+    state.hurt_reasons = reasons
+    state.hurt_reason = reasons[-1] if reasons else ""
 
 
 def _clamp(value: float, low: int, high: int) -> int:
@@ -199,6 +400,8 @@ class EmotionState:
     awaiting_hurt: int = 0
     #: реальная причина обиды, чтобы не выдумывать её в ответе
     hurt_reason: str = ""
+    #: накопленные причины: новая обида не стирает предыдущую
+    hurt_reasons: list[str] = field(default_factory=list)
     #: конфликт и то, насколько он уже прожит; не жёсткая последовательность
     conflict_since: float = 0.0
     repair_progress: int = 0
@@ -238,6 +441,12 @@ class EmotionState:
                     "conflict_since",
                 }:
                     setattr(state, field_name, float(value))
+                elif field_name == "hurt_reasons":
+                    state.hurt_reasons = [
+                        " ".join(str(item).split())[:300]
+                        for item in (value if isinstance(value, list) else [])
+                        if str(item).strip()
+                    ]
                 else:
                     setattr(state, field_name, str(value or ""))
             except (TypeError, ValueError):
@@ -249,6 +458,11 @@ class EmotionState:
         if state.attachment is not None:
             state.attachment = _clamp(state.attachment, 0, 100)
         state.proactive_count = max(0, state.proactive_count)
+        if not state.hurt_reasons and state.hurt_reason:
+            state.hurt_reasons = [state.hurt_reason[:300]]
+        state.hurt_reasons = _normalize_hurt_reasons(state.hurt_reasons)
+        if state.hurt_reasons:
+            state.hurt_reason = state.hurt_reasons[-1]
         return state
 
     def copy(self) -> "EmotionState":
@@ -281,6 +495,12 @@ def _loneliness(cfg: CharacterConfig, state: EmotionState, now: float) -> int:
     return _clamp(value, 0, 100)
 
 
+def _was_offline(state: EmotionState, moment: float) -> bool:
+    """Приложение/ноут не работали между прошлой записью и сейчас."""
+    last = state.updated_at or 0.0
+    return last > 0 and moment - last > OFFLINE_GAP_SECONDS
+
+
 def _apply_ignored(
     cfg: CharacterConfig, state: EmotionState, now: float
 ) -> None:
@@ -296,10 +516,12 @@ def _apply_ignored(
         _clamp(max(cfg.base_hurt, state.awaiting_hurt) + gain, 0, 100),
     )
     # Запоминаем настоящую причину: иначе модель на вопрос «что задело?»
-    # придумывает несуществующие слова пользователя.
-    state.hurt_reason = (
-        "на моё сообщение не ответили "
-        f"{_human_gap(max(0.0, now - state.awaiting_since))}"
+    # придумывает несуществующие слова пользователя. Это одна и та же
+    # причина, поэтому обновляем её, а не добавляем новую запись.
+    _remember_hurt(
+        state,
+        f"{SILENCE_REASON_PREFIX} "
+        f"{_human_gap(max(0.0, now - state.awaiting_since))}",
     )
     if state.conflict_since <= 0:
         state.conflict_since = state.awaiting_since
@@ -444,28 +666,33 @@ class EmotionStore:
         with self._lock:
             self._reload_locked()
             state = self.state
+            # человек вернулся после выключенного ноута/сна: пока приложение
+            # не работало, он не мог ответить, и это не повод для обиды
+            if _was_offline(state, moment) and state.awaiting_since > 0:
+                state.awaiting_since = 0.0
+                state.awaiting_hurt = 0
+                logger.info(
+                    "Эмоции: приложение было закрыто — молчание не считается игнором."
+                )
             # ответ пришёл: фиксируем накопленную обиду и перестаём ждать
             was_awaiting = state.awaiting_since > 0
             if was_awaiting:
                 _apply_ignored(cfg, state, moment)
                 state.awaiting_since = 0.0
                 state.awaiting_hurt = 0
-                # если человек объяснил, почему молчал, обида не должна
-                # вспыхивать заново на само объяснение
-                if _explains_absence(low):
-                    state.hurt = _clamp(min(state.hurt, 55) - 8, 0, 100)
-                    if state.hurt_reason:
-                        state.hurt_reason += (
-                            "; пользователь объяснил: "
-                            f"«{(text or '').strip()[:120]}»"
-                        )
-                    if state.hurt <= 0:
-                        state.hurt_reason = ""
-                        state.conflict_since = 0.0
-                        state.repair_progress = 0
-                        state.repair_note = ""
-                    else:
-                        _advance_repair(state, 18)
+            # если человек объяснил, почему молчал, снимаем именно эту
+            # причину — и только её; обычный ответ ничего не стирает,
+            # остальные причины ждут своего разговора
+            if _explains_absence(low) and any(
+                _reason_category(reason) == "silence"
+                for reason in active_hurt_reasons(state)
+            ):
+                state.hurt = _clamp(min(state.hurt, 55) - 12, 0, 100)
+                _resolve_one_hurt(state, SILENCE_REASON_PREFIX)
+                if state.hurt <= 0:
+                    _clear_hurt_reasons(state)
+                else:
+                    _advance_repair(state, 18)
             state.last_user_at = moment
             state.updated_at = moment
             state.last_user_text = (text or "").strip()[:300]
@@ -477,6 +704,33 @@ class EmotionStore:
                 state.attachment = cfg.attachment
 
             apologies = ("прости", "извини", "сорян", "не хотел", "прошу прощения")
+            diary_denial = any(
+                marker in low
+                for marker in (
+                    "не открывал",
+                    "не открывала",
+                    "не трогал",
+                    "не трогала",
+                    "не читал",
+                    "не читала",
+                    "не изменял",
+                    "не изменяла",
+                    "не я",
+                )
+            )
+            diary_apology = (
+                not diary_denial
+                and any(word in low for word in apologies)
+                and any(
+                    marker in low
+                    for marker in (
+                        "дневник",
+                        "записи",
+                        "тетрад",
+                        "diary",
+                    )
+                )
+            )
             affection = (
                 "люблю",
                 "скучаю",
@@ -500,26 +754,58 @@ class EmotionStore:
                 state.attachment = _clamp(
                     state.attachment - 10 - cfg.sensitivity * 0.05, 0, 100
                 )
-                state.hurt_reason = (
+                _remember_hurt(
+                    state,
                     "пользователь сказал: "
-                    f"«{(text or '').strip()[:120]}»"
+                    f"«{(text or '').strip()[:120]}»",
                 )
                 if state.conflict_since <= 0:
                     state.conflict_since = moment
                 state.repair_progress = 0
                 state.repair_note = state.hurt_reason
+            elif diary_apology and _diary_reasons(state):
+                # Извинение за дневник снимает ровно один случай. Не все
+                # сразу: она помнит каждый и мирится по одному.
+                incident = None
+                try:
+                    from nemus.core.diary_guard import LEDGER_NAME, DiaryLedger
+
+                    ledger = DiaryLedger(
+                        Path(cfg.diary_file).with_name(LEDGER_NAME)
+                    )
+                    incident = ledger.resolve_one()
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(f"Эмоции: журнал случаев недоступен: {exc}")
+                if incident is not None:
+                    _resolve_one_hurt(
+                        state,
+                        f"{DIARY_REASON_PREFIX} (случай #{incident.id})",
+                        allow_diary=True,
+                    )
+                    state.hurt = _clamp(state.hurt - 10, 0, 100)
+                    state.mood = _clamp(state.mood + 2, -100, 100)
+                    state.trust = _clamp(state.trust + 1, 0, 100)
+                    state.warmth = _clamp(state.warmth + 2, 0, 100)
+                    state.attachment = _clamp(state.attachment + 1, 0, 100)
+                    _advance_repair(state, 10)
+                else:
+                    state.hurt = _clamp(state.hurt - 8, 0, 100)
+                    _advance_repair(state, 5)
+                if state.hurt <= 0 and not _diary_reasons(state):
+                    state.conflict_since = 0.0
+                    state.repair_progress = 0
+                    state.repair_note = ""
             elif any(word in low for word in apologies):
-                state.hurt = _clamp(state.hurt - 28, 0, 100)
+                removed = _resolve_one_hurt(
+                    state, state.repair_note, allow_diary=False
+                )
+                state.hurt = _clamp(state.hurt - (28 if removed else 8), 0, 100)
                 state.mood = _clamp(state.mood + 7, -100, 100)
                 state.trust = _clamp(state.trust + 3, 0, 100)
                 state.warmth = _clamp(state.warmth + 8, 0, 100)
                 state.attachment = _clamp(state.attachment + 5, 0, 100)
-                _advance_repair(state, 30)
-                # после принятого извинения старая претензия не должна
-                # звучать в каждом ответе; repair_note хранит её для контекста
-                if state.hurt < 30:
-                    state.hurt_reason = ""
-                if state.hurt <= 0:
+                _advance_repair(state, 30 if removed else 5)
+                if state.hurt <= 0 and not _diary_reasons(state):
                     state.conflict_since = 0.0
                     state.repair_progress = 0
                     state.repair_note = ""
@@ -532,7 +818,7 @@ class EmotionStore:
                 state.attachment = _clamp(state.attachment + 5, 0, 100)
                 _advance_repair(state, 12)
                 if state.hurt <= 0:
-                    state.hurt_reason = ""
+                    _clear_hurt_reasons(state)
                     state.conflict_since = 0.0
                     state.repair_progress = 0
                     state.repair_note = ""
@@ -543,6 +829,9 @@ class EmotionStore:
                 state.mood = _clamp(state.mood + 2, -100, 100)
                 state.loneliness = max(0, state.loneliness - 10)
                 state.warmth = _clamp(state.warmth + 1, 0, 100)
+            _enforce_diary_bounds(cfg, state, moment)
+            if state.hurt <= 0 and not _diary_reasons(state):
+                _clear_hurt_reasons(state)
             self._save_locked()
             return state.copy()
 
@@ -570,11 +859,85 @@ class EmotionStore:
             )
             state.mood = _clamp(state.mood - 8, -100, 100)
             state.warmth = _clamp(state.warmth - 6, 0, 100)
-            state.hurt_reason = (reason or "").strip()[:300]
+            _remember_hurt(state, reason)
             if state.conflict_since <= 0:
                 state.conflict_since = moment
             state.repair_progress = 0
             state.repair_note = state.hurt_reason
+            state.updated_at = moment
+            self._save_locked()
+            return state.copy()
+
+    def apply_diary_incident(
+        self,
+        cfg: CharacterConfig,
+        incident: Any,
+        *,
+        pending: int = 0,
+        now: float | None = None,
+    ) -> EmotionState:
+        """Ранит за конкретное вторжение в дневник, не смешивая случаи."""
+        from nemus.core.diary_guard import INTRUSION_EFFECTS
+
+        moment = time.time() if now is None else now
+        effect = INTRUSION_EFFECTS.get(
+            getattr(incident, "kind", "open"), INTRUSION_EFFECTS["open"]
+        )
+        reason = (
+            f"{DIARY_REASON_PREFIX} без разрешения "
+            f"(случай #{getattr(incident, 'id', 0)})"
+        )
+        with self._lock:
+            self._reload_locked()
+            state = self.state
+            if state.attachment is None:
+                state.attachment = cfg.attachment
+            state.hurt = _clamp(state.hurt + effect["amount"], 0, 100)
+            state.trust = _clamp(state.trust + effect["trust"], 0, 100)
+            state.attachment = _clamp(
+                state.attachment + effect["attachment"], 0, 100
+            )
+            state.warmth = _clamp(state.warmth + effect["warmth"], 0, 100)
+            state.mood = _clamp(state.mood + effect["mood"], -100, 100)
+            state.energy = _clamp(state.energy + effect["energy"], 0, 100)
+            _remember_hurt(state, reason)
+            if state.conflict_since <= 0:
+                state.conflict_since = moment
+            state.repair_progress = 0
+            state.repair_note = state.hurt_reason
+            # каждый нерешённый случай дополнительно держит доверие внизу
+            cap = max(20, int(cfg.base_trust) - min(35, 5 * max(1, pending)))
+            state.trust = min(state.trust, cap)
+            _enforce_diary_bounds(cfg, state, moment)
+            state.updated_at = moment
+            self._save_locked()
+            return state.copy()
+
+    def resolve_diary_incident(
+        self,
+        cfg: CharacterConfig,
+        incident_id: int,
+        *,
+        now: float | None = None,
+    ) -> EmotionState:
+        """Снимает один прощённый случай, оставляя остальные."""
+        moment = time.time() if now is None else now
+        with self._lock:
+            self._reload_locked()
+            state = self.state
+            preferred = f"{DIARY_REASON_PREFIX} (случай #{incident_id})"
+            _resolve_one_hurt(state, preferred, allow_diary=True)
+            state.hurt = _clamp(state.hurt - 8, 0, 100)
+            state.trust = _clamp(state.trust + 2, 0, 100)
+            state.warmth = _clamp(state.warmth + 2, 0, 100)
+            state.mood = _clamp(state.mood + 2, -100, 100)
+            _advance_repair(state, 10)
+            _enforce_diary_bounds(cfg, state, moment)
+            if state.hurt <= 0 and not _diary_reasons(state):
+                _clear_hurt_reasons(state)
+                state.conflict_since = 0.0
+                state.repair_progress = 0
+                state.repair_note = ""
             state.updated_at = moment
             self._save_locked()
             return state.copy()
@@ -592,6 +955,15 @@ class EmotionStore:
             before = asdict(state)
             if state.attachment is None:
                 state.attachment = cfg.attachment
+            # Пока ноут был закрыт или спал, ожидание ответа не копилось:
+            # отсчёт «сколько она ждёт» начинается заново с этого момента.
+            if _was_offline(state, moment) and state.awaiting_since > 0:
+                state.awaiting_since = moment
+                state.awaiting_hurt = state.hurt
+                logger.info(
+                    "Эмоции: был простой — ожидание ответа начато заново, "
+                    "обида за молчание не начисляется."
+                )
             _apply_ignored(cfg, state, moment)
             state.loneliness = _loneliness(cfg, state, moment)
             if hours > 0:
@@ -620,8 +992,9 @@ class EmotionStore:
                 state.hurt = _clamp(
                     max(cfg.base_hurt, state.hurt - hours * 2.0), 0, 100
                 )
-                if state.hurt <= 0:
-                    state.hurt_reason = ""
+                _enforce_diary_bounds(cfg, state, moment)
+                if state.hurt <= 0 and not _diary_reasons(state):
+                    _clear_hurt_reasons(state)
                     state.conflict_since = 0.0
                     state.repair_progress = 0
                     state.repair_note = ""
@@ -639,6 +1012,10 @@ class EmotionStore:
                     0,
                     100,
                 )
+                _enforce_diary_bounds(cfg, state, moment)
+                # Обида без причины — баг карточки, а не «характер»: если
+                # конкретные претензии уже сняты, объясняем это осадком.
+                _note_residual(state)
                 # теплота и привязанность тянутся к своему текущему уровню:
                 # обида, настроение и доверие сдвигают его, а не только тон
                 warmth_target = _clamp(
@@ -708,10 +1085,13 @@ class EmotionStore:
                 return False
             # уже написала и ждёт ответа: даём человеку время. Жёсткого
             # лимита на число сообщений нет — после паузы она может
-            # написать снова, сколько бы раз её ни игнорировали.
+            # написать снова, сколько бы раз её ни игнорировали. Пауза
+            # считается от последнего сообщения, а не от начала ожидания:
+            # иначе причина молчания навсегда оставалась бы «8 минут».
             if state.awaiting_since > 0:
                 followup_after = followup_minutes(cfg, state)
-                if moment - state.awaiting_since < followup_after * 60:
+                last_sent = max(state.awaiting_since, state.last_proactive_at)
+                if moment - last_sent < followup_after * 60:
                     return False
             idle_minutes = max(0.0, (moment - state.last_user_at) / 60.0)
             # живой порог: чем самостоятельнее характер, тем дольше она
@@ -731,7 +1111,7 @@ class EmotionStore:
                 )
                 if moment - state.last_proactive_at < cooldown * 60:
                     return False
-            if in_quiet_hours(
+            if cfg.quiet_hours_enabled and in_quiet_hours(
                 cfg.quiet_hours_start,
                 cfg.quiet_hours_end,
                 datetime.fromtimestamp(moment),
@@ -759,8 +1139,13 @@ class EmotionStore:
             state.proactive_count += 1
             state.last_proactive_at = moment
             state.last_proactive_text = (text or "").strip()[:1000]
-            state.awaiting_since = moment
-            state.awaiting_hurt = state.hurt
+            # Первое сообщение после ответа начинает новое ожидание. Если это
+            # follow-up в уже длящееся молчание, начало не сдвигаем: иначе
+            # причина никогда не дорастёт до «2 дня», а обида будет считаться
+            # заново от каждого нового «ау».
+            if state.awaiting_since <= 0:
+                state.awaiting_since = moment
+                state.awaiting_hurt = state.hurt
             state.updated_at = moment
             state.loneliness = max(0, state.loneliness - 20)
             self._save_locked()
@@ -773,6 +1158,9 @@ class EmotionStore:
             keep_time = self.state.last_user_at
             keep_text = self.state.last_user_text
             keep_proactive = self.state.last_proactive_text
+            # Сброс эмоций не прощает вторжения в дневник: они помнятся
+            # отдельно и снимаются только по одному, в разговоре.
+            keep_diary = _diary_reasons(self.state)
             self.state = EmotionState(
                 mood=cfg.base_mood,
                 energy=cfg.base_energy,
@@ -786,6 +1174,13 @@ class EmotionStore:
                 last_proactive_text=keep_proactive,
                 updated_at=moment,
             )
+            if keep_diary:
+                self.state.hurt_reasons = keep_diary
+                self.state.hurt_reason = keep_diary[-1]
+                self.state.conflict_since = moment
+                self.state.repair_progress = 0
+                self.state.repair_note = keep_diary[-1]
+                _enforce_diary_bounds(cfg, self.state, moment)
             self._save_locked()
             return self.state.copy()
 
@@ -821,6 +1216,14 @@ class EmotionManager:
 
             self.diary = DiaryBook(config.character.diary_file)
         self._diary_retry_after = 0.0
+        self.boundary = None
+        if getattr(config.character, "diary", False):
+            try:
+                from nemus.core.diary_guard import get_boundary
+
+                self.boundary = get_boundary(config)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"Эмоции: стража дневника недоступна: {exc}")
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -830,6 +1233,11 @@ class EmotionManager:
             target=self._loop, name="nemus-emotions", daemon=True
         )
         self._thread.start()
+        if self.boundary is not None:
+            try:
+                self.boundary.start()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"Эмоции: сторож дневника не запустился: {exc}")
         logger.info("Эмоции: фоновый менеджер запущен")
 
     def stop(self) -> None:
@@ -838,6 +1246,11 @@ class EmotionManager:
         self._thread = None
         if thread is not None:
             thread.join(timeout=3)
+        if self.boundary is not None:
+            try:
+                self.boundary.stop()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"Эмоции: сторож дневника не остановился: {exc}")
 
     def observe(self, text: str) -> EmotionState:
         return self.store.observe_user(text, self.config.character)
@@ -896,6 +1309,12 @@ class EmotionManager:
     def _loop(self) -> None:
         while not self._stop.wait(self.interval):
             try:
+                if self.boundary is not None:
+                    try:
+                        self.boundary.start()
+                        self.boundary.check_and_apply()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug(f"Эмоции: проверка дневника: {exc}")
                 state = self.store.tick(self.config.character)
                 self._maybe_write_diary(state)
                 if not self.store.should_reach_out(self.config.character):
@@ -932,7 +1351,6 @@ def summary_line(cfg: Config, state: EmotionState) -> str:
         f"Сейчас: настроение {state.mood:+d} ({mood_label(state.mood)}), "
         f"энергия {state.energy}, доверие {state.trust}, "
         f"теплота {state.warmth}, "
-        f"привязанность {current_attachment(cfg.character, state)}, "
         f"обида {state.hurt} ({hurt_label(state.hurt)}), "
         f"скучает {state.loneliness}/100"
     )
@@ -957,10 +1375,7 @@ def summary_text(cfg: Config, state: EmotionState) -> str:
             f"привязанность {character.attachment}/100, самостоятельность "
             f"{character.independence}/100, любопытство {character.curiosity}/100"
         ),
-        (
-            f"Сейчас: теплота {state.warmth}/100, "
-            f"привязанность {current_attachment(character, state)}/100"
-        ),
+        f"Сейчас: теплота {state.warmth}/100",
         "",
         f"Настроение: {state.mood:+d} — {mood_label(state.mood)}",
         f"Энергия: {state.energy}/100",
@@ -980,8 +1395,15 @@ def summary_text(cfg: Config, state: EmotionState) -> str:
         lines.append(f"Ждёт ответа: {_human_gap(now - state.awaiting_since)}")
     if state.last_user_text:
         lines.append(f"Последняя реплика: «{state.last_user_text[:160]}»")
-    if state.hurt_reason:
-        lines.append(f"Причина обиды: {state.hurt_reason}")
+    reasons = active_hurt_reasons(state)
+    if reasons:
+        lines.append("Причины обиды:")
+        lines.extend(f"> {reason}" for reason in reasons)
+    else:
+        past = resolved_hurt_reason(state)
+        if past:
+            lines.append("Причина прежней обиды (уже не текущая):")
+            lines.append(f"> {past}")
     if state.conflict_since > 0 and state.hurt > 0:
         lines.append(
             f"Примирение: {state.repair_progress}/100 — "
@@ -1019,10 +1441,6 @@ def summary_html(cfg: Config, state: EmotionState) -> str:
         ),
         (
             f"🔥 Теплота     {_bar(state.warmth)}  <b>{state.warmth}</b>/100"
-        ),
-        (
-            f"🫶 Привязанность {_bar(current_attachment(character, state))}  "
-            f"<b>{current_attachment(character, state)}</b>/100"
         ),
         f"⚡ Энергия     {_bar(state.energy)}  <b>{state.energy}</b>/100",
         f"🤍 Доверие    {_bar(state.trust)}  <b>{state.trust}</b>/100",
@@ -1071,8 +1489,29 @@ def summary_html(cfg: Config, state: EmotionState) -> str:
                 f"<blockquote expandable>{escape(quote_text)}</blockquote>",
             ]
         )
-    if state.hurt_reason:
-        lines.append(f"💔 Причина обиды: {escape(state.hurt_reason[:240])}")
+    reasons = active_hurt_reasons(state)
+    if reasons:
+        lines.append("💔 <b>Причины обиды</b>")
+        for reason in reasons:
+            quote_text = reason
+            if len(quote_text) > 200:
+                quote_text = quote_text[:200].rstrip() + "…"
+            lines.append(
+                f"<blockquote expandable>{escape(quote_text)}</blockquote>"
+            )
+    else:
+        past = resolved_hurt_reason(state)
+        if past:
+            quote_text = past
+            if len(quote_text) > 200:
+                quote_text = quote_text[:200].rstrip() + "…"
+            lines.extend(
+                [
+                    "💔 <b>Причина прежней обиды</b> "
+                    "<i>(уже не текущая)</i>",
+                    f"<blockquote expandable>{escape(quote_text)}</blockquote>",
+                ]
+            )
     if state.conflict_since > 0 and state.hurt > 0:
         lines.append(
             f"🕊 Примирение: <b>{state.repair_progress}</b>/100 · "
@@ -1095,7 +1534,19 @@ def prompt_block(cfg: Config, state: EmotionState) -> str:
         else ""
     )
     tone: list[str] = []
-    if state.hurt >= 65 and state.hurt_reason:
+    reasons = active_hurt_reasons(state)
+    residual = resolved_hurt_reason(state) if not reasons else ""
+    if reasons:
+        reason_text = "Причины обиды:\n" + "\n".join(
+            f"> {reason}" for reason in reasons
+        )
+    elif residual:
+        # обида ещё есть, но претензия снята — именно так и говорим модели,
+        # иначе она выдумывает несуществующие слова пользователя
+        reason_text = f"Причины обиды: {residual}"
+    else:
+        reason_text = "Причины обиды: не записана"
+    if state.hurt >= 65 and reasons:
         tone.append(
             "Обида сильная. Не прячь её за комплиментом, шуткой или загадочной "
             "фразой: прямо и спокойно скажи, что задело и почему, опираясь "
@@ -1108,10 +1559,11 @@ def prompt_block(cfg: Config, state: EmotionState) -> str:
         )
     elif state.hurt >= 65:
         tone.append(
-            "Обида сильная, но точная причина не записана. Прямо скажи, что "
-            "тебе обидно, не прячь это за комплиментом или шуткой, но не "
-            "придумывай слова и события. Если помнишь только молчание — так и "
-            "скажи. Если уже говорила об этом, не повторяй одну и ту же фразу."
+            "Обида сильная. Прямо скажи, что тебе обидно, не прячь это за "
+            "комплиментом или шуткой, но не придумывай слова и события, "
+            "которых не было. Если конкретная претензия уже снята, так и "
+            "скажи: осадок остался, и тебе всё ещё не по себе. Если уже "
+            "говорила об этом, не повторяй одну и ту же фразу."
         )
     elif state.hurt >= 30:
         tone.append(
@@ -1166,6 +1618,15 @@ def prompt_block(cfg: Config, state: EmotionState) -> str:
             "привязанности и не веди себя так, будто всё прежнее."
         )
     tone_text = " ".join(tone) if tone else "ровный, без сильной обиды."
+    boundary_text = ""
+    try:
+        from nemus.core.diary_guard import get_boundary
+
+        boundary = get_boundary(cfg)
+        if boundary is not None:
+            boundary_text = boundary.prompt_block(state)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"Эмоции: границы дневника недоступны: {exc}")
     return (
         "ХАРАКТЕР И ЧУВСТВА (живая часть личности, не отчёт):\n"
         f"Базовые черты: игривость {character.playfulness}/100, "
@@ -1179,7 +1640,7 @@ def prompt_block(cfg: Config, state: EmotionState) -> str:
         f"энергия {state.energy}/100, доверие {state.trust}/100, "
         f"обида {state.hurt}/100 ({hurt_label(state.hurt)}), "
         f"скука {state.loneliness}/100.\n"
-        f"Причина обиды: {state.hurt_reason or state.repair_note or 'не записана'}.\n"
+        f"{reason_text}.\n"
         f"Тон сейчас: {tone_text}\n"
         "Проявляй чувства в тоне, без эмоционального отчёта. Если причина "
         "обиды не записана, не выдумывай её: скажи, что не можешь вспомнить "
@@ -1193,4 +1654,5 @@ def prompt_block(cfg: Config, state: EmotionState) -> str:
         "задавай один и тот же вопрос. Не выдумывай события, которых не "
         "было, и не приписывай пользователю слов."
         f"{extra}"
+        + (f"\n\n{boundary_text}" if boundary_text else "")
     )

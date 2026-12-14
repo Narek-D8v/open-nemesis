@@ -6,12 +6,13 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from nemus.config import PROJECT_ROOT, Config
+from nemus.config import DATA_DIR, PROJECT_ROOT, Config
 from nemus.core.agent import Agent, ConfirmCallback
 from nemus.core.diary import DiaryBook
 from nemus.core.llm import LLMClient
 from nemus.core.mcp import MCPManager
 from nemus.core.memory import Memory
+from nemus.core.modules import ModuleManager, ModuleToolAdapter
 from nemus.core.notes import NoteBook
 from nemus.core.permissions import PermissionManager
 from nemus.core.reminder import ReminderScheduler
@@ -28,7 +29,7 @@ from nemus.core.tools.roadmap import roadmap_tools
 from nemus.core.tools.sandbox import PathGuard
 from nemus.core.tools.skills_tool import skill_tools
 from nemus.core.tools.spotify import spotify_tools
-from nemus.core.tools.telegram import telegram_tools
+from nemus.core.tools.telegram import sticker_tools, telegram_tools
 from nemus.utils.logger import logger
 
 PLUGINS_DIR = PROJECT_ROOT / "plugins"
@@ -38,6 +39,10 @@ PLUGINS_DIR = PROJECT_ROOT / "plugins"
 #: (main_window: speak_request), поэтому модель обязана знать: чтобы
 #: «сказать вслух», достаточно написать текст — скрипты и библиотеки
 #: воспроизведения звука не нужны и являются галлюцинацией.
+#: переключение MCP сериализуется: закрытие старых stdio-процессов и
+#: подключение новых идут в одном фоновом потоке
+_MCP_SWITCH_LOCK = threading.Lock()
+
 GUI_AGENT_SUFFIX = (
     "СЕЙЧАС ТЫ РАБОТАЕШЬ В ОКОННОМ ПРИЛОЖЕНИИ НА КОМПЬЮТЕРЕ ПОЛЬЗОВАТЕЛЯ.\n"
     "Каждый твой финальный ответ автоматически озвучивается голосом. На "
@@ -64,6 +69,8 @@ class Core:
     tools: list[Tool] = field(default_factory=list)
     mcp_manager: MCPManager | None = None
     reminder: ReminderScheduler | None = None
+    #: тяжёлые опциональные подсистемы (``modules/<id>``)
+    modules: ModuleManager | None = None
 
     def telegram_memory_store(self) -> Memory:
         """Лениво открывает отдельную БД Telegram (рядом с основной)."""
@@ -81,6 +88,7 @@ class Core:
             confirm=confirm,
             memory=self.memory,
             system_suffix=GUI_AGENT_SUFFIX,
+            modules=self.modules,
         )
 
     def reload(self, config: Config, confirm: ConfirmCallback | None = None) -> None:
@@ -94,6 +102,11 @@ class Core:
         _apply_skills(self.registry, config)
         _apply_images(self.registry, config)
         _apply_telegram(self.registry, config)
+        # Единый шаг и для build_core(), и для reload(): реестр и модули
+        # не должны расходиться после сохранения настроек.
+        if self.modules is None:
+            self.modules = ModuleManager(config, self.registry)
+        _sync_modules(self.registry, config, self.modules, restart=True)
         _inject_settings(self.registry, config)
         _inject_memory(self.registry, self.memory)
         _inject_reminder(self.registry, self.reminder)
@@ -104,12 +117,39 @@ class Core:
         self.permissions = PermissionManager(config)
 
         # MCP: пересоздаём менеджер под новый конфиг и снимаем старые инструменты.
-        if self.mcp_manager is not None:
-            for name in self.mcp_manager.tool_names:
+        previous = self.mcp_manager
+        if previous is not None:
+            for name in previous.tool_names:
                 self.registry.unregister(name)
-            self.mcp_manager.close()
         self.mcp_manager = MCPManager(config, self.registry)
-        self.mcp_manager.ensure_ready()
+
+        def _switch_mcp(old: MCPManager | None, new: MCPManager) -> None:
+            """Закрывает старые подключения и поднимает новые в фоне.
+
+            И закрытие stdio-процессов, и ``ensure_ready`` могут ждать сеть
+            (npx скачивает пакет) — в потоке Qt это замораживало окно при
+            сохранении настроек.
+            """
+            with _MCP_SWITCH_LOCK:
+                if old is not None:
+                    try:
+                        old.close()
+                    except Exception:  # noqa: BLE001
+                        logger.exception("Не удалось закрыть старые MCP-серверы")
+                if new is not self.mcp_manager or not new.enabled:
+                    return
+                try:
+                    new.ensure_ready()
+                except Exception:  # noqa: BLE001
+                    logger.exception("Не удалось подключить MCP после сохранения")
+
+        if previous is not None or self.mcp_manager.enabled:
+            threading.Thread(
+                target=_switch_mcp,
+                args=(previous, self.mcp_manager),
+                name="nemus-mcp-reload",
+                daemon=True,
+            ).start()
 
         self.rebuild_agent(confirm)
 
@@ -136,6 +176,10 @@ def _inject_settings(registry: ToolRegistry, config: Config) -> None:
     guard = PathGuard(
         workspace=config.tools.workspace,
         allow_outside=config.tools.allow_outside_workspace,
+        # Личные папки пользователей: вложения, incoming/outbox, заметки.
+        # Без этого корня агент их читает, но не может переименовать, удалить
+        # или разложить рядом — запись разрешена только внутри workspace.
+        extra_roots=(Path(DATA_DIR) / "users",),
     )
     for name in (
         "write_file",
@@ -188,7 +232,7 @@ def _inject_settings(registry: ToolRegistry, config: Config) -> None:
             video_tool.image_tool = image_tool
 
     # Презентации и видео: рабочая папка для готовых файлов
-    for name in ("create_presentation", "create_video", "verify_website"):
+    for name in ("create_presentation", "create_video", "verify_website", "run_macro"):
         tool = registry.get(name)
         if tool is not None and hasattr(tool, "workspace"):
             tool.workspace = config.tools.workspace
@@ -196,7 +240,7 @@ def _inject_settings(registry: ToolRegistry, config: Config) -> None:
     # Скиллы: папка и отключённые в настройках скиллы
     skills_cfg = getattr(config, "skills", None)
     if skills_cfg is not None:
-        for name in ("find_skills", "load_skill", "create_skill"):
+        for name in ("find_skills", "load_skill", "create_skill", "install_skill"):
             tool = registry.get(name)
             if tool is not None:
                 tool.skills_dir = skills_cfg.dir
@@ -208,7 +252,7 @@ def _apply_telegram(registry: ToolRegistry, config: Config) -> None:
     """Включает инструменты Telegram (файлы и реакции), если бот настроен."""
     tg = getattr(config, "telegram", None)
     ready = bool(tg and tg.enabled and tg.token and tg.allowed_users)
-    names = ("send_telegram", "react_telegram")
+    names = ("send_telegram", "react_telegram", "create_poll")
     if ready:
         for tool in telegram_tools():
             if tool.name not in registry:
@@ -216,6 +260,15 @@ def _apply_telegram(registry: ToolRegistry, config: Config) -> None:
     else:
         for name in names:
             registry.unregister(name)
+    # Стикеры — отдельный выключатель: генерация тратит кредиты провайдера.
+    stickers = getattr(config, "stickers", None)
+    if ready and getattr(stickers, "enabled", False):
+        for tool in sticker_tools():
+            if tool.name not in registry:
+                registry.register_many([tool])
+    else:
+        registry.unregister("make_sticker")
+        registry.unregister("send_sticker")
 
 
 def _apply_images(registry: ToolRegistry, config: Config) -> None:
@@ -232,7 +285,12 @@ def _apply_skills(registry: ToolRegistry, config: Config) -> None:
         if "load_skill" not in registry:
             registry.register_many(skill_tools())
     else:
-        for name in ("find_skills", "load_skill", "create_skill"):
+        for name in (
+            "find_skills",
+            "load_skill",
+            "create_skill",
+            "install_skill",
+        ):
             registry.unregister(name)
 
 
@@ -299,10 +357,25 @@ def _inject_diary(registry: ToolRegistry, config: Config) -> DiaryBook | None:
     if not getattr(config.character, "diary", False):
         return None
     book = DiaryBook(config.character.diary_file)
+    boundary = None
+    try:
+        from nemus.core.diary_guard import get_boundary
+
+        boundary = get_boundary(config)
+    except Exception:  # noqa: BLE001
+        boundary = None
     for tool_name in ("write_diary", "read_diary"):
         tool = registry.get(tool_name)
         if tool is not None:
             tool.diary = book
+            if tool_name == "read_diary":
+                tool.boundary = boundary
+    read_file = registry.get("read_file")
+    if read_file is not None and hasattr(read_file, "protected_path"):
+        read_file.protected_path = book.path
+        read_file.protected_access = (
+            boundary.access_now if boundary is not None else None
+        )
     return book
 
 
@@ -312,6 +385,41 @@ def _inject_llm(registry: ToolRegistry, llm: LLMClient) -> None:
         tool = registry.get(name)
         if tool is not None and hasattr(tool, "llm"):
             tool.llm = llm
+
+
+def _sync_modules(
+    registry: ToolRegistry,
+    config: Config,
+    manager: ModuleManager,
+    *,
+    restart: bool = False,
+) -> None:
+    """Приводит реестр и модули к состоянию из конфига.
+
+    Идемпотентна и общая для ``build_core()`` и ``Core.reload()``. Трогает
+    только инструменты, которыми владеет этот менеджер: встроенные, плагины
+    и MCP остаются на месте даже при совпадении имён.
+    """
+    manager.apply_config(config, restart=restart)
+    active = manager.registry_names()
+    for name in active:
+        if name in registry:
+            existing = registry.get(name)
+            if not (
+                isinstance(existing, ModuleToolAdapter)
+                and existing.manager is manager
+            ):
+                logger.warning(
+                    f"Модуль: имя инструмента '{name}' уже занято — пропуск."
+                )
+            continue
+        adapter = manager.tool_adapter(name)
+        if adapter is not None:
+            registry.register(adapter)
+    for name in manager.known_tool_names() - active:
+        existing = registry.get(name)
+        if isinstance(existing, ModuleToolAdapter) and existing.manager is manager:
+            registry.unregister(name)
 
 
 def build_core(
@@ -347,6 +455,10 @@ def build_core(
         f"Базовых инструментов зарегистрировано: {len(registry)} "
         f"(плагинов: {plugin_count})"
     )
+
+    # --- модули ---
+    modules = ModuleManager(config, registry)
+    _sync_modules(registry, config, modules)
 
     # --- Model Context Protocol (MCP) ---
     mcp_manager = MCPManager(config, registry)
@@ -387,6 +499,7 @@ def build_core(
         confirm=confirm,
         memory=memory,
         system_suffix=system_suffix,
+        modules=modules,
     )
 
     # Локальные инструменты дорожной карты: registry ещё mutable, агент берёт
@@ -425,4 +538,5 @@ def build_core(
         tools=list(registry),
         mcp_manager=mcp_manager,
         reminder=reminder,
+        modules=modules,
     )

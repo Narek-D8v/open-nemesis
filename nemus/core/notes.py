@@ -53,6 +53,39 @@ class NoteBook:
         items = self.notes()
         return items if limit <= 0 else items[-limit:]
 
+    def delete(self, index: int) -> str | None:
+        """Удаляет заметку по номеру в списке :meth:`notes` (с единицы).
+
+        Возвращает удалённую строку или ``None``, если такого номера нет.
+        Прочие строки файла (комментарии, ручные пометки) остаются на месте:
+        удаление не должно стирать ничего, кроме выбранной записи.
+        """
+        if index <= 0:
+            return None
+        with self._lock:
+            if not self.path.exists():
+                return None
+            lines = self.path.read_text(
+                encoding="utf-8", errors="replace"
+            ).splitlines()
+            seen = 0
+            removed: str | None = None
+            for position, line in enumerate(lines):
+                if not line.strip().startswith("- "):
+                    continue
+                seen += 1
+                if seen == index:
+                    removed = line.strip()
+                    del lines[position]
+                    break
+            if removed is None:
+                return None
+            body = "\n".join(lines).rstrip("\n")
+            self.path.write_text(
+                body + ("\n" if body else ""), encoding="utf-8"
+            )
+        return removed
+
     def search(self, query: str) -> list[str]:
         """Заметки, содержащие подстроку (без учёта регистра)."""
         q = str(query).strip().lower()
@@ -63,6 +96,62 @@ class NoteBook:
     def format_for_prompt(self, limit: int = 20) -> str:
         """Последние заметки текстом для системного промпта (или пусто)."""
         return "\n".join(self.recent(limit))
+
+    def compact(self, keep: int = 120) -> dict[str, int]:
+        """Чистит журнал: дубли долой, посторонние строки — в архив.
+
+        В ``notes.md`` должны остаться только записи вида ``- дата — текст``:
+        всё остальное (старые технические заметки, заголовки) уезжает в
+        ``notes-technical.md`` рядом, чтобы не потеряться, но и не мешать
+        промпту и чтению. Возвращает счётчики: сколько убрано и сколько
+        осталось.
+        """
+        if not self.path.exists():
+            return {"removed": 0, "kept": 0, "archived": 0}
+        with self._lock:
+            raw = self.path.read_text(encoding="utf-8", errors="replace")
+            journal: list[str] = []
+            archived: list[str] = []
+            seen: set[str] = set()
+            removed = 0
+            for line in raw.splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if not stripped.startswith("- "):
+                    archived.append(stripped)
+                    continue
+                key = stripped.lower()
+                if key in seen:
+                    removed += 1  # точный дубль
+                    continue
+                seen.add(key)
+                journal.append(stripped)
+            if keep > 0 and len(journal) > keep:
+                removed += len(journal) - keep
+                journal = journal[-keep:]
+            if archived:
+                archive = self.path.with_name(f"{self.path.stem}-technical.md")
+                existing = (
+                    archive.read_text(encoding="utf-8", errors="replace")
+                    if archive.exists()
+                    else ""
+                )
+                body = "\n".join(archived)
+                if body not in existing:
+                    with archive.open("a", encoding="utf-8") as fh:
+                        if existing and not existing.endswith("\n"):
+                            fh.write("\n")
+                        fh.write("\n## Перенесено из заметок\n" + body + "\n")
+            self.path.write_text(
+                _HEADER + "\n".join(journal) + ("\n" if journal else ""),
+                encoding="utf-8",
+            )
+        return {
+            "removed": removed,
+            "kept": len(journal),
+            "archived": len(archived),
+        }
 
 
 __all__ = ["NoteBook"]

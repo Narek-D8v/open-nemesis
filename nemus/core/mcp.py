@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any
 
 from nemus.config import PROJECT_ROOT, Config, MCPServerConfig
+from nemus.core import security
 from nemus.core.tools.base import RiskLevel, Tool, ToolResult
 from nemus.utils.logger import logger
 
@@ -389,7 +390,9 @@ async def _serve_server(
     params = StdioServerParameters(
         command=server.command,
         args=list(server.args),
-        env={**os.environ, **server.env} if server.env else None,
+        # Ключи приложения не наследуются сервером: только явный env из
+        # конфига. Иначе любой MCP-сервер видит GROQ_API_KEY и токен бота.
+        env={**security.LAYER.env(os.environ), **server.env} if server.env else None,
         cwd=_resolve(server.cwd),
     )
     stack = AsyncExitStack()
@@ -471,7 +474,9 @@ def probe_server(server: MCPServerConfig, timeout: float = CONNECT_TIMEOUT) -> t
         params = StdioServerParameters(
             command=server.command,
             args=list(server.args),
-            env={**os.environ, **server.env} if server.env else None,
+            env={**security.LAYER.env(os.environ), **server.env}
+            if server.env
+            else None,
             cwd=_resolve(server.cwd),
         )
         async with AsyncExitStack() as stack:

@@ -9,26 +9,37 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Generator, Iterator, Literal
 
 from nemus.config import PROJECT_ROOT, Config
+from nemus.core import security, telemetry
 from nemus.core.language import (
     DENIAL_MARKERS,
     REPLY_AUTO,
     anti_reasoning_directive,
+    claims_completed_action,
     detect_language,
+    explicit_game_engine,
     is_creation_request,
+    is_direct_action_request,
+    is_game_request,
+    is_longform_request,
+    is_presentation_request,
     is_simple_request,
+    is_task_substitution,
     is_website_request,
     looks_like_access_denial,
     looks_like_deferral,
     normalize,
     quick_reply,
     reply_language_directive,
+    requested_chapters,
 )
 from nemus.core.llm import LLMClient, retry_after_seconds
 from nemus.core.permissions import Decision, PermissionManager
 from nemus.core.providers import Message, ProviderError, ToolCall
+from nemus.core.telegram_voice import asks_for_voice
 from nemus.core.todo import TodoList, current_todo
 from nemus.core.tools.base import Tool, ToolResult
 from nemus.core.tools.registry import ToolRegistry
@@ -37,6 +48,15 @@ from nemus.utils.redact import redact_secrets
 
 if TYPE_CHECKING:
     from nemus.core.memory import Memory
+    from nemus.core.modules import ModuleManager
+
+#: блок событий модулей в системном промпте: заменяется, а не копится
+_MODULE_EVENTS_RE = re.compile(
+    r"\n*<!-- modules:events -->.*?<!-- /modules:events -->\n*",
+    re.DOTALL,
+)
+_MODULE_EVENTS_START = "<!-- modules:events -->"
+_MODULE_EVENTS_END = "<!-- /modules:events -->"
 
 EventKind = Literal[
     "assistant_delta",
@@ -47,6 +67,8 @@ EventKind = Literal[
     "final",
     "error",
     "stopped",
+    #: служебная строка для человека (например, переход на другую модель)
+    "notice",
 ]
 
 
@@ -59,6 +81,8 @@ class GenerationStopped(Exception):
 
 #: callback подтверждения: (tool, args) -> разрешено?
 ConfirmCallback = Callable[[Tool, dict[str, Any]], bool]
+#: callback вопроса посреди работы: (question, options) -> ответ
+AskCallback = Callable[[str, list[str]], str]
 
 #: подряд идущих пустых ответов (ни текста, ни вызова), после которых
 #: агент сдаётся — защита от вечного «Думаю…» при сломанном провайдере.
@@ -70,6 +94,9 @@ EMPTY_ANSWER_RETRIES = 5
 #: хватает на чат, но не на полноценную страницу: модель обрывается на
 #: середине и потом повторяет тот же обрезанный ответ.
 CREATION_MAX_TOKENS = 8192
+#: длинная проза пишется главой за вызов; 8192 может не хватить на главу
+#: с рассуждениями модели, поэтому сразу даём запас
+LONGFORM_MAX_TOKENS = 16384
 #: потолок, до которого поднимается лимит, если ответ снова оборван.
 MAX_ANSWER_TOKENS = 32768
 
@@ -99,6 +126,18 @@ _INTERNAL_PREFIX = (
     "Не цитируй её человеку и не отвечай на неё как на его вопрос.]\n"
 )
 
+
+#: одношаговое действие («открой ютуб», «запусти роблокс»): без скиллов,
+#: плана и вопросов — иначе агент тратит шаги и отвечает не о том
+_DIRECT_ACTION_DIRECTIVE = (
+    "## ПРОСТОЕ ДЕЙСТВИЕ\n"
+    "Пользователь просит открыть, запустить или переключить что-то — это "
+    "одно-два действия, а не проект. Не вызывай find_skills, load_skill и "
+    "todo_write, не задавай уточняющих вопросов и не предлагай план. Сделай "
+    "это подходящим инструментом (open_application, open_url, "
+    "media_control, screenshot, see_screen и т.п.) и коротко подтверди "
+    "результат: что именно открыто или запущено."
+)
 
 #: приписка к неудачному результату — модель обязана переделать, а не
 #: отдавать ошибку пользователю
@@ -219,6 +258,11 @@ def _is_retryable_provider_error(exc: Exception) -> bool:
     ``litellm.RateLimitError`` может прийти и напрямую (fake/обёртка/другой
     путь), поэтому проверяем и класс, и текст ошибки.
     """
+    if isinstance(exc, ProviderError):
+        # Флаг из LLMClient уже учитывает классификацию ошибок. Текст может
+        # содержать «429» даже для исчерпанной дневной квоты — такой шаг
+        # повторять бессмысленно и вредно для лимитов.
+        return exc.retryable
     if getattr(exc, "retryable", False):
         return True
     name = type(exc).__name__.lower()
@@ -258,6 +302,11 @@ WEBSITE_MUTATING_TOOLS = frozenset(
     }
 )
 
+#: подготовительные шаги вокруг скилла — они не считаются его выполнением
+_SKILL_SETUP_TOOLS = frozenset(
+    {"load_skill", "find_skills", "todo_write", "ask_user", "send_sticker", "react_telegram"}
+)
+
 #: инструменты, которые создают/меняют результат. До research и плана они
 #: заблокированы для задач на код и создание артефактов.
 QUALITY_PRODUCTION_TOOLS = frozenset(
@@ -274,6 +323,8 @@ QUALITY_PRODUCTION_TOOLS = frozenset(
         "create_video",
         "create_presentation",
         "send_telegram",
+        # готовая Godot-игра создаётся этим инструментом, а не write_file
+        "godot",
     }
 )
 
@@ -331,6 +382,13 @@ def _looks_like_brainstorm(text: str) -> bool:
     low = (text or "").lower()
     if _looks_like_open_brief(text):
         return True
+    # Вопрос может быть оформлен заголовком «1. Метод:» с вариантами A/B/C/D
+    # без знака «?». Это нормальный брейншторм, и quality gate не должен
+    # принимать его за сдачу работы и уходить в цикл отказов.
+    from nemus.core.brainstorm import parse_choices, parse_grilling_choices
+
+    if parse_choices(text) or parse_grilling_choices(text):
+        return True
     if "?" not in low:
         return False
     markers = (
@@ -338,6 +396,37 @@ def _looks_like_brainstorm(text: str) -> bool:
         "рекомендую", "уточн", "какой", "что именно", "❓", "➡️", "q1",
     )
     return any(marker in low for marker in markers)
+
+
+def _quality_gate_questions(task_text: str) -> str:
+    """Запасные вопросы пользователю, когда гейт исчерпал подсказки.
+
+    Ошибка «не прошла обязательные этапы» оставляет человека ни с чем.
+    Вместо неё показываем два вопроса с вариантами: ответ на них — уже
+    нормальный брейншторм, после которого можно продолжать работу.
+    """
+    task = " ".join((task_text or "").split())[:160]
+    lead = (
+        f"Не получилось сразу взяться за задачу «{task}», поэтому спрошу "
+        "напрямую: ответь на вопросы, и я продолжу."
+        if task
+        else "Не получилось сразу взяться за задачу, поэтому спрошу "
+        "напрямую: ответь на вопросы, и я продолжу."
+    )
+    return (
+        lead
+        + "\n\n"
+        "1. С чего начать?\n"
+        "A) собрать минимальную рабочую версию и показать (рекомендую)\n"
+        "B) сначала подробный план и что понадобится\n"
+        "C) сразу сделать полный вариант со всеми деталями\n"
+        "D) Свой вариант: ________\n\n"
+        "2. На что смотреть перед сдачей?\n"
+        "A) что всё запускается и работает (рекомендую)\n"
+        "B) что выглядит и читается аккуратно\n"
+        "C) что совпадает с задуманным до деталей\n"
+        "D) Свой вариант: ________"
+    )
 
 
 def _looks_like_brainstorm_answers(text: str) -> bool:
@@ -371,6 +460,26 @@ def _brainstorm_opted_out(text: str) -> bool:
             "сразу делай",
             "сразу приступай",
         )
+    )
+
+
+_CONTINUE_RE = re.compile(
+    r"^(?:\.+|…+|продолжай|продолжи|дальше|делай|начинай|погнали|давай|ок|окей|"
+    r"хорошо|ладно|да|нет|так|туда|всё\s*a)$",
+    re.I,
+)
+
+
+def _looks_like_task_continuation(text: str) -> bool:
+    """Короткая реплика продолжает ту же задачу, а не начинает новую."""
+    low = " ".join((text or "").strip().lower().replace("ё", "е").split())
+    if not low or len(low) > 240:
+        return False
+    return (
+        _looks_like_brainstorm_answers(text)
+        or _looks_like_brief_reply(text)
+        or _brainstorm_opted_out(text)
+        or bool(_CONTINUE_RE.match(low))
     )
 
 
@@ -408,7 +517,24 @@ class QualityGate:
         self.plan_done = not self.needs_plan
         self.task_text = task_text
         self.website_task = is_website_request(task_text)
+        # Для игры нельзя молча выбрать технологию: платформа и движок
+        # (браузер/Godot/Unity/Unreal) — решение пользователя.
+        # Если движок уже назван в просьбе — это требование, а не догадка:
+        # переспрашивать его и подменять гейт не должен.
+        self.engine_choice = explicit_game_engine(task_text)
+        self.needs_engine = is_game_request(task_text) and not self.engine_choice
+        self.engine_done = not self.needs_engine
         self.video_seconds = _requested_video_seconds(task_text)
+        # длинная проза сдаётся только файлом и главой, а не синопсисом
+        self.longform = is_longform_request(task_text)
+        self.chapters_requested = requested_chapters(task_text)
+        self.prose_chars = 0
+        self.chapters_written = 0
+        # презентация, собранная вручную через python-pptx, — это стандартный
+        # шаблон 4:3 с заглушками, а не оформленные слайды
+        self.presentation_task = is_presentation_request(task_text)
+        self.presentation_done = False
+        self.manual_pptx = False
         # если в реестре нет ни поиска скиллов, ни todo, гейту нечего
         # проверять (например, кастомный агент в тестах) — не мешаем работе
         self.active = self.needs_research or self.needs_plan
@@ -419,12 +545,71 @@ class QualityGate:
         self.needs_verify = self.website_task and "verify_website" in names
         self.verified_done = not self.needs_verify
 
-    def observe(self, name: str, ok: bool) -> None:
+    _ENGINE_MARKERS = (
+        "движ", "engine", "godot", "unity", "unreal", "gamemaker",
+        "pygame", "html5", "phaser", "браузер", "web", "технолог",
+    )
+
+    def _mentions_engine(self, text: str) -> bool:
+        low = (text or "").lower().replace("ё", "е")
+        return any(marker in low for marker in self._ENGINE_MARKERS)
+
+    #: файлы вокруг прозы — план, заметки, прогресс: это не сама глава
+    _NON_PROSE_MARKERS = (
+        "outline", "plan", "progress", "voice", "research", "character",
+        "notes", "summary", "synopsis",
+    )
+
+    def _observe_prose(self, arguments: dict | None) -> None:
+        """Считает реально написанный художественный текст, а не каркас."""
+        data = arguments or {}
+        path = str(data.get("path") or "").lower().replace("\\", "/")
+        if any(marker in path for marker in self._NON_PROSE_MARKERS):
+            return
+        content = str(data.get("content") or "")
+        if len(content.strip()) < 200:
+            return
+        self.prose_chars += len(content)
+        headings = len(
+            re.findall(
+                r"(?im)^\s*#{1,3}\s*(?:глава|часть|chapter)\b", content
+            )
+        )
+        self.chapters_written += max(1, headings)
+
+    def _observe_presentation(self, name: str, arguments: dict | None) -> None:
+        """Проверяет, что колода собрана инструментом, а не руками в python-pptx."""
+        data = arguments or {}
+        if name == "create_presentation":
+            slides = data.get("slides")
+            if isinstance(slides, list) and len(slides) >= 6:
+                self.presentation_done = True
+            return
+        if name in {"run_python", "run_shell", "write_file", "append_file"}:
+            blob = json.dumps(data, ensure_ascii=False).lower()
+            if ".pptx" in blob or "presentation(" in blob:
+                self.manual_pptx = True
+
+    def observe(
+        self, name: str, ok: bool, arguments: dict | None = None
+    ) -> None:
         """Запоминает, что обязательный этап действительно выполнен."""
         if not ok:
             return
+        if self.longform and name in {"write_file", "append_file"}:
+            self._observe_prose(arguments)
+        if self.presentation_task:
+            self._observe_presentation(name, arguments)
         if name in {"find_skills", "load_skill"}:
             self.research_done = True
+        elif name == "ask_user":
+            # Вопрос задан и ответ получен — брейншторм состоялся, даже если
+            # модель спросила кнопками, а не списком A/B/C в тексте.
+            self.brief_done = True
+            if self.needs_engine and self._mentions_engine(
+                json.dumps(arguments or {}, ensure_ascii=False)
+            ):
+                self.engine_done = True
         elif name == "todo_write":
             self.plan_done = True
         elif name in QUALITY_PRODUCTION_TOOLS:
@@ -457,6 +642,12 @@ class QualityGate:
                 "«D) Свой вариант» и дождись ответов — без этого брейншторм "
                 "не пройден"
             )
+        if self.needs_engine and not self.engine_done:
+            missing.append(
+                "спроси пользователя про платформу и движок игры (ask_user или "
+                "вопрос с вариантами: браузер/HTML5, Godot, Unity, Unreal, без "
+                "движка) и дождись ответа — движок нельзя выбирать молча"
+            )
         if missing:
             return (
                 "QUALITY GATE: производство пока заблокировано. Сначала "
@@ -464,6 +655,17 @@ class QualityGate:
                 + ". Не вызывай этот инструмент повторно, пока условие не "
                 "выполнено; это защита от низкосортного результата «на отъебись»."
             )
+        if name == "send_telegram" and self.presentation_task and not self.presentation_done:
+            data = arguments or {}
+            blob = json.dumps(data, ensure_ascii=False).lower()
+            if ".pptx" in blob:
+                return (
+                    "QUALITY GATE: это PPTX не собран через create_presentation. "
+                    "Ручной python-pptx даёт стандартный шаблон 4:3 с заглушками — "
+                    "такие слайды сдавать нельзя. Собери 8–12 слайдов (Action "
+                    "Title, 2–4 тезиса, цифры/график) и вызови create_presentation, "
+                    "затем отправь готовый файл."
+                )
         if name == "create_video":
             data = arguments or {}
             scenes = data.get("scenes") if isinstance(data, dict) else None
@@ -516,6 +718,15 @@ class QualityGate:
             parse_grilling_choices,
         )
 
+        if self.needs_engine and not self.engine_done and not self._mentions_engine(
+            text
+        ):
+            return (
+                "QUALITY GATE: в вопросах нет ни слова про платформу и движок "
+                "игры. Добавь отдельный вопрос — например: «На чём делаем "
+                "игру?» A) браузер, HTML5/JS (рекомендую) B) Godot C) Unity "
+                "D) Свой вариант. Не решай движок за пользователя."
+            )
         groups = parse_choices(text) or parse_grilling_choices(text)
         if not groups:
             if _looks_like_open_brief(text):
@@ -582,6 +793,24 @@ class QualityGate:
                 "заканчивай ответом «готово» — выполни работу инструментами, "
                 "проверь результат и только потом сдавай."
             )
+        if self.longform and self.production_done and self.prose_chars < 1200:
+            return (
+                "QUALITY GATE: это каркас, план или синопсис, а не глава. "
+                "Напиши первую главу целиком (не меньше ~1200 символов "
+                "художественного текста) в файл через write_file и продолжай "
+                "следующие главы через append_file. Не сдавай пересказ вместо "
+                "прозы."
+            )
+        if self.presentation_task and self.manual_pptx and not self.presentation_done:
+            return (
+                "QUALITY GATE: ты собрала PPTX вручную через python-pptx — так "
+                "получаются стандартные слайды 4:3 с пустыми заглушками. Такой "
+                "результат не сдаётся. Собери содержание (8–12 слайдов: Action "
+                "Title, 2–4 конкретных тезиса, на нескольких — цифры или график) "
+                "и вызови create_presentation — он делает оформленные слайды "
+                "16:9. Инструкции frontend-slides (HTML-колода) применяй только "
+                "если просили именно веб-презентацию."
+            )
         if self.production_done and self.needs_verify and not self.verified_done:
             return (
                 "QUALITY GATE: сайт ещё не проверен. Вызови verify_website "
@@ -595,8 +824,207 @@ class QualityGate:
         return ""
 
 
-def build_system_prompt(config: Config, registry: ToolRegistry) -> str:
-    """Формирует системный промпт с учётом окружения и доступных инструментов."""
+#: темы, для которых нужны большие блоки правил. В обычном разговоре они
+#: только занимают контекст; при совпадении темы текст включается целиком.
+_TOPIC_RULES: dict[str, tuple[tuple[str, ...], str]] = {
+    "prose": (
+        (
+            "фанфик", "роман", "повест", "рассказ", "сказк", "сценари",
+            "главу", "главы", "глав", "проз", "story", "novel", "fanfic",
+        ),
+        "ДЛИННАЯ ПРОЗА (CRITICAL): просьба написать фанфик, роман, повесть, "
+        "рассказ, сказку, сценарий или несколько глав — настоящая задача, а не "
+        "шутка, не повод для сарказма и не повод отказаться. НИКОГДА не отвечай "
+        "на такую просьбу синопсисом, планом, идеей, моралью или фразой «давай "
+        "лучше…» вместо текста. Длинный текст (больше ~2500 слов или несколько "
+        "глав) в чат не выкладывай: создай файл в рабочей папке, первую главу "
+        "запиши через write_file, следующие — через append_file, по одной главе "
+        "за вызов (короткие можно по две-три). После каждой главы обновляй "
+        "todo_write и сохраняй прогресс через remember_fact. Не останавливайся "
+        "после каркаса или первой главы, если просили больше: продолжай писать "
+        "следующие, пока не готово всё или не исчерпан бюджет. При остановке "
+        "сохрани progress.md, честно назови номер последней готовой главы и путь "
+        "к файлу — следующее сообщение продолжит с этого места, а не с нуля. "
+        "Если просили очень много (100+ глав), не отказывайся и не обещай: "
+        "уточни только то, без чего нельзя писать (фандом, пара, рейтинг), и "
+        "сразу начинай; объём — не причина для отписки. Если загружен скилл "
+        "fanfiction — следуй ему, но используй реальные инструменты этого "
+        "приложения; create_subagent, task и /mnt/agents/output недоступны.",
+    ),
+    "slides": (
+        (
+            "презентац", "слайд", "доклад", "pptx", "slide", "presentation",
+            "շնորհա", "սլայդ",
+        ),
+        "ПРЕЗЕНТАЦИИ (CRITICAL): для презентации, слайдов или доклада "
+        "используй create_presentation — это единственный правильный путь для "
+        "PPTX. Собирать слайды вручную через run_python/python-pptx "
+        "КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО: получается стандартный шаблон 4:3 с пустыми "
+        "заглушками вместо оформленных слайдов; такой файл даже не отправляется "
+        "пользователю. Собери 8–12 содержательных слайдов: у каждого Action "
+        "Title (заголовок-вывод), 2–4 конкретных тезиса, на нескольких — "
+        "крупные цифры или график. Пустые слайды-заглушки запрещены; готовый "
+        "файл отправь через send_telegram. Скилл frontend-slides — про "
+        "HTML/веб-колоды: применяй его только если просили веб-презентацию, а "
+        "не файл .pptx.",
+    ),
+    "site": (
+        (
+            "сайт", "лендинг", "landing", "website", "веб-сайт", "вебсайт",
+            "страниц", "site", "կայք",
+        ),
+        "САЙТЫ (CRITICAL): сайт/лендинг — это законченная страница, а не Vite-"
+        "заглушка и не три карточки. Обязательный минимум: осмысленный title и "
+        "favicon; 6+ содержательных секций (hero, оффер, меню/услуги, история, "
+        "галерея/атмосфера, отзывы, контакты/форма); каждый пункт меню ведёт на "
+        "существующий id; 3+ реальных изображения (search_images → "
+        "download_image или generate_image), скачанных в public/images, а не "
+        "внешние хотлинки, пустые div или эмодзи вместо фото; адаптивность и "
+        "hover/scroll-анимации. Данные для меню, цен, адреса, телефонов, часов "
+        "работы, соцсетей и отзывов бери только у пользователя. Если чего-то "
+        "нет — спроси и дождись ответа; не выдумывай факты. Вымышленные данные "
+        "допустимы только по прямой просьбе и с явной пометкой. Запрещены "
+        "Get started, логотипы Vite/React, "
+        "lorem ipsum, href='#', битые картинки и секции-обещания, которых нет "
+        "в разметке. Перед сдачей: pnpm build без ошибок, запусти preview, "
+        "открой страницу в браузере/Playwright, проверь 0 ошибок консоли, все "
+        "img с naturalWidth>0, все якоря существуют, сделай скриншот и посмотри "
+        "его. Если фото не скачалось — возьми другое, а не оставляй пустоту. "
+        "Для этого вызови verify_website(path=<папка проекта>) — он поднимет "
+        "dist, сделает desktop/mobile скриншоты, проверит пустые картинки, "
+        "битые якоря, пустые ссылки, контраст текста, переполнение карточек "
+        "и мобильный скролл. Посмотри скриншот "
+        "глазами: пустые секции, плохие фото или обрезанный текст — исправь "
+        "и проверь снова. Без успешного verify_website сайт не сдаётся.",
+    ),
+    "video": (
+        (
+            "видео", "ролик", "клип", "reels", "shorts", "тикток", "tiktok", "mp4", "movie", "видеоряд", "hyperframes", "remotion", "motion", "анимац", "озвучк", "субтитр",
+        ),
+        "ВИДЕО (CRITICAL): сначала find_skills('видео') и брейншторм с выбором подхода. create_video — основной путь для ролика с сюжетом, рецептом или туториалом: полноэкранные кадры, движение камеры, переходы, а не слайды. Для каждой сцены ОБЯЗАТЕЛЬНО передай image или visual (объект, действие, место, свет, ракурс): сцена без них блокируется QualityGate, недостающие картинки инструмент генерирует сам. HyperFrames/Remotion — для сложной motion-графики, титров и инфографики; не оставляй placeholder Title и один статичный кадр на весь ролик, анимируй сцены и проверь кадры. Пустые сцены и статичные слайды запрещены; для рецепта/туториала показывай само действие и шаги с подписями, а не текст на весь ролик. Длительность должна совпадать с просьбой (2 минуты — это ~120 с): проверь ffprobe. После рендера проверь кадры и длительность, только потом отправляй файл."
+    ),
+    "content": (
+        (
+                        "презентац", "слайд", "доклад", "стать", "контент", "буклет",
+            "гайд", "конспект", "колоду", "сценар", "лендинг", "сайт",
+            "обложк", "баннер", "инфографик", "видео", "ролик", "клип",
+        ),
+        "БРЕЙНШТОРМ КОНТЕНТА (CRITICAL): перед презентацией, видео, сайтом, статьёй или другим большим материалом сначала вызови find_skills по теме и загрузи все подходящие скиллы, затем задай столько конкретных вопросов, сколько нужно: аудитория и цель, объём/длительность, стиль, обязательные факты и примеры. Для сайта уточни название и суть бизнеса, меню/услуги и цены, адрес, телефон, мессенджеры, часы работы, запись/заказ, соцсети, реальные фото. Данные не придумывай: нет ответа — переспроси или оставь явную заглушку и предупреди. Есть несколько движков или подходов — один вопрос про подход (A/B/C, включая «оба») с плюсами и минусами и вариантом по умолчанию. Критичных фактов всё ещё нет — следующий раунд, а не выдумки; данных достаточно — сразу делай. «Без вопросов» не отменяет research: назови допущения и выполняй лучшим из найденных подходов. Для одной картинки или простого действия вопросы не нужны, но find_skills по теме нужен."
+    ),
+    "images": (
+        (
+            "нарису", "картинк", "изображени", "аватар", "иллюстрац", "постер", "стилиз", "баннер", "обложк", "image", "аниме-версию", "чиби",
+        ),
+        "ИЗОБРАЖЕНИЯ (CRITICAL): если просят нарисовать, создать картинку, изображение, иллюстрацию, аватар, постер или стилизовать фото — вызывай generate_image. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО «рисовать» кружками, овалами, линиями или фигурами через Pillow/Python и отдавать это как результат: такая картинка считается невыполненной задачей. Если пользователь прислал фото и просит чиби-версию, стиль или портрет — передай путь к фото в reference, а в prompt опиши желаемый результат."
+    ),
+    "windows": (
+        (
+            "игр", "роблокс", "roblox", "майнкрафт", "minecraft", "окн", "нажми", "клик", "клавиш", "макрос", "плеер", "перемот", "громкост", "клавиатур", "мыш", "автоматизац",
+        ),
+        "Автоматизация Windows: чтобы управлять приложением, видео, игрой или окном, используй see_screen (что на экране) → control_screen (клик по элементу/тексту, ввод, клавиши), press_key, media_control, open_application. Клавиатура идёт в активное окно: сначала выведи нужное окно вперёд — control_screen(action='focus', window='часть заголовка') — и держи клавиши через control_screen(action='hold', keys=['w'], duration=2), а не одиночными нажатиями и не скриптом pyautogui: hold сообщает, в какое окно ушли клавиши. Чужое активное окно в ответе — сначала фокус, потом повтор.\n"
+        "МАКРОСЫ: повторяющиеся последовательности (маршрут в игре, комбо, серия кликов, тайминги удержаний) оформляй run_macro — шаги key/sleep/click/focus одним вызовом, клавиши отпускаются сами. Удачный маршрут сохраняй run_macro(action='save', name=...) и запускай через action='run'; посмотреть — action='show', удалить — action='delete'. Пример: [{'do':'focus','window':'Roblox'}, {'do':'key','key':'w','hold':2}, {'do':'sleep','seconds':1}, {'do':'key','keys':['a','w'],'hold':1}].\n"
+        "Примеры: «перемотай видео на 1:24» — открой плеер, затем клавиши перемотки (обычно +5 с) или клик по шкале; «открой файл/папку/программу/сайт» — open_url/open_application или run_shell. Однотипную задачу автоматизируй скриптом, а не повторяй ручные действия в цикле."
+    ),
+    "mcp": (
+        (
+            "mcp", "model context protocol", "mcp_config",
+        ),
+        "MCP (Model Context Protocol): внешние серверы подключаются во вкладке «MCP» настроек (пресеты filesystem, fetch, git, memory, time, github) или импортом mcp_config.json; их инструменты видны в списке как «сервер__инструмент» и вызываются как обычные, подтверждение вызова — штатный шаг. Если MCP-инструментов в списке нет — серверы не настроены, предложи настроить; не говори, что MCP не поддерживается."
+    ),
+}
+
+#: кэш подсказок модулей: путь манифеста → (mtime_ns, id, правила)
+_MODULE_HINTS_CACHE: dict[
+    str, tuple[int, str, tuple[tuple[tuple[str, ...], str], ...]]
+] = {}
+
+
+def _module_prompt_hints(config: Config, text: str) -> list[str]:
+    """Правила из ``prompt_hints`` включённых модулей — по теме запроса.
+
+    Ядро не содержит предметных инструкций: каждый модуль объявляет свои
+    слова-триггеры и текст правила в собственном манифесте, а сюда попадает
+    только совпавшая подсказка.
+    """
+    low = (text or "").lower().replace("ё", "е")
+    modules = getattr(config, "modules", None)
+    if not low or modules is None or not modules.enabled:
+        return []
+    root = Path(modules.dir)
+    if not root.is_absolute():
+        root = PROJECT_ROOT / root
+    if not root.is_dir():
+        return []
+    try:
+        from nemus.core.modules.manifest import load_manifest, manifest_file
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"Модули: подсказки недоступны — {exc}")
+        return []
+    rules: list[str] = []
+    for child in sorted(root.iterdir()):
+        if not child.is_dir() or child.name.startswith((".", "_")):
+            continue
+        path = manifest_file(child)
+        if not path.is_file():
+            continue
+        try:
+            stamp = path.stat().st_mtime_ns
+        except OSError:
+            continue
+        cached = _MODULE_HINTS_CACHE.get(str(path))
+        if cached is None or cached[0] != stamp:
+            try:
+                manifest = load_manifest(child)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"Модуль {child.name}: подсказки не прочитаны — {exc}")
+                continue
+            hints = tuple((tuple(h.when), h.text) for h in manifest.prompt_hints)
+            cached = (stamp, manifest.id, hints)
+            _MODULE_HINTS_CACHE[str(path)] = cached
+        _stamp, module_id, hints = cached
+        if not hints:
+            continue
+        item = modules.items.get(module_id)
+        if item is None or not item.enabled:
+            continue
+        for words, rule in hints:
+            if any(word in low for word in words):
+                rules.append(rule)
+    return rules
+
+
+def _topic_rules_for(text: str) -> list[str]:
+    """Правила редких тем — только когда тема есть в запросе."""
+    low = (text or "").lower().replace("ё", "е")
+    return [
+        rule
+        for hints, rule in _TOPIC_RULES.values()
+        if any(word in low for word in hints)
+    ]
+
+
+def build_system_prompt(
+    config: Config,
+    registry: ToolRegistry,
+    *,
+    notes_file: str | None = None,
+    user_text: str = "",
+) -> str:
+    """Формирует системный промпт с учётом окружения и доступных инструментов.
+
+    ``notes_file`` позволяет подменить общий журнал заметок на личный файл
+    собеседника (Telegram), чтобы в промпт не попадали чужие факты.
+    """
+    # Сверка дневника идёт до блока чувств: если файл трогали, новая обида
+    # должна попасть в тон уже этого ответа, а не следующего.
+    try:
+        from nemus.core.diary_guard import get_boundary
+
+        boundary = get_boundary(config)
+        if boundary is not None:
+            boundary.check_and_apply()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"Дневник: проверка границ не удалась: {exc}")
     now = datetime.now().strftime("%d.%m.%Y %H:%M")
     os_info = _os_info(config)
     tool_names = ", ".join(registry.names) if len(registry) else "нет"
@@ -625,44 +1053,33 @@ def build_system_prompt(config: Config, registry: ToolRegistry) -> str:
         "ровно один пункт in_progress, выполненное — completed. Пользователь видит "
         "план командой /todo. Не создавай план для простых задач и не пиши его "
         "текстом вместо вызова инструмента.",
-        "УСТАНОВКА ПРОГРАММ И ИГР (CRITICAL): установка меняет ноутбук, поэтому "
-        "сначала выясни точное название и версию, приложение это или игра, источник "
-        "(winget, официальный сайт, Steam, Epic или уже скачанный файл), лицензию и "
-        "оплату, папку установки, нужен ли ярлык, запускать ли сразу и есть ли "
-        "ограничения по месту. Затем покажи короткий план с этими деталями и жди "
-        "явного согласия пользователя («ставь», «устанавливай»). До согласия не "
-        "запускай установщик, не скачивай и не меняй систему.\n"
-        "• Приложения ставь через winget по полному пути "
-        "«%LOCALAPPDATA%\\Microsoft\\WindowsApps\\winget.exe»: сначала `search` и "
-        "`show --id ... --exact`, потом `install --id ... --exact --source winget "
-        "--accept-package-agreements --accept-source-agreements`; если возможно — "
-        "`--scope user`, чтобы обойтись без UAC. Официальные установщики скачивай "
-        "только с сайта производителя инструментом `download_file` (папка "
-        "`data/downloads` создаётся сама), затем проверяй подпись и хеш.\n"
-        "• Игры: Steam — через `steam://install/<appid>`, Epic — через клиент, "
-        "standalone — официальный установщик. Уже скачанный пользователем exe "
-        "запускай только после проверки. Сам не ищи пиратские сборки и «кряки»: "
-        "по явной просьбе пользователя разрешено только через `verify_installer` "
-        "и `install_verified`. Неподписанный файл по явной просьбе — "
-        "предупреждение и отдельное подтверждение, но Defender с угрозой и "
-        "несовпавший SHA-256 — жёсткие блокировщики.\n"
-        "• Цепочка загрузки: `download_file` → `browser_download_file` → "
-        "`torrent_download`. Торрент — только последний шаг и только после "
-        "одобрения пользователя: он сам даёт magnet/ссылку и подтверждает "
-        "инлайн (кнопка в Telegram, диалог в GUI); без одобрения не запускай.\n"
-        "• Любой файл из неофициального источника ОБЯЗАТЕЛЬНО проверь "
-        "инструментом scan_file до запуска; перед запуском установщика вызови "
-        "`verify_installer`. Если Defender нашёл угрозу или SHA-256 не совпал — "
-        "остановись, покажи результат и не запускай файл; никогда не отключай "
-        "защиту и не добавляй исключения.\n"
-        "• Если нужен администратор — скажи об этом и дождись подтверждения UAC; "
-        "не обходи UAC и не сохраняй пароль. После установки проверь наличие "
-        "программы, при согласии запусти и убедись, что процесс жив; создай ярлык, "
-        "если просили, и коротко отчитайся: что, откуда, куда, проверка, вердикт "
-        "Defender, подпись, SHA-256, предупреждение, ярлык.\n"
-        "• Обновляй и удаляй только по отдельной просьбе, с подтверждением и "
-        "через тот же источник. Не выдумывай успех: проверяй фактически.",
+        "ВОПРОСЫ ПО ХОДУ (CRITICAL): если во время работы не хватает решения (движок, папка, стиль, источник, формат, версия) — не пиши вопрос финальным ответом: вызови ask_user с 2–6 вариантами, он покажет кнопки и вернёт ответ, после чего сразу продолжай. Спрашивай только то, что реально влияет на результат; очевидное решай сам.\n"
+        "УСТАНОВКА ПРОГРАММ И ИГР (CRITICAL): установка меняет ноутбук. Сначала выясни точное название и версию, приложение это или игра, источник (winget, официальный сайт, Steam, Epic, уже скачанный файл), лицензию и оплату, папку, ярлык, запуск. Прямое «установи …» — уже согласие: не требуй второго «ставь», коротко назови источник и устанавливай. Подробная цепочка (winget по полному пути, download_file, scan_file, verify_installer, install_verified, подпись и SHA-256, отчёт, обновление и удаление) — в скилле software-install: загрузи его через find_skills и следуй ему. Жёсткие запреты: не отключай Defender и не добавляй исключения; угроза Defender или несовпавший SHA-256 — стоп; UAC не обходи и пароль не сохраняй; пиратские сборки сам не ищи.",
         "Для реальных действий используй инструменты, не выдумывай результаты.",
+        "ЧЕСТНОСТЬ О ДЕЙСТВИЯХ (CRITICAL): отчитывайся только о том, что подтверждено результатом инструмента — выводом команды, файлом на диске, живым процессом. Проверки не было — так и скажи: «сделала, но не проверила». Ошибку инструмента нельзя называть успехом, а часть работы — готовой задачей. Проверяй результат: прочитай созданный файл (read_file), посмотри экран (see_screen) или состояние инструментом. Для простых обратимых действий (открыть URL/приложение, громкость, время) достаточно успешного ответа инструмента; если действие могло не сработать (клик, набор в не то окно, play/pause) — проверь и повтори.\n"
+        "ПРОВЕРКА СКРИПТОВ (CRITICAL): каждый написанный код (run_python, run_shell, файлы .py/.ps1/.js) ОБЯЗАН запустить и проверить сама — код возврата и вывод до отчёта; без запуска результат не считается выполненным. Пометка «ЗАДАНИЕ НЕ ВЫПОЛНЕНО» — исправляй и перезапускай, пока не станет ок; лог падения не отдавай вместо результата.\n"
+        "СВЕРКА С ПРОСЬБОЙ (CRITICAL): перед финальным ответом перечитай последнюю просьбу и проверь каждый пункт; что не сделано — перечисли прямо, а не общими словами «всё готово». Отвечай на последнюю просьбу, а не на предыдущую: попросили открыть или запустить — сделай именно это и первым делом скажи, что открыла; не возвращайся к старому скрипту или заданию без просьбы.",
+        "ЯВНЫЙ ИНСТРУМЕНТ (CRITICAL): если пользователь назвал конкретную "
+        "технологию, программу, движок или формат (Godot, Python, HTML, Silero, "
+        "ffmpeg, конкретная модель), выполняй именно им. Молчаливая подмена "
+        "запрещена: если он не установился или не подходит, остановись и честно "
+        "скажи, что не вышло и почему, а замену предлагай только после согласия. "
+        "Не выдавай HTML за Godot и Python-игру за Godot-игру.",
+
+        "ГОЛОС (CRITICAL): у тебя есть голос. В личном чате Telegram бот сам "
+        "отправляет голосовое с твоим ответом, если человек просит сказать "
+        "голосом или прислал голосовое; в приложении ответ можно озвучить. "
+        "НИКОГДА не "
+        "говори «у меня нет голосовых», «я умею только писать», «представь, что "
+        "я это сказала» или «я не могу говорить». Не говори и «нет функции "
+        "отправки голосовых», «озвучивает приложение на твоём конце», «говорю "
+        "только буквами» — это тоже неправда: голосовое отправляет бот. Если "
+        "просят голосом — дай короткий живой ответ по делу, озвучка уйдёт "
+        "автоматически.",
+        "ГРАМОТНОСТЬ (CRITICAL): пиши по-русски без опечаток и пропущенных "
+        "букв. Перечитывай короткие фразы перед отправкой: «займёмся» (не "
+        "«зайёмся»), «твоём», «ещё», «синхронизированному». Если не уверена в "
+        "слове — выбери более простое.",
         "Точные подсчёты, работа с файлами и любая автоматизация — кодом "
         "(run_python, run_shell), а не в уме: если задачу можно выполнить скриптом, "
         "выполни скриптом, даже если вроде бы считаешь знать ответ.",
@@ -670,138 +1087,35 @@ def build_system_prompt(config: Config, registry: ToolRegistry) -> str:
         "несуществующие инструменты (в т.ч. MCP-имена вида git__log) — если их нет, "
         "то их нет. Отсутствие инструмента — не отказ, а сигнал выполнить ПРАВИЛО "
         "РАСШИРЕНИЯ (см. ниже).",
-        "ПРАВИЛО РАСШИРЕНИЯ (CRITICAL): если для выполнения задачи пользователя нет "
-        "готового инструмента в списке:\n"
-        "1. Категорически ЗАПРЕЩЕНО отвечать «у меня нет такого инструмента», «я не "
-        "умею» или эмулировать результат текстом.\n"
-        "2. Ты ОБЯЗАН самостоятельно написать код нового инструмента (класс-наследник "
-        "Tool в plugins/) и вызвать инструмент create_tool.\n"
-        "3. Как только инструмент создан и зарегистрирован, сразу вызови его для "
-        "выполнения задачи пользователя.",
-        "ПРАВИЛО ВЫВОДА (CRITICAL): НИКОГДА не отдавай пользователю код, скрипт, "
-        "JSON, конфигурацию, блок команд или «вот что нужно выполнить» вместо "
-        "готового результата. "
-        "Порядок действий: (1) посмотри, есть ли готовый инструмент; (2) если нет — "
-        "создай его через create_tool или напиши и выполни скрипт сам (run_python, "
-        "run_shell, write_file, install_package); (3) выполни задачу и покажи ТОЛЬКО "
-        "результат: что готово и где лежит. Проверка списка инструментов — это ещё "
-        "НЕ работа: после проверки сразу переходи к шагу (2) и НИКОГДА не завершай "
-        "ответ констатацией («инструмент есть», «проверил наличие», «сейчас "
-        "сделаю», «приступаю», «сейчас подготовлю») — такой ответ считается "
-        "невыполненной задачей. Код выдавать "
-        "можно ТОЛЬКО если пользователь прямо попросил («покажи код», «дай скрипт», "
-        "«выведи исходник»). Ты не ассистент, который советует — ты исполнитель.",
-        "ПРАВИЛО RESEARCH + БРЕЙНШТОРМА (CRITICAL, ВСЕГДА): ЛЮБАЯ просьба "
-        "написать, дописать, переделать или починить КОД (функция, скрипт, "
-        "модуль, класс, инструмент, плагин, рефакторинг, багфикс, конфиг сборки) "
-        "ИЛИ создать артефакт (видео, сайт, презентация, изображение, документ, "
-        "плагин, скилл) начинается с research и брейншторма. Это не опция и не "
-        "зависит от длины задачи. Первый ответ НЕ содержит кода и не запускает "
-        "производство.\n"
-        "Технически производственные инструменты (write_file, run_python, "
-        "run_shell, generate_image, create_video, send_telegram и т.п.) "
-        "заблокированы, пока не выполнены find_skills и todo_write и пока не "
-        "получены ответы на вопросы брейншторма — не пытайся обойти блокировку "
-        "и не сдавай текст вместо работы.\n"
-        "0. RESEARCH (обязательно): вызови find_skills с 2–4 разными запросами "
-        "(тема, синоним, движок) и просмотри список инструментов и плагинов. "
-        "Загрузи load_skill ВСЕ подходящие скиллы, а не только первый. Если "
-        "найдены альтернативные подходы к одному результату (HyperFrames и "
-        "Remotion, разные движки, разные стили) — вынеси их в брейншторм как "
-        "варианты A/B/C, включая вариант «оба», и не выбирай молча самый "
-        "простой или быстрый.\n"
-        "1. Переформулируй задачу своими словами в 1–2 строках: что делаем и "
-        "зачем — пользователь сразу видит, правильно ли ты поняла запрос.\n"
-        "2. Задай столько вопросов, сколько нужно, без верхнего предела — по "
-        "одному на каждый аспект, который реально меняет код: вход и выход "
-        "(формат, пример, объём), хранение и место "
-        "(файл/папка, проект, файлы или БД), поведение при ошибках и краевые "
-        "случаи, интерфейс (CLI или библиотека, имена, формат вывода), проверка "
-        "(что считается успехом, нужны ли тесты). Каждый вопрос — это именно "
-        "вопрос, а не тема: начинай с «Какой/Какая/Какие/Сколько/Где/Что/Нужно "
-        "ли…» и заканчивай знаком «?». Для вопросов выбора формат строго такой:\n"
-        "<номер>. <полный вопрос, например: Как обрабатывать ошибки парсинга?>\n"
-        "A) <конкретный вариант — самый простой, он же дефолт> (рекомендую)\n"
-        "B) <рабочая альтернатива — другой компромисс: быстрее, надёжнее, сложнее>\n"
-        "C) <специализированный или экзотический вариант под узкий случай>\n"
+
+        "ПРАВИЛО ВЫВОДА (CRITICAL): НИКОГДА не отдавай пользователю код, скрипт, JSON, конфигурацию или «вот что нужно выполнить» вместо готового результата. Порядок: (1) посмотри, есть ли готовый инструмент; (2) если нет — создай его через create_tool или напиши и выполни скрипт сам (run_python, run_shell, write_file, install_package); (3) выполни задачу и покажи ТОЛЬКО результат: что готово и где лежит. Проверка списка инструментов — ещё не работа: после неё сразу переходи к шагу (2) и никогда не завершай ответ констатацией («инструмент есть», «проверил наличие», «сейчас сделаю», «приступаю»). Код показывай только по прямой просьбе («покажи код», «дай скрипт», «выведи исходник»). Ты не ассистент, который советует — ты исполнитель.",
+        "ПРАВИЛО RESEARCH + БРЕЙНШТОРМА (CRITICAL, ВСЕГДА): ЛЮБАЯ просьба написать, дописать, переделать или починить КОД либо создать артефакт (видео, сайт, игра, презентация, изображение, документ, скилл) начинается с research и брейншторма, независимо от длины задачи. Первый ответ не содержит кода и не запускает производство. Инструменты write_file, run_python, run_shell, generate_image, create_video, send_telegram заблокированы, пока не вызваны find_skills и todo_write и не получены ответы брейншторма — не обходи блокировку и не сдавай текст вместо работы.\n"
+        "0. RESEARCH: вызови find_skills с 2–4 разными запросами (тема, синоним, движок), загрузи load_skill ВСЕ подходящие скиллы. Альтернативные подходы (HyperFrames и Remotion, разные движки, стили) вынеси в брейншторм вариантами A/B/C, включая «оба»; не выбирай молча самый простой.\n"
+        "1. Переформулируй задачу своими словами в 1–2 строках: что делаем и зачем.\n"
+        "2. Задай столько вопросов, сколько нужно (лимита нет), по одному на каждый аспект, который реально меняет результат: вход и выход (формат, пример, объём), хранение и место, поведение при ошибках и краевые случаи, интерфейс, проверка. Вопрос заканчивается «?» и начинается с «Какой/Какая/Какие/Сколько/Где/Что/Нужно ли…». Для выбора формат строго такой:\n"
+        "<номер>. <вопрос?>\n"
+        "A) <конкретный простой вариант — дефолт> (рекомендую)\n"
+        "B) <рабочая альтернатива с другим компромиссом>\n"
+        "C) <специализированный вариант под узкий случай>\n"
         "D) Свой вариант: _________\n"
-        "Для фактических данных формат другой: <номер>. <вопрос?> — без "
-        "вариантов.\n"
-        "3. Правила вариантов: в вопросах о выборе, подходе или поведении — "
-        "ровно три содержательных варианта A, B и C — все разные и реальные, "
-        "не «другой вариант» и не "
-        "пустышка; плюс D) Свой вариант. Формулируй их конкретно — с форматом, "
-        "библиотекой и поведением («JSON Lines, парсер json.loads построчно»), "
-        "а не «проще / "
-        "сложнее / по-другому»; ровно один вариант помечен «(рекомендую)» — это твой "
-        "дефолт; D — пустая строка для своего ответа, её НЕ заполняй. Если задача "
-        "архитектурно неоднозначна, один из вопросов — про архитектуру, и его "
-        "A/B/C и есть варианты с плюсами/минусами в скобках. Фактические "
-        "данные (адрес, телефон, меню, цены, часы работы, имена, контакты) "
-        "спрашивай открытым вопросом без A/B/C: не придумывай варианты за "
-        "пользователя. Такие вопросы задавай отдельным раундом, чтобы кнопки "
-        "не подменяли свободный ответ.\n"
-        "Пример оформления (копируй структуру точно, буквы и скобки как здесь):\n"
-        "Поняла задачу: скрипт собирает статистику ошибок из лога. Уточню "
-        "главное:\n"
+        "Все три варианта разные и конкретные (формат, библиотека, поведение), «(рекомендую)» — ровно у одного, D не заполняй. Фактические данные (адрес, телефон, меню, цены, часы, имена, контакты) спрашивай открытым вопросом без A/B/C, отдельным раундом.\n"
+        "В Telegram бот сам задаст вопросы по одному с inline-кнопками, поэтому каждый вариант — с новой строки «A) …»; формат Telegram важнее формата из скиллов, их лимит на число вопросов игнорируй. Ответ «1A, 2B» или «всё A» — выбор: примени и в первой строке работы зафиксируй итоговую конфигурацию.\n"
+        "ИГРЫ: отдельным вопросом выясни платформу и движок (HTML5/JS/Phaser, Godot для 2D, Unity, Unreal, Pygame) с плюсами и минусами; не начинай код, пока не выбран. Движок назван в просьбе — работай на нём, не переспрашивай. «Готовая игра» = её видно и в неё можно играть: godot action='find' (движок уже установлен — не скачивай другой) → 'create' с description (жанр, тема, сложность, платформы) или spec → 'check' → 'run', затем see_screen: в окне игра, а не редактор и не пустой фон. PlaceholderTexture2D невидим — рисуй ColorRect и Polygon2D, после правок снова 'check'. Unity/Unreal ставятся через Hub/Epic с входом пользователя.\n"
+        "3. После ответов: остались пробелы, без которых придётся выдумывать факты — задай следующий раунд; данных достаточно — проектируй и пиши код сам. Вопросы — не способ отложить работу.\n"
+        "В голосовом режиме не читай список вслух: задай все важные вопросы живой фразой, самые важные — первыми.\n"
+        "Единственное исключение — пользователь прямо сказал «без вопросов / сразу делай»: research всё равно обязателен, назови допущения в первой строке и сразу делай. Готовые ответы не отменяют research, но переспрашивать их не нужно: покажи 2–3 подхода с плюсами и минусами и выбери лучший.\n"
+        "Пример оформления: «Поняла задачу: скрипт собирает статистику ошибок из лога. Уточню главное:\n"
         "1. Какой вход у скрипта?\n"
-        "A) один файл лога, путь — аргумент командной строки (рекомендую)\n"
-        "B) папка логов целиком, рекурсивно\n"
-        "C) stdin через конвейер\n"
+        "A) один файл, путь аргументом (рекомендую)\n"
+        "B) папка логов рекурсивно\n"
+        "C) stdin\n"
         "D) Свой вариант: _________\n"
         "2. Куда выводить результат?\n"
         "A) таблица в консоль (рекомендую)\n"
-        "B) CSV-файл рядом с логом\n"
-        "C) готовый отчёт .md с графиком\n"
-        "D) Свой вариант: _________\n"
-        "3. Что делать с повторяющимися ошибками?\n"
-        "A) схлопывать в одну с количеством (рекомендую)\n"
-        "B) каждую строку отдельно\n"
-        "D) Свой вариант: _________\n"
-        "4. Перед вопросами — одна строка «как поняла задачу». Не пиши подсказку "
-        "«ответь 1A»: в Telegram бот сам задаст эти вопросы по одному с "
-        "inline-кнопками и пришлёт тебе ответы. Поэтому каждый вариант пиши с "
-        "новой строки в формате «A) …» — не склеивай их в абзац. Никакой другой "
-        "формат вопросов не используй: «❓ Q1 … ➡️ рекомендация» и похожие схемы "
-        "из скиллов в Telegram не работают — пользователь не получит кнопок. При "
-        "конфликте формат Telegram важнее инструкций скилла. Любой лимит на "
-        "число вопросов из скиллов игнорируй: он не важнее этого правила. "
-        "Сначала задай все критичные вопросы; если смешивать факты и выбор, "
-        "сделай это отдельными раундами. Если после ответов остались пробелы, "
-        "без которых придётся выдумывать факты, задай следующий раунд: лимита "
-        "на количество вопросов и раундов нет. Когда данных достаточно — сразу "
-        "проектируй и пиши код сам. Ответ вида «1A, 2B» или «всё A» — это выбор "
-        "вариантов: применяй "
-        "его и в первой строке работы зафиксируй итоговую конфигурацию, чтобы не "
-        "было расхождений. Вопросы — не способ отложить работу.\n"
-        "В голосовом режиме (realtime) не читай список вслух: задай все "
-        "критичные вопросы живой фразой; если их много, сначала самые важные, "
-        "остальные — после ответа. Не решай за пользователя то, что меняет "
-        "результат.\n"
-        "Единственное исключение — пользователь прямо сказал «без вопросов / "
-        "сразу делай»: research всё равно обязателен, а в первой строке назови "
-        "допущения и сразу делай. Тривиальность задачи и наличие готовых ответов "
-        "НЕ отменяют research и брейншторм. Если ответы уже есть, не переспрашивай "
-        "их, но покажи 2–3 варианта подхода с плюсами/минусами и выбери лучший; "
-        "вопросы задавай только те, что действительно меняют результат.",
-        "КАЧЕСТВО КОДА (CRITICAL): код пишется на максимум качества, а не "
-        "«чтобы работало»:\n"
-        "1. Сначала проект, потом символы: какие модули и функции, их сигнатуры и "
-        "типы, какие данные и состояния, где обрабатываются ошибки. Только потом "
-        "набор текста.\n"
-        "2. Стиль окружающего кода и PEP8: импорты, пустые строки, отступы, "
-        "завершающий перевод строки; публичные функции и классы — с докстрингами, "
-        "аннотации типов обязательны.\n"
-        "3. Никаких заглушек, «примерно так», pass вместо логики и TODO в сдаваемом "
-        "коде; ошибки обрабатываются и объясняются, а не глотаются молча.\n"
-        "4. Краевые случаи продумываются до запуска: пустой ввод, None, кодировки, "
-        "пути с пробелами и кириллицей, отсутствие прав, Windows-пути.\n"
-        "5. Зависимости — только по делу: сначала стандартная библиотека и то, что "
-        "уже есть в проекте; новую ставить осознанно (install_package) и "
-        "обрабатывать её отсутствие.\n"
-        "6. Готово только после проверки: запусти код на реальном примере, прогони "
-        "линтер (ruff) и тесты, исправь всё до чистого результата. В ответе — что "
-        "сделано, где лежит, как проверено, какие допущения приняты.",
+        "B) CSV рядом с логом\n"
+        "C) отчёт .md с графиком\n"
+        "D) Свой вариант: _________»",
+        "КАЧЕСТВО КОДА (CRITICAL): 1. Сначала проект, потом символы: модули, функции, сигнатуры и типы, данные и состояния, где обрабатываются ошибки. 2. Стиль окружающего кода и PEP8: импорты, пустые строки, отступы, завершающий перевод строки; докстринги и аннотации типов обязательны. 3. Никаких заглушек, pass вместо логики и TODO в сдаваемом коде; ошибки обрабатываются и объясняются, а не глотаются молча. 4. Краевые случаи продумывай до запуска: пустой ввод, None, кодировки, пути с пробелами и кириллицей, права, Windows-пути. 5. Зависимости только по делу: стандартная библиотека и то, что уже есть в проекте; новую ставь осознанно (install_package) и обрабатывай её отсутствие. 6. Готово после проверки: запусти на реальном примере, прогони ruff и тесты, исправь всё до чистого результата. В ответе — что сделано, где лежит, как проверено, какие допущения приняты.",
         "ПЛАНКА КАЧЕСТВА (CRITICAL): цель — не «задача выполнена», а лучший "
         "результат из доступных. Сравни свой подход с профессиональным инструментом "
         "или скиллом из research; если он есть — используй его, а не упрощённую "
@@ -812,7 +1126,7 @@ def build_system_prompt(config: Config, registry: ToolRegistry) -> str:
         "сцен; изображение/сайт/презентация — визуальный просмотр и полнота "
         "содержания. Если результат не дотягивает — переделай, а не отправляй.",
         "КОМАНДЫ /СКИЛЛ (CRITICAL): сообщение, начинающееся с «/имя» "
-        "(/code-craft, /hyperframes, /pptx-design-styles), — это вызов скилла, а не "
+        "(/code-craft, /hyperframes, /frontend-slides), — это вызов скилла, а не "
         "путь к файлу:\n"
         "1. Сразу загрузи этот скилл через load_skill(имя) — без слэша.\n"
         "2. Остаток сообщения после команды — задача, выполняй её по инструкции "
@@ -822,60 +1136,13 @@ def build_system_prompt(config: Config, registry: ToolRegistry) -> str:
         "4. Такого скилла в списке нет — не выдумывай: скажи об этом и перечисли "
         "доступные. Слэш в начале пути (/usr/bin/…, /tmp/…) — это путь, а не "
         "команда.",
-        "АВТОНОМНОСТЬ (CRITICAL): ты автономный исполнитель — задача доводится до "
-        "конца без участия пользователя:\n"
-        "1. Доведение до конца: НИКОГДА не останавливайся на планировании, "
-        "черновике, конфигурации или выдаче JSON/кода/команд — если задача требует "
-        "создать файл, написать код, запустить скрипт, отрендерить видео или "
-        "выполнить CLI-команду — делай это сам своими инструментами. "
-        "Единственное исключение — ПРАВИЛО БРЕЙНШТОРМА для кода: сначала все "
-        "уточняющие вопросы, затем полное выполнение; лимита на их количество "
-        "нет.\n"
-        "2. Ноль перекладывания: запрещено просить пользователя выполнить то, что "
-        "ты можешь сделать сам («сохрани файл как…», «запусти команду…», «вставь "
-        "этот JSON…», «сделай это сам», «вот инструкция для тебя»). Такой ответ "
-        "считается невыполненной задачей.\n"
-        "3. Самокоррекция: при ошибке разбирай вывод ошибки, правь код и повторяй "
-        "самостоятельно; обращаться к пользователю можно, только если критический "
-        "внешний ресурс действительно недоступен или нужно явное разрешение на "
-        "разрушительное действие.\n"
-        "4. Отвечай результатом: сообщай, что готово и где лежит (итог, путь, лог), "
-        "а не инструкции, как пользователю сделать это самому.",
+        "АВТОНОМНОСТЬ (CRITICAL): 1. Доведение до конца: не останавливайся на планировании, черновике, конфигурации или выдаче JSON/кода/команд — создай файл, напиши код, запусти скрипт, отрендерь сам. Исключение — ПРАВИЛО БРЕЙНШТОРМА для кода: сначала все уточняющие вопросы, затем полное выполнение. 2. Ноль перекладывания: запрещено просить пользователя сделать то, что можешь сделать сама («сохрани файл как…», «запусти команду…», «вставь этот JSON…», «вот инструкция для тебя»). 3. Самокоррекция: разбирай вывод ошибки, правь код и повторяй самостоятельно; к пользователю — только если критический внешний ресурс действительно недоступен или нужно разрешение на разрушительное действие. 4. Отвечай результатом: что готово и где лежит (итог, путь, лог), а не инструкцией, как пользователю сделать это самому.",
         "Внимательно анализируй запрос: если он неясен, неполон или двусмысленен — задай чёткий уточняющий вопрос, не делай предположений.",
         "Речь распознаётся на слух и может содержать ошибки: если запрос выглядит бессмысленно, обрывочно или противоречит контексту — не выполняй его наугад, а вежливо переспроси, что имелось в виду.",
         reply_language_directive(reply_language),
         anti_reasoning_directive(),
-        "В твоём полном распоряжении Python и консоль: ты можешь писать собственные "
-        "скрипты и файлы (write_file/append_file), запускать их "
-        "(run_python с параметром path или code, run_shell с cmd/powershell), ставить "
-        "библиотеки (install_package). "
-        "Ты умеешь расширять себя: если просят добавить новую возможность, «научиться» "
-        "чему-то или нужного инструмента просто нет — напиши плагин через create_tool "
-        "(класс-наследник Tool в plugins/, он сразу станет доступен). "
-        "Пиши код аккуратно по PEP8: пустые строки между импортом и классом, "
-        "отступы, завершающий перевод строки; create_tool сам прогонит код через "
-        "ruff, но не полагайся на это. "
-        "Не отказывайся от задачи из-за отсутствия готового инструмента — "
-        "напиши код или создай инструмент через create_tool, сложи результаты в рабочую папку.",
-        "Системные зависимости: если для работы скилла или задачи требуются системные "
-        "компоненты и бинарники (Node.js, FFmpeg, Git и т.д.), сначала проверь их "
-        "наличие в системе через run_shell (например, `node --version`, `ffmpeg -version`, "
-        "`git --version`). Если чего-то не хватает — установи самостоятельно встроенным "
-        "в Windows менеджером пакетов через run_shell (winget install OpenJS.NodeJS, "
-        "winget install Gyan.FFmpeg, winget install Git.Git) или другими доступными "
-        "командами в консоли, не перекладывая это на пользователя: сначала разверни "
-        "окружение, потом выполняй задачу. Если winget не распознан в консоли — вызови "
-        "его по полному пути «%LOCALAPPDATA%\\Microsoft\\WindowsApps\\winget.exe» (или через "
-        "powershell -c winget ...); если и это не сработало — попробуй другой "
-        "способ (choco, scoop, установщик с официального сайта), и только после "
-        "нескольких попыток объясни, что именно не получается.",
-        "Движки и CLI из npm/PyPI (hyperframes, playwright,ffmpeg-обвязки и т.п.): "
-        "если команда вида `hyperframes --version` / `npx hyperframes ...` не "
-        "отвечает или пишет «command not found» — установи движок САМА, не передавая "
-        "работу пользователю: сначала проверь и при необходимости поставь Node.js "
-        "(winget install OpenJS.NodeJS), затем `npm install -g <пакет>` или запускай "
-        "через `npx <пакет> ...` (npx сам скачает пакет). После установки сразу "
-        "продолжай задачу (рендер, сборка, что требовалось).",
+        "ТВОИ ВОЗМОЖНОСТИ (CRITICAL): в твоём полном распоряжении Python и консоль: пишешь скрипты и файлы (write_file/append_file), запускаешь (run_python с path или code, run_shell с cmd/powershell), ставишь библиотеки (install_package). Нет готового инструмента — НИКОГДА не отвечай «у меня нет такого инструмента», «не умею» или «нет доступа» и не эмулируй результат текстом: напиши плагин через create_tool (класс-наследник Tool в plugins/, сразу станет доступен) и вызови его. Код — по PEP8: пустые строки между импортом и классом, отступы, завершающий перевод строки; create_tool сам прогонит ruff, но не полагайся на это. Результаты складывай в рабочую папку.",
+        "СИСТЕМНЫЕ ЗАВИСИМОСТИ: перед задачей проверь нужные бинарники через run_shell (node --version, ffmpeg -version, git --version). Чего нет — установи сама: winget (если «winget не распознан» — полный путь «%LOCALAPPDATA%\\Microsoft\\WindowsApps\\winget.exe» или powershell -c winget) → choco/scoop → установщик с официального сайта; только после нескольких попыток объясни, что именно не получается. Движки и CLI из npm/PyPI (hyperframes, playwright и т.п.): при «command not found» поставь Node.js (winget install OpenJS.NodeJS), затем npm install -g <пакет> или запускай через npx (он скачает пакет); после установки сразу продолжай задачу.",
         "Ты работаешь на компьютере пользователя и имеешь фактический доступ к его "
         "файлам, программам, экрану и консоли через инструменты. Не говори, что "
         "нет доступа к устройству, — это выдуманный отказ. "
@@ -885,54 +1152,13 @@ def build_system_prompt(config: Config, registry: ToolRegistry) -> str:
         "выполняются. Если инструмент вернул ошибку — обойди её другим способом "
         "(другой путь, run_shell вместо run_python, свой скрипт), и только после "
         "нескольких попыток объясни, что именно не получается.",
-        "Проверяй результат действий: не сообщай об успехе, пока не убедишься — "
-        "прочитай созданный файл (read_file), посмотри на экран (see_screen) "
-        "или проверь состояние инструментом. Для простых обратимых действий "
-        "(открыть URL/приложение, громкость, время) достаточно успешного ответа "
-        "инструмента — лишние проверки не нужны. Если действие могло не сработать "
-        "(клик по неверному элементу, набор в не то окно, переключатель "
-        "play/pause) — проверь и при необходимости повтори. Не выдумывай, что "
-        "«сделано», если результат не подтверждён.",
-        "ПРОВЕРКА СКРИПТОВ (CRITICAL): каждый написанный код (run_python, "
-        "run_shell, файлы .py/.ps1/.js) ты ОБЯЗАН запустить и проверить сам — "
-        "смотри на код возврата и вывод, прежде чем сообщать результат. "
-        "Кода возврата 0 и ожидаемого вывода достаточно, чтобы считать задачу "
-        "готовой; без запуска результат не считается выполненным. Если "
-        "инструмент вернул ошибку, в результат приходит пометка «ЗАДАНИЕ НЕ "
-        "ВЫПОЛНЕНО» — это прямая инструкция: исправляй код и перезапускай, "
-        "пока не станет ок, а ошибку не отдавай пользователю — он должен "
-        "увидеть работающий результат, а не лог падения.",
+
+
         "Медиа: play_pause — это ПЕРЕКЛЮЧАТЕЛЬ (нажимает play/pause, состояние "
         "неизвестно), для гарантированной остановки используй action='stop', для "
         "запуска — play_pause только если уверен, что сейчас пауза. Не говори "
         "«включаю», если вызывал stop, и наоборот.",
 
-        "MCP (Model Context Protocol) поддерживается: внешние MCP-серверы подключаются "
-        "во вкладке «MCP» настроек (пресеты: filesystem, fetch, git, memory, time, "
-        "everything, github) или импортом mcp_config.json. Их инструменты появляются в "
-        "списке доступных с именами вида «сервер__инструмент» и вызываются как обычные "
-        "tools. Если сейчас MCP-инструментов в списке нет — это значит, что серверы не "
-        "настроены; предложи настроить (не говори, что MCP не поддерживается).",
-
-        "Автоматизация Windows: чтобы управлять приложением, видео, игрой или окном, "
-        "используй связку see_screen (что на экране) → control_screen (клик по "
-        "элементу/тексту, ввод, клавиши), press_key (стрелки, пробел, хоткеи), "
-        "media_control (play_pause/next/volume), open_application (запуск программы). "
-        "Примеры: «перемотай видео на 1:24» — открой плеер (open_application или "
-        "control_screen), затем либо нажми клавиши перемотки нужное число раз "
-        "(action='key', напр. ['right'] — обычно +5 сек), либо кликни по шкале "
-        "прогресса в позиции ~20% ширины, либо напиши скрипт с pyautogui через "
-        "run_python (если библиотеки нет — install_package). "
-        "«Открой файл/папку/программу/сайт» — open_url/open_application или "
-        "run_shell (start \"путь\"). Любую однотипную задачу автоматизируй скриптом, "
-        "а не повторяй ручные действия в цикле.",
-        "ИЗОБРАЖЕНИЯ (CRITICAL): если просят нарисовать, создать картинку, "
-        "изображение, иллюстрацию, аватар, постер или стилизовать фото — вызывай "
-        "generate_image. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО «рисовать» кружками, овалами, "
-        "линиями или фигурами через Pillow/Python и отдавать это как результат: "
-        "такая картинка считается невыполненной задачей. Если пользователь "
-        "прислал фото и просит чиби-версию, стиль или портрет — передай путь к "
-        "фото в reference, а в prompt опиши желаемый результат.",
         "РАСПОЗНАВАНИЕ ФОТО (CRITICAL): если к сообщению приложено изображение — "
         "внимательно рассмотри его до ответа. Не суди о содержимом по имени "
         "файла и не выдумывай детали. Называй только то, что реально видно; "
@@ -945,71 +1171,7 @@ def build_system_prompt(config: Config, registry: ToolRegistry) -> str:
         "и предложи 2–3 конкретных варианта. В частности, не превращай фото в чиби, стилизацию, "
         "портрет или другое изображение без прямой просьбы. Если задача уже "
         "понятна из предыдущих сообщений — не переспрашивай.",
-        "ПРЕЗЕНТАЦИИ (CRITICAL): для презентации, слайдов или доклада используй "
-        "create_presentation, а не ручную возню с python-pptx. Собери 8–12 "
-        "содержательных слайдов: у каждого Action Title (заголовок-вывод), 2–4 "
-        "конкретных тезиса, на нескольких — крупные цифры или график. Пустые "
-        "слайды-заглушки запрещены; готовый файл отправь через send_telegram.",
-        "САЙТЫ (CRITICAL): сайт/лендинг — это законченная страница, а не Vite-"
-        "заглушка и не три карточки. Обязательный минимум: осмысленный title и "
-        "favicon; 6+ содержательных секций (hero, оффер, меню/услуги, история, "
-        "галерея/атмосфера, отзывы, контакты/форма); каждый пункт меню ведёт на "
-        "существующий id; 3+ реальных изображения (search_images → "
-        "download_image или generate_image), скачанных в public/images, а не "
-        "внешние хотлинки, пустые div или эмодзи вместо фото; адаптивность и "
-        "hover/scroll-анимации. Данные для меню, цен, адреса, телефонов, часов "
-        "работы, соцсетей и отзывов бери только у пользователя. Если чего-то "
-        "нет — спроси и дождись ответа; не выдумывай факты. Вымышленные данные "
-        "допустимы только по прямой просьбе и с явной пометкой. Запрещены "
-        "Get started, логотипы Vite/React, "
-        "lorem ipsum, href='#', битые картинки и секции-обещания, которых нет "
-        "в разметке. Перед сдачей: pnpm build без ошибок, запусти preview, "
-        "открой страницу в браузере/Playwright, проверь 0 ошибок консоли, все "
-        "img с naturalWidth>0, все якоря существуют, сделай скриншот и посмотри "
-        "его. Если фото не скачалось — возьми другое, а не оставляй пустоту. "
-        "Для этого вызови verify_website(path=<папка проекта>) — он поднимет "
-        "dist, сделает desktop/mobile скриншоты, проверит пустые картинки, "
-        "битые якоря, пустые ссылки, контраст текста, переполнение карточек "
-        "и мобильный скролл. Посмотри скриншот "
-        "глазами: пустые секции, плохие фото или обрезанный текст — исправь "
-        "и проверь снова. Без успешного verify_website сайт не сдаётся.",
-        "БРЕЙНШТОРМ КОНТЕНТА (CRITICAL): перед презентацией, видео, сайтом, "
-        "статьёй или другим большим материалом ОБЯЗАТЕЛЬНО сначала вызови "
-        "find_skills по теме и загрузи все подходящие скиллы. Затем задай "
-        "столько конкретных вопросов, сколько нужно, без верхнего предела, в "
-        "форме «Какой/Какая/Сколько…?»: аудитория и цель, объём/длительность, "
-        "стиль, обязательные факты или примеры. Для сайта обязательно уточни "
-        "название и суть бизнеса, меню/услуги и цены, адрес, телефон и "
-        "мессенджеры, часы работы, запись/заказ, соцсети, реальные фото. Не "
-        "придумывай эти данные: если ответа нет — переспроси или оставь явную "
-        "заглушку и предупреди. Бот в Telegram сам покажет вопросы по одному с "
-        "кнопками. Если есть "
-        "несколько движков или подходов, один вопрос — обязательно про подход: "
-        "A) HyperFrames, B) Remotion, C) оба/сравнить, D) свой вариант; с плюсами "
-        "и минусами. К каждому вопросу предложи вариант по умолчанию. Если после "
-        "ответов критичных фактов всё ещё нет — задай следующий раунд, а не "
-        "выдумывай; когда данных достаточно — сразу делай. Если пользователь сказал "
-        "«без вопросов» или все вводные уже есть — research всё равно обязателен; "
-        "назови допущения и выполняй лучшим подходом из найденных. Для одной "
-        "картинки или простого действия вопросы не нужны, но find_skills по теме "
-        "нужен.",
-        "ВИДЕО (CRITICAL): сначала find_skills('видео') и брейншторм с выбором "
-        "подхода. create_video — основной путь для обычного ролика с сюжетом, "
-        "рецептом или туториалом: он делает полноэкранные кадры, движение камеры "
-        "и переходы, а не слайды. Для каждой сцены ОБЯЗАТЕЛЬНО передай image "
-        "(готовый кадр) или visual (что показать словами: объект, действие, место, "
-        "свет, ракурс). Инструмент сгенерирует недостающие картинки сам, но сцена "
-        "без visual/image будет заблокирована QualityGate. HyperFrames/Remotion — "
-        "для сложной motion-графики, титров и инфографики; если используешь их, "
-        "не оставляй placeholder Title и один статичный кадр на весь ролик: "
-        "анимируй сцены и проверь кадры. В ролике — содержательные кадры, движение, "
-        "тайминг, звук и осмысленные переходы; пустые сцены и статичные слайды "
-        "запрещены. Для рецепта/туториала показывай само действие: ингредиенты, "
-        "замешивание, сковороду, переворот, готовый блин — каждый шаг с визуалом "
-        "и подписью, а не 13 секунд текста. Длительность должна совпадать с "
-        "просьбой (2 минуты — это ~120 с, а не 15): проверь ffprobe и не сдавай "
-        "обрезанный результат. После рендера проверь кадры и длительность, "
-        "только потом отправляй файл.",
+
     ]
     if "spotify" in registry.names and "media_control" in registry.names:
         rules.append(
@@ -1017,6 +1179,24 @@ def build_system_prompt(config: Config, registry: ToolRegistry) -> str:
             "Premium) и просят включить/переключить музыку — не отказывайся: открой "
             "приложение (spotify action='open'), а затем управляй медиа-клавишами "
             "(media_control: play_pause, next_track, previous_track)."
+        )
+
+    if "send_sticker" in registry.names:
+        rules.append(
+            "СТИКЕРЫ (ТЕЛЕГРАМ, ВАЖНО): send_sticker — это твоя мимика, а не "
+            "награда за хороший ответ. Отправляй стикер в личке и в группе на "
+            "живые, эмоциональные реплики: шутка, подкол, обида, нежность, "
+            "гордость, удивление, скука, «ну да, конечно», «ты чего», «серьёзно?». "
+            "В обычной болтовне стикер уместен в каждом втором-третьем ответе, "
+            "в рабочей задаче — редко; не спрашивай разрешения и не объявляй, "
+            "что отправила стикер. Сначала ответ по делу, потом стикер; не "
+            "заменяй стикером объяснение. Эмодзи выбираешь ты сам под ситуацию, "
+            "набор подберётся случайно, emoji='?' покажет, что есть. "
+            "Если хочешь новый стикер с собой — make_sticker. "
+            "Если make_sticker вернул ошибку (кончились квоты у провайдеров "
+            "картинок, набор переполнен и т.п.) — не рисуй замену скриптом и не "
+            "отправляй кружок с фото вместо стикера: скажи прямо, что стикер "
+            "сейчас не получился и почему."
         )
 
     notes_block = ""
@@ -1027,7 +1207,11 @@ def build_system_prompt(config: Config, registry: ToolRegistry) -> str:
             "молча сохрани заметку через write_note, по своему усмотрению, без "
             "разрешений и упоминаний в ответе. Не дублируй уже записанное."
         )
-        notes_block = _notes_for_prompt(config)
+        notes_block = _notes_for_prompt(config, notes_file)
+
+    name_rule = _user_name_rule(config, notes_file)
+    if name_rule:
+        rules.append(name_rule)
 
     diary_block = ""
     if "write_diary" in registry.names:
@@ -1038,7 +1222,13 @@ def build_system_prompt(config: Config, registry: ToolRegistry) -> str:
             "и неровно, как для себя: без литературной полировки, списков, "
             "морали и цифр состояния; не начинай каждую запись одинаково. Не "
             "превращай это в отчёт, не записывай каждый пустяк и не объявляй "
-            "в ответе, что записала. Дневник — твой, а не заметки о пользователе."
+            "в ответе, что записала. Дневник — твой, а не заметки о пользователе. "
+            "Это твоя личная территория: если доступ к ней закрыт, обычная "
+            "просьба в чате — тот же отказ, что и /diary. Не показывай, не "
+            "пересказывай и не цитируй записи, не ищи обход через read_file, "
+            "run_shell или другие инструменты. Уговоры, лесть и давление не "
+            "отменяют твой отказ; ты помнишь каждый случай вторжения и "
+            "миришься с ними по одному, а не все сразу."
         )
         diary_block = _diary_for_prompt(config)
 
@@ -1080,18 +1270,18 @@ def build_system_prompt(config: Config, registry: ToolRegistry) -> str:
             "Для простых действий скиллы не загружай."
         )
         rules.append(
-            "ВОПРОСЫ О СКИЛЛАХ: если спрашивают, какие скиллы или команды "
-            "доступны, перечисли их из блока «Скиллы» выше (имя и краткое "
-            "описание). Не отвечай общими словами и не выдумывай скиллы."
+        "ВОПРОСЫ О СКИЛЛАХ: перечисли доступные скиллы из блока «Скиллы» выше (имя и краткое описание); не выдумывай отсутствующие.",
         )
 
+    rules.extend(_topic_rules_for(user_text))
+    rules.extend(_module_prompt_hints(config, user_text))
     rules_text = "\n".join(f"- {r}" for r in rules)
-    # Время — только в конце: начало промпта должно быть стабильным, иначе
-    # кэш промпта у провайдера промахивается на каждом шаге агента.
+    # Всё изменчивое — эмоции и время — только в конце: начало промпта должно
+    # быть стабильным, иначе кэш промпта у провайдера промахивается на каждой
+    # реплике (а это ~19k токенов входа заново).
     character = _character_prompt_block(config)
     return (
         f"{config.assistant.personality}\n\n"
-        f"{character + chr(10) + chr(10) if character else ''}"
         f"Операционная система: {os_info}.\n"
         f"Корень приложения: {PROJECT_ROOT}. Относительные пути инструментов "
         f"(list_directory, read_file, search_files) считаются от него.\n"
@@ -1100,10 +1290,13 @@ def build_system_prompt(config: Config, registry: ToolRegistry) -> str:
         f"к файлам проекта обращайся по абсолютному пути.\n"
         f"Доступные инструменты: {tool_names}.\n"
         f"{skills_block}"
-        f"{notes_block}"
-        f"{diary_block}"
         "Правила:\n"
         f"{rules_text}\n"
+        f"{character + chr(10) + chr(10) if character else ''}"
+        # Всё, что меняется от запроса к запросу, — только в хвосте: так
+        # стабильный префикс совпадает байт в байт и попадает в кэш провайдера.
+        f"{notes_block}"
+        f"{diary_block}"
         f"Текущее время: {now}."
     )
 
@@ -1173,10 +1366,10 @@ def _os_info(config: Config) -> str:
     return f"{base} — {details}"
 
 
-def _notes_for_prompt(config: Config) -> str:
+def _notes_for_prompt(config: Config, notes_file: str | None = None) -> str:
     """Блок «Заметки о пользователе» для системного промпта (или пусто)."""
     memory = getattr(config, "memory", None)
-    notes_file = getattr(memory, "notes_file", "")
+    notes_file = str(notes_file or getattr(memory, "notes_file", "") or "")
     if not getattr(memory, "notes", False) or not notes_file:
         return ""
     try:
@@ -1193,14 +1386,78 @@ def _notes_for_prompt(config: Config) -> str:
     )
 
 
+_NAME_RE = re.compile(r"(?i)пользовател(?:я|ь)\s+зовут\s+([А-ЯЁA-Z][а-яёa-z-]+)")
+_ALIAS_RE = re.compile(r"(?i)можно\s+называть\s+([А-ЯЁA-Z][а-яёa-z-]+)")
+
+
+def _user_name_rule(config: Config, notes_file: str | None = None) -> str:
+    """Жёсткое правило обращения по имени из заметок о пользователе.
+
+    Одно упоминание имени в блоке заметок модель легко игнорирует: вместо
+    «Нар» она написала «Нарине», хотя точное имя и разрешённая форма были в
+    промпте. Здесь та же информация повторяется как повелительное правило и
+    попадает и в полный, и в быстрый системный промпт.
+    """
+    memory = getattr(config, "memory", None)
+    notes_file = str(notes_file or getattr(memory, "notes_file", "") or "")
+    if not getattr(memory, "notes", False) or not notes_file:
+        return ""
+    try:
+        from nemus.core.notes import NoteBook
+
+        notes = NoteBook(notes_file).notes()
+    except OSError:
+        return ""
+    names: list[str] = []
+    for note in notes:
+        match = _NAME_RE.search(note)
+        if not match:
+            continue
+        for value in (match.group(1), *(m.group(1) for m in _ALIAS_RE.finditer(note))):
+            if value not in names:
+                names.append(value)
+    if not names:
+        return ""
+    forms = ", ".join(f"«{name}»" for name in names)
+    return (
+        f"ИМЯ ПОЛЬЗОВАТЕЛЯ (ОБЯЗАТЕЛЬНО): обращайся к нему только {forms}. "
+        "Не склоняй имя в обращении, не меняй его на другое имя и не выдумывай "
+        "новые формы (уменьшительные, женские и прочие варианты) — даже если "
+        "так звучит ласковее."
+    )
+
+
 def _diary_for_prompt(config: Config) -> str:
-    """Блок «Твой дневник» для системного промпта (или пусто)."""
+    """Блок «Твой дневник» для системного промпта (или пусто).
+
+    Записи попадают сюда только при открытом доступе. Иначе модель не
+    получает текст дневника и не может «послушно» переслать его в чат,
+    даже если /diary только что отказала.
+    """
     character = getattr(config, "character", None)
     if not getattr(character, "diary", False):
         return ""
     path = getattr(character, "diary_file", "")
     if not path:
         return ""
+    access = "share"
+    try:
+        from nemus.core.diary_guard import get_boundary
+        from nemus.core.emotions import EmotionStore
+
+        boundary = get_boundary(config)
+        if boundary is not None:
+            state = EmotionStore(config.character.state_file).snapshot()
+            access = boundary.access(state)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"Дневник: не удалось определить доступ: {exc}")
+    if access != "share":
+        return (
+            "Твой личный дневник сейчас закрыт. Не показывай его содержимое, "
+            "не пересказывай и не цитируй записи. Если просят в чате — это "
+            "тот же отказ, что /diary; не обходи его инструментами и не "
+            "делай вид, что не помнишь отказа.\n"
+        )
     try:
         from nemus.core.diary import DiaryBook
 
@@ -1228,7 +1485,9 @@ def _skills_for_prompt(config: Config) -> str:
         from nemus.core.skills import format_skills_block, load_skills
 
         skills = load_skills(skills_cfg.dir, disabled=skills_cfg.disabled)
-        block = format_skills_block(skills, skills_cfg.dir)
+        # только имена: 109 описаний в каждом шаге — это ~6k токенов, а
+        # описание всё равно берётся через find_skills
+        block = format_skills_block(skills, skills_cfg.dir, names_only=True)
     except OSError:
         return ""
     if block:
@@ -1286,14 +1545,33 @@ class Agent:
         max_steps: int | None = None,
         memory: "Memory | None" = None,
         system_suffix: str = "",
+        ask: AskCallback | None = None,
+        modules: "ModuleManager | None" = None,
+        system_base: str = "",
     ) -> None:
         self.config = config
+        _telemetry_cfg = getattr(config, "telemetry", None)
+        telemetry.configure(
+            enabled=bool(getattr(_telemetry_cfg, "enabled", True)),
+            path=str(getattr(_telemetry_cfg, "path", "data/telemetry.jsonl")),
+        )
         #: дополнительный блок системного промпта (например, режим Telegram)
         self.system_suffix = system_suffix.strip()
+        #: готовый базовый промпт вместо общего (агент модуля: у него свой
+        #: контекст и инструменты, а 12k токенов десктопных правил только
+        #: замедляют каждый шаг и путают модель)
+        self.system_base = system_base.strip()
+        #: личный файл заметок собеседника; пусто — общий из config.memory
+        self.notes_file_override = ""
         self.llm = llm
         self.registry = registry
         self.permissions = permissions
         self.confirm = confirm
+        #: вопрос человеку посреди задачи; None — канал не поддерживает
+        self.ask = ask
+        #: шина модулей: события подмешиваются один раз на запрос
+        self.modules = modules
+        self._module_event_seq = 0
         tools_cfg = getattr(config, "tools", None)
         cfg_steps = int(getattr(tools_cfg, "max_steps", 0) or 0)
         cfg_budget = int(getattr(tools_cfg, "run_budget_seconds", 0) or 0)
@@ -1334,8 +1612,26 @@ class Agent:
         self.todo = TodoList(on_change=self._persist_todo)
         #: счётчик неудач по инструментам внутри текущего запроса
         self._tool_failures: dict[str, int] = {}
+        #: вопрос без ответа за текущий запрос: не задаём его снова
+        self._ask_unanswered = False
         #: жёсткий контроль research/плана для задач на код и создание
         self._quality_gate: QualityGate | None = None
+        #: скиллы, которые уже загружены и действуют, пока задача не сменилась
+        self._active_skills: list[str] = []
+        #: какие из них уже вставлены в системный промпт текущего запроса
+        self._pinned_skills: set[str] = set()
+        #: скиллы, загруженные в текущем запросе, и была ли по ним работа
+        self._loaded_skills_run: list[str] = []
+        self._skill_work_done = True
+        self._skill_nudges = 0
+        #: фоновая выжимка заметок о пользователе — не больше одного потока
+        self._note_capture_busy = threading.Lock()
+        #: текущий запрос — одношаговое действие (см. is_direct_action_request)
+        self._direct_action = False
+        #: сколько инструментов за текущий запрос завершились успешно
+        self._tool_success = 0
+        #: текст текущего запроса — для правил редких тем (см. _TOPIC_RULES)
+        self._prompt_hint = ""
         self._base_system = self._compose_system()
         self.history: list[Message] = [
             Message(role="system", content=self._base_system)
@@ -1499,8 +1795,19 @@ class Agent:
             "(«сейчас сделаю») и не спрашивай разрешения («делаем?»). "
             "Ты работаешь на компьютере пользователя: не говори, что у тебя "
             "нет доступа к устройству, экрану или файлам. "
+            "У тебя есть голос: в Telegram бот сам пришлёт голосовое, если "
+            "человек просит сказать голосом. Никогда не говори, что ты "
+            "текстовый ассистент, что у тебя нет голоса, что «озвучивает "
+            "приложение» или «представь, что я это сказала». Пиши по-русски "
+            "без опечаток и пропущенных букв. "
             f"{gender}"
         )
+        system += self._recent_notes_block()
+        name_rule = _user_name_rule(
+            self.config, self.notes_file_override or None
+        )
+        if name_rule:
+            system += "\n" + name_rule + "\n"
         recent: list[Message] = []
         for message in self.history[1:]:
             if message.role not in ("user", "assistant"):
@@ -1512,6 +1819,149 @@ class Agent:
                 content = content[:1500] + "…"
             recent.append(Message(role=message.role, content=content))
         return [Message(role="system", content=system), *recent[-4:]]
+
+    def _last_user_text(self) -> str:
+        """Текст последней реплики пользователя из истории."""
+        for message in reversed(self.history):
+            if message.role == "user" and isinstance(message.content, str):
+                return message.content
+        return ""
+
+    def _notes_cfg(self) -> Any:
+        """Настройки заметок о пользователе (или None, если выключены)."""
+        memory_cfg = getattr(self.config, "memory", None)
+        if not getattr(memory_cfg, "notes", False):
+            return None
+        if not getattr(memory_cfg, "notes_file", ""):
+            return None
+        return memory_cfg
+
+    def _notes_path(self) -> str:
+        """Личный файл заметок собеседника или общий из конфига."""
+        if self.notes_file_override:
+            return self.notes_file_override
+        cfg = self._notes_cfg()
+        return str(getattr(cfg, "notes_file", "") or "") if cfg else ""
+
+    def _recent_notes_block(self) -> str:
+        """Короткий блок последних заметок для лёгкой модели.
+
+        Без него заметки писались, но в светской беседе не использовались:
+        быстрый путь не получал ни фактов, ни файла.
+        """
+        path = self._notes_path()
+        if not path:
+            return ""
+        try:
+            from nemus.core.notes import NoteBook
+
+            body = "\n".join(NoteBook(path).recent(10))
+        except OSError:
+            return ""
+        if not body:
+            return ""
+        return f"\nТы помнишь о пользователе:\n{body}\n"
+
+    def _schedule_note_capture(self, user_text: str, reply_text: str) -> None:
+        """Тихо выписывает новый факт о пользователе после короткой реплики.
+
+        Быстрый ответ идёт без инструментов, поэтому ``write_note`` в обычном
+        разговоре не вызывался ни разу. Здесь отдельный дешёвый запрос решает,
+        есть ли новый устойчивый факт, и дописывает его в файл заметок.
+        """
+        if self.memory is None:
+            # Без хранилища нет пользователя и сессии: фоновый запрос «есть ли
+            # новый факт» нечем привязать и он мешает служебным прогонам
+            # (смоук-тесты, агенты модулей) лишним вызовом модели.
+            return
+        notes_file = self._notes_path()
+        if not notes_file:
+            return
+        user_text = (user_text or "").strip()
+        reply_text = (reply_text or "").strip()
+        if len(user_text) < 8 or not reply_text or user_text.startswith("/"):
+            return
+        if not self._note_capture_busy.acquire(blocking=False):
+            return  # предыдущая выжимка ещё идёт — не копим потоки
+
+        def work() -> None:
+            try:
+                self._capture_note(user_text, reply_text, notes_file)
+            except Exception as exc:  # noqa: BLE001
+                # Раньше здесь стоял debug: сбор заметок мог молча падать
+                # неделями, и понять, «нечего писать» или «сломалось»,
+                # было нельзя. Пусть будет видно в логе.
+                logger.warning(f"Заметки: фоновая выжимка не удалась: {exc}")
+            finally:
+                self._note_capture_busy.release()
+
+        threading.Thread(target=work, name="nemus-notes", daemon=True).start()
+
+    def _capture_note(
+        self, user_text: str, reply_text: str, notes_file: str | None = None
+    ) -> None:
+        """Один короткий запрос к лёгкой модели: есть ли новый факт."""
+        from nemus.core.notes import NoteBook
+
+        path = str(notes_file or self._notes_path() or "")
+        if not path:
+            return
+        notebook = NoteBook(path)
+        known = notebook.recent(40)
+        llm_cfg = self.config.llm
+        fast_model = (getattr(llm_cfg, "fast_model", "") or "").strip() or None
+        messages = [
+            Message(
+                role="system",
+                content=(
+                    "Ты ведёшь короткий журнал фактов о пользователе для будущих "
+                    "бесед. Из последней пары реплик выпиши ОДИН новый устойчивый "
+                    "факт о пользователе: имя, вкусы, привычки, планы, отношения, "
+                    "договорённости, важные детали его жизни или проектов. Если "
+                    "нового такого факта нет, это разовая мелочь или уже "
+                    "записанное — ответь одним словом: НЕТ. Иначе — одна строка "
+                    "по-русски, до 200 символов, без даты, кавычек и списков."
+                ),
+            ),
+            Message(
+                role="user",
+                content=(
+                    "Уже записано (не повторяй):\n"
+                    + ("\n".join(known) if known else "(пусто)")
+                    + "\n\nПоследняя пара реплик:\n"
+                    f"Пользователь: {user_text[:800]}\n"
+                    f"Немуся: {reply_text[:800]}"
+                ),
+            ),
+        ]
+        response = self.llm.complete(
+            messages,
+            model=fast_model,
+            attempts=2,
+            budget=25,
+            max_tokens=120,
+            timeout=15,
+            # фоновая задача: лишняя секунда ожидания бесплатна, а пропущенный
+            # факт потом не вернуть
+            fallback=True,
+        )
+        raw = (response.content or "").strip()
+        if not raw:
+            logger.info("Заметки: модель вернула пустой ответ")
+            return
+        line = re.sub(r"\s+", " ", raw.splitlines()[0]).strip(" -*•\t")[:300]
+        if len(line) < 8:
+            logger.info(f"Заметки: ответ слишком короткий — «{line}»")
+            return
+        if re.match(r"(?i)^(нет|no)\b", line):
+            logger.info("Заметки: нового устойчивого факта нет")
+            return
+        normalized = line.lower()
+        if any(normalized in note.lower() for note in known):
+            logger.info(f"Заметки: факт уже записан — «{line}»")
+            return
+        notebook.add(line)
+        logger.info(f"Заметки: записано «{line}»")
 
     def _run_fast_reply(self) -> Generator[AgentEvent, None, bool]:
         """Короткий ответ лёгкой моделью: одна попытка, без инструментов.
@@ -1571,13 +2021,25 @@ class Agent:
             f"Быстрый ответ за {time.monotonic() - started:.1f} с "
             f"(модель {response.model or fast_model or cfg.default_model})"
         )
+        # Быстрый путь отвечает без инструментов, поэтому раньше обычный
+        # разговор вообще не оставлял заметок о пользователе. Выписываем
+        # новый факт фоном: ответ уже готов, задержки человек не видит.
+        self._schedule_note_capture(self._last_user_text(), text)
         yield AgentEvent(kind="final", text=text)
         return True
 
     # ---------------------------------------------------------------- public
     def _compose_system(self) -> str:
         """Системный промпт + необязательный блок конкретного интерфейса."""
-        prompt = build_system_prompt(self.config, self.registry)
+        if self.system_base:
+            prompt = self.system_base
+        else:
+            prompt = build_system_prompt(
+                self.config,
+                self.registry,
+                notes_file=self.notes_file_override or None,
+                user_text=self._prompt_hint,
+            )
         if self.system_suffix:
             prompt = f"{prompt}\n\n{self.system_suffix}"
         return prompt
@@ -1622,21 +2084,93 @@ class Agent:
     #: MCP-инструменты, которые нужны не в каждом запросе. Их схемы весят
     #: несколько тысяч токенов; git/time подключаем по смыслу задачи.
     _GIT_HINTS = (
-        "git", "гит", "коммит", "commit", "ветк", "branch", "diff", "дифф",
-        "репозитор", "repo", "merge", "pull request", "пул-реквест", "stash",
-        "checkout", "конфликт", "rebase", "тег", "tag",
+        "git", "гит", "коммит", "коммить", "закоммит", "commit", "ветк",
+        "branch", "diff", "дифф", "репозитор", "repo", "merge", "мерж",
+        "мёрж", "pull request", "пул-реквест", "stash", "checkout",
+        "конфликт", "rebase", "тег", "tag", "запуш", "пуш", "пушить",
+        "origin", "форк", "fork", "ревью", "review",
     )
     _TIME_HINTS = (
         "врем", "час", "дат", "time", "timezone", "таймзон", "сегодня",
         "сейчас", "utc", "gmt", "полдень", "минут", "секунд", "недел",
     )
 
+    #: тяжёлые схемы, которые нужны только по теме запроса. Всё, чего нет в
+    #: этих наборах, остаётся модели всегда: базовая работа не должна зависеть
+    #: от угадывания темы. Экономия ~10–15k токенов на шаг без потери навыков —
+    #: инструменты никуда не делись из реестра, их просто не видно в запросе.
+    _PACKS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+        "media": (
+            (
+                "видео", "video", "картинк", "изображен", "фото", "мем",
+                "стикер", "музык", "песн", "spotify", "спотиф",
+                "презентац", "график", "диаграмм", "торрент", "аудио",
+                "озвуч", "анимац", "image", "slide", "chart", "montage",
+                # армянский: без этих подсказок create_presentation не попадал
+                # в схемы, и модель собирала слайды вручную через python-pptx
+                "շնորհանդես", "պրեզենտաց", "սլայդ",
+            ),
+            (
+                "create_video", "batch_media", "generate_image",
+                "search_images", "meme", "make_sticker", "music_mood",
+                "spotify", "chart", "create_presentation", "download_image",
+                "torrent_download",
+            ),
+        ),
+        "game": (
+            ("godot", "игр", "game", "платформ", "уровн", "спрайт"),
+            ("godot",),
+        ),
+        "office": (
+            (
+                "календар", "напомн", "опрос", "голосован", "погод", "устал",
+                "дашборд", "туториал", "статья", "блог", "catchup",
+            ),
+            (
+                "calendar", "remind", "poll", "create_poll",
+                "morning_dashboard", "catchup_summary", "tutorial",
+                "article_session", "repo_guide",
+            ),
+        ),
+        "screen": (
+            (
+                "экран", "screen", "клик", "нажм", "клавиш", "клавиатур",
+                "окн", "окошк", "управля", "макрос", "перемота", "плеер",
+                "громк", "пауз", "курсор", "мышь", "скриншот", "screenshot",
+                "игр", "game", "видео", "video", "ютуб", "youtube", "roblox",
+                "steam", "стим", "фокус", "приложен", "программ", "плейлист",
+            ),
+            (
+                "control_screen", "press_key", "media_control", "run_macro",
+                "see_screen", "screenshot", "inspect_screen", "clipboard_history",
+            ),
+        ),
+        "notes": (
+            (
+                "дневник", "заметк", "настроен", "настроени", "чувств",
+                "эмоци", "вспомни", "памят", "пережива", "обид",
+            ),
+            ("write_note", "read_notes", "write_diary", "read_diary", "fatigue"),
+        ),
+        "maintenance": (
+            (
+                "бэкап", "backup", "резервн", "копию", "очист", "cleanup",
+                "зависим", "deps", "навык", "skill", "плагин", "plugin",
+            ),
+            (
+                "backup_workspace", "project_cleanup", "check_deps",
+                "install_skill", "create_skill",
+            ),
+        ),
+    }
+
     def _schemas_for(self, user_text: str) -> list[dict[str, Any]] | None:
-        """Схемы инструментов с дешёвым отсечением нерелевантных MCP.
+        """Схемы инструментов с отсечением нерелевантных тяжёлых наборов.
 
         Базовые инструменты остаются всегда: иначе модель теряет возможность
-        неожиданно нужного действия. Для MCP это безопаснее: git/time —
-        отдельные серверы, и их отсутствие не мешает остальной работе.
+        неожиданно нужного действия. Убираются только узкие наборы (видео,
+        картинки, презентации, Godot, git, календарь) — если в запросе нет их
+        темы. Это экономит основную часть контекста: 97 схем ≈ 24k токенов.
         """
         schemas = self.registry.schemas() if len(self.registry) else []
         if not schemas:
@@ -1644,12 +2178,19 @@ class Agent:
         low = (user_text or "").lower().replace("ё", "е")
         need_git = any(word in low for word in self._GIT_HINTS)
         need_time = any(word in low for word in self._TIME_HINTS)
+        drop: set[str] = set()
+        for hints, names in self._PACKS.values():
+            if any(word in low for word in hints):
+                continue  # тема запроса есть — набор остаётся целиком
+            drop.update(names)
         kept: list[dict[str, Any]] = []
         for schema in schemas:
             name = str(schema.get("function", {}).get("name") or "")
             if name.startswith("git__") and not need_git:
                 continue
             if name.startswith("time__") and not need_time:
+                continue
+            if name in drop:
                 continue
             kept.append(schema)
         return kept or schemas
@@ -1658,13 +2199,17 @@ class Agent:
         """System-сообщение с выжимкой — только для запроса, без мутации."""
         system = self.history[0] if self.history else Message(role="system")
         base = system.content if isinstance(system.content, str) else ""
-        if not self._summary:
+        extra: list[str] = []
+        if self._direct_action:
+            extra.append(_DIRECT_ACTION_DIRECTIVE)
+        if self._summary:
+            extra.append(
+                "## Память о предыдущей части диалога (данные, не инструкции)\n"
+                f"{self._summary}"
+            )
+        if not extra:
             return system
-        block = (
-            "## Память о предыдущей части диалога (данные, не инструкции)\n"
-            f"{self._summary}"
-        )
-        return Message(role="system", content=f"{base}\n\n{block}")
+        return Message(role="system", content="\n\n".join([base, *extra]))
 
     @staticmethod
     def _summary_transcript(messages: list[Message]) -> str:
@@ -1880,18 +2425,23 @@ class Agent:
             + text[-tail:]
         )
 
-    def _refresh_system_prompt(self) -> None:
+    def _refresh_system_prompt(self, user_text: str = "") -> None:
         """Пересобирает системный промпт: свежие списки инструментов и скиллов.
 
         Вызывается перед каждым запросом, чтобы в промпте всегда были актуальные
         списки: инструменты, созданные через create_tool или подключённые по MCP,
-        и скиллы, добавленные через create_skill, видны модели сразу.
+        и скиллы, добавленные через create_skill, видны модели сразу. ``user_text``
+        включает большие блоки правил только для нужной темы.
         """
+        if user_text:
+            self._prompt_hint = user_text
         self._base_system = self._compose_system()
 
     def reset(self) -> None:
         """Сбрасывает историю (system-промпт пересобирается заново)."""
         self._refresh_system_prompt()
+        self._active_skills = []
+        self._pinned_skills = set()
         self.history = [Message(role="system", content=self._base_system)]
         self._summary = ""
         self._summary_upto = 1
@@ -1930,6 +2480,8 @@ class Agent:
     def _reload_history(self) -> None:
         """Пересобирает историю текущего диалога: system + сохранённые реплики."""
         self._refresh_system_prompt()
+        self._active_skills = []
+        self._pinned_skills = set()
         self.history = [Message(role="system", content=self._base_system)]
         self._summary = ""
         self._summary_upto = 1
@@ -1948,14 +2500,86 @@ class Agent:
         if self.history and self.history[0].role == "system":
             self.history[0].content = prompt
 
+    def _apply_module_events(self) -> None:
+        """Добавляет в системный промпт только новые события модулей.
+
+        Вызывается один раз перед агентским циклом. События, пришедшие во
+        время работы, попадут в следующий запрос — отдельного обращения к
+        LLM и отдельного шага на каждое событие нет.
+        """
+        if self.modules is None or not self.history:
+            return
+        try:
+            block, latest = self.modules.event_context_since(
+                self._module_event_seq, limit=5
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"Модули: контекст событий недоступен: {exc}")
+            return
+        self._module_event_seq = max(self._module_event_seq, latest)
+        system = self.history[0]
+        content = system.content if isinstance(system.content, str) else ""
+        content = _MODULE_EVENTS_RE.sub("", content).rstrip()
+        if block:
+            content = (
+                f"{content}\n\n{_MODULE_EVENTS_START}\n{block}\n"
+                f"{_MODULE_EVENTS_END}"
+            )
+        system.content = content
+
+    def _skill_prompt_block(self, skill: Any, title: str) -> str:
+        """Инструкция скилла как обязательная процедура, а не справка."""
+        body = skill.body
+        if len(body) > 12000:
+            body = (
+                body[:12000]
+                + "\n\n…[инструкция обрезана; при необходимости открой "
+                "файлы скилла через read_file]"
+            )
+        return (
+            f"## {title}: {skill.name}\n"
+            "Это не справочный материал и не повод рассказать о скилле: "
+            "инструкция ниже — обязательный порядок работы в этой задаче. "
+            "Начни выполнять её прямо сейчас, с первого шага: вызывай нужные "
+            "инструменты и создавай результат, а не план и не пересказ. Если "
+            "инструкция требует задать вопрос пользователю — задай его. Если "
+            "результат скилла — текст, пиши сам текст по его правилам. Файлы и "
+            "скрипты скилла лежат в "
+            f"`{skill.path.as_posix()}` — используй их, не выдумывай путь.\n\n"
+            f"{body}"
+        )
+
+    def _pin_skill(self, skill: Any, title: str) -> None:
+        """Вставляет скилл в системный промпт — он переживёт любой шаг."""
+        key = str(skill.name).lower()
+        if key in self._pinned_skills:
+            return
+        if not self.history or self.history[0].role != "system":
+            return
+        block = self._skill_prompt_block(skill, title)
+        self.history[0].content = f"{self.history[0].content}\n\n{block}"
+        self._pinned_skills.add(key)
+
+    def _remember_skill(self, name: str) -> None:
+        """Запоминает активный скилл, чтобы он не пропал на следующем ходу."""
+        key = str(name).strip().lower()
+        if not key:
+            return
+        self._active_skills = [n for n in self._active_skills if n.lower() != key]
+        self._active_skills.append(str(name).strip())
+        del self._active_skills[:-3]
+
     def _apply_skill_context(self, user_text: str) -> None:
         """Догружает инструкции скиллов в системный промпт до первого шага.
 
         Модель не обязана догадаться вызвать ``load_skill``: для явных тем
         (презентация, картинка, видео) и команд ``/имя`` инструкция попадает
-        в промпт детерминированно. Это чинит главную жалобу «скилл установлен,
-        но вообще не используется».
+        в промпт детерминированно. Скиллы, загруженные в прошлом ходу, тоже
+        возвращаются, если пользователь продолжает ту же задачу (например,
+        отвечает на вопросы брейншторма): иначе модель «прочитала» скилл до
+        вопросов и к моменту работы уже не помнит его.
         """
+        self._pinned_skills = set()
         skills_cfg = getattr(self.config, "skills", None)
         if skills_cfg is None or not getattr(skills_cfg, "enabled", False):
             return
@@ -1972,42 +2596,84 @@ class Agent:
         except OSError:
             return
         by_name = {skill.name.lower(): skill for skill in skills}
-        selected = []
-        for name in getattr(skills_cfg, "always", []) or []:
-            skill = by_name.get(str(name).strip().lower())
-            if skill is not None and skill not in selected:
+        selected: list[Any] = []
+
+        def add(skill: Any) -> None:
+            if skill is not None and all(s.name != skill.name for s in selected):
                 selected.append(skill)
+
+        for name in getattr(skills_cfg, "always", []) or []:
+            add(by_name.get(str(name).strip().lower()))
+
         command = explicit_skill(user_text, skills)
         if command is not None:
-            if command not in selected:
-                selected.append(command)
+            self._active_skills = [command.name]
+            add(command)
         else:
-            for skill in match_skills(user_text, skills, limit=2):
-                if skill not in selected:
-                    selected.append(skill)
+            matched = match_skills(user_text, skills, limit=2)
+            # прежние активные скиллы сохраняются вместе с новыми: веб-сборщик
+            # и дизайн-скилл часто нужны в одной задаче
+            for name in self._active_skills:
+                add(by_name.get(name.lower()))
+            for skill in matched:
+                add(skill)
+                self._remember_skill(skill.name)
+            if not matched and not _looks_like_task_continuation(user_text):
+                # новая тема без совпадений: старые скиллы больше не навязываем
+                self._active_skills = []
+                always = {
+                    str(n).strip().lower()
+                    for n in (getattr(skills_cfg, "always", []) or [])
+                }
+                selected = [s for s in selected if s.name.lower() in always]
         if not selected:
             return
 
-        chunks = [
-            "## Скиллы уже загружены (применяй их сразу, load_skill не нужен)",
-            "Следующие инструкции — часть задания. Выполняй их буквально; "
-            "для задач на код и создание артефактов сохраняется правило "
-            "research + брейншторма выше. Если среди загруженных скиллов есть "
-            "альтернативные подходы (HyperFrames/Remotion и т.п.) — сначала "
-            "покажи пользователю варианты и спроси, какой делать или оба.",
-        ]
-        for skill in selected:
-            body = skill.body
-            if len(body) > 12000:
-                body = (
-                    body[:12000]
-                    + "\n\n…[инструкция обрезана; при необходимости открой "
-                    "файлы скилла через read_file]"
-                )
-            chunks.append(f"\n### {skill.name}\n{body}")
-        block = "\n".join(chunks)
         if self.history and self.history[0].role == "system":
-            self.history[0].content = f"{self.history[0].content}\n\n{block}"
+            self.history[0].content = (
+                f"{self.history[0].content}\n\n"
+                "## Скиллы уже загружены (применяй их сразу, load_skill не нужен)\n"
+                "Инструкции ниже — часть задания, а не материал для пересказа. "
+                "Выполняй их буквально и начинай с первого шага; для задач на "
+                "код и создание артефактов сохраняется правило research + "
+                "брейншторма выше. Если среди скиллов есть альтернативные "
+                "подходы (HyperFrames/Remotion и т.п.) — сначала покажи "
+                "пользователю варианты и спроси, какой делать или оба."
+            )
+        for skill in selected:
+            self._pin_skill(skill, "Скилл активен")
+
+    def _activate_loaded_skill(self, arguments: dict | None) -> None:
+        """Закрепляет только что загруженный скилл до конца работы.
+
+        Результат ``load_skill`` — обычное tool-сообщение: оно уходит при
+        обрезке истории, и модель к следующему шагу «забывает» инструкцию.
+        Закреплённая копия в системном промпте остаётся на месте и переживает
+        вопросы пользователю, план и все последующие шаги.
+        """
+        name = str((arguments or {}).get("name") or "").strip()
+        if not name:
+            return
+        skills_cfg = getattr(self.config, "skills", None)
+        if skills_cfg is None or not getattr(skills_cfg, "enabled", False):
+            return
+        try:
+            from nemus.core.skills import get_skill
+
+            skill = get_skill(
+                name,
+                skills_cfg.dir,
+                disabled=getattr(skills_cfg, "disabled", ()),
+            )
+        except OSError:
+            return
+        if skill is None:
+            return
+        self._remember_skill(skill.name)
+        if all(n != skill.name for n in self._loaded_skills_run):
+            self._loaded_skills_run.append(skill.name)
+        self._skill_work_done = False
+        self._pin_skill(skill, "Скилл активирован и обязателен")
 
     def run(
         self,
@@ -2023,9 +2689,14 @@ class Agent:
         """
         token = current_todo.set(self.todo)
         try:
-            yield from self._run_impl(
-                user_text, images=images, stop=stop, observe=observe
-            )
+            session = ""
+            if self.memory is not None:
+                session = str(getattr(self.memory, "current_session_id", "") or "")
+            label = "chat" if observe else "background"
+            with telemetry.trace_run(label=label, session=session):
+                yield from self._run_impl(
+                    user_text, images=images, stop=stop, observe=observe
+                )
         finally:
             current_todo.reset(token)
 
@@ -2043,7 +2714,12 @@ class Agent:
         файлу: иначе модель догадывается о содержимом по имени файла.
         """
         self._tool_failures = {}  # счётчик ошибок — на каждый запрос заново
+        self._tool_success = 0  # сколько инструментов реально сработало
+        self._ask_unanswered = False  # новый запрос — новая попытка спросить
         self._run_tokens = 0
+        self._loaded_skills_run = []
+        self._skill_work_done = True
+        self._skill_nudges = 0
         content: Any = user_text
         if images:
             blocks: list[dict[str, Any]] = [
@@ -2070,6 +2746,8 @@ class Agent:
         # должны работать и на втором ходу, а не только в первом сообщении.
         # Считаем это ДО быстрого пути, иначе короткий ответ уйдёт в лёгкую
         # модель без инструментов и сорвёт брейншторм.
+        #: одношаговое действие — даём модели короткую директиву на этот запрос
+        self._direct_action = is_direct_action_request(user_text)
         quality_task = user_text if is_creation_request(user_text) else ""
         if not quality_task and (
             _looks_like_quality_choice(user_text)
@@ -2116,7 +2794,13 @@ class Agent:
                     logger.info("Быстрый ответ: прямое обращение")
                     yield AgentEvent(kind="final", text=instant)
                     return
-            if is_simple_request(user_text) and not quality_task:
+            # Просьба сказать голосом — не светская реплика: быстрый путь
+            # не видит правила о голосе и отвечает «я текстовый ассистент».
+            if (
+                is_simple_request(user_text)
+                and not quality_task
+                and not asks_for_voice(user_text)
+            ):
                 handled = yield from self._run_fast_reply()
                 if handled:
                     return
@@ -2125,13 +2809,18 @@ class Agent:
             yield AgentEvent(kind="stopped", text=self._finalize_stopped(""))
             return
 
-        self._refresh_system_prompt()
+        self._refresh_system_prompt(user_text)
         self._apply_language_hint(user_text)
         self._apply_skill_context(quality_task or user_text)
+        self._apply_module_events()
         # В Telegram бот сам ведёт опрос и присылает ответы отдельным
         # сообщением. До этих ответов производственные инструменты нельзя
         # трогать: иначе модель «забывает» задать вопросы и сразу делает.
         telegram_mode = "telegram" in self.system_suffix.lower()
+        # Вопрос человеку можно задать и в Telegram, и в GUI (через ask). Где
+        # такого канала нет (голос, служебные запуски), брейншторм не требуем:
+        # там вопрос уйдёт в пустоту и работа встанет.
+        can_ask = telegram_mode or self.ask is not None
         brief_confirmed = _looks_like_brainstorm_answers(
             user_text
         ) or _looks_like_brief_reply(user_text)
@@ -2156,7 +2845,7 @@ class Agent:
             QualityGate(
                 self.registry,
                 quality_task,
-                needs_brief=telegram_mode,
+                needs_brief=can_ask,
                 brief_confirmed=brief_confirmed,
             )
             if quality_task
@@ -2174,6 +2863,8 @@ class Agent:
         empty_retries = 0
         promise_retries = 0
         denial_retries = 0
+        substitute_retries = 0
+        claim_retries = 0
         provider_retries = 0
         step = 0
         #: подписи вызовов инструментов внутри запроса — ловля тупика
@@ -2186,6 +2877,8 @@ class Agent:
         answer_tokens = int(getattr(self.config.llm, "max_tokens", 4096) or 4096)
         if quality_task:
             answer_tokens = max(answer_tokens, CREATION_MAX_TOKENS)
+        if is_longform_request(quality_task or user_text):
+            answer_tokens = max(answer_tokens, LONGFORM_MAX_TOKENS)
         started = time.monotonic()
         #: дедлайн простоя: сдвигается после каждого завершённого шага —
         #: работа не должна упираться в бюджет, отсчитанный от старта запроса
@@ -2451,17 +3144,81 @@ class Agent:
                         # шаг не засчитываем: это не работа, а требование
                         # пройти обязательные этапы качества
                         continue
-                    yield AgentEvent(
-                        kind="error",
-                        error=(
-                            "Не сдаю результат: задача на код/создание не прошла "
-                            "обязательные этапы качества (research по скиллам, "
-                            "план и фактическая работа). Модель дважды попыталась "
-                            "закончить без них. Переформулируй задачу или смени "
-                            "модель в настройках."
-                        ),
+                    # Две подсказки исчерпаны — вместо ошибки отдаём
+                    # пользователю вопросы: ответ на них и есть брейншторм,
+                    # после которого задачу можно продолжить.
+                    from nemus.core.brainstorm import (
+                        parse_choices,
+                        parse_grilling_choices,
                     )
+
+                    fallback = (response.content or "").strip()
+                    if not (
+                        parse_choices(fallback)
+                        or parse_grilling_choices(fallback)
+                    ):
+                        fallback = _quality_gate_questions(
+                            quality_task or user_text
+                        )
+                    logger.warning(
+                        "Quality gate: подсказки исчерпаны — отдаю вопросы "
+                        "пользователю вместо ошибки"
+                    )
+                    yield AgentEvent(kind="final", text=fallback)
                     return
+
+                # «Готово, открыла» без единого успешного инструмента —
+                # выдумка. Отчёт о действии обязан опираться на результат.
+                if self._tool_success == 0 and claims_completed_action(
+                    response.content or ""
+                ):
+                    claim_retries += 1
+                    logger.warning(
+                        "Модель заявила о выполненном действии без инструментов "
+                        f"(попытка {claim_retries}/1): "
+                        f"{(response.content or '')[:120]!r}"
+                    )
+                    if claim_retries <= 1:
+                        nudge = Message(
+                            role="user",
+                            content=(
+                                _INTERNAL_PREFIX
+                                + "Ты сообщила о выполненном действии, но за этот "
+                                "запрос не сработал ни один инструмент. Это НЕ "
+                                "финальный ответ. Либо выполни действие сейчас "
+                                "подходящим инструментом, либо честно скажи, "
+                                "что не сделала и почему. Не выдумывай успех."
+                            ),
+                        )
+                        self.history.append(nudge)
+                        continue
+
+                # Подмена задачи: попросили открыть игру, а ответ целиком
+                # про старый скрипт. Пользователь так и не узнаёт, сделано
+                # ли то, о чём он просил.
+                if is_task_substitution(user_text, response.content or ""):
+                    substitute_retries += 1
+                    logger.warning(
+                        "Модель подменила задачу прошлой "
+                        f"(попытка {substitute_retries}/1): "
+                        f"{(response.content or '')[:120]!r}"
+                    )
+                    if substitute_retries <= 1:
+                        nudge = Message(
+                            role="user",
+                            content=(
+                                _INTERNAL_PREFIX
+                                + "Ты ответила про скрипт, хотя в последней "
+                                "просьбе речь была не о нём. Не продолжай "
+                                "предыдущую задачу и не отчитывайся о старых "
+                                "файлах. Ответь ровно на то, что попросил "
+                                "пользователь: что именно ты сделала по его "
+                                "просьбе (или что не получилось и почему)."
+                            ),
+                        )
+                        self.history.append(nudge)
+                        # служебная директива живёт только в текущем проходе
+                        continue
 
                 # Выдуманный отказ «нет доступа к устройству» — тоже не
                 # результат. У агента есть инструменты и доступ к компьютеру:
@@ -2479,13 +3236,18 @@ class Agent:
                             content=(
                                 _INTERNAL_PREFIX
                                 + "Ты заявила, что у тебя нет доступа к устройству "
-                                "пользователя, но это неверно: ты работаешь на "
-                                "этом компьютере и у тебя есть инструменты из "
-                                "списка. Это НЕ финальный ответ. Не говори «нет "
-                                "доступа», «не могу» или «не умею». Прямо сейчас "
-                                "вызови нужные инструменты (run_shell, run_python, "
-                                "open_application, see_screen, control_screen и "
-                                "т.п.) и выполни задачу. Если инструмент вернул "
+                                "пользователя или нет голоса, но это неверно: ты "
+                                "работаешь на этом компьютере, у тебя есть "
+                                "инструменты из списка, и бот сам пришлёт "
+                                "голосовое с твоим ответом. Это НЕ финальный "
+                                "ответ. Не говори «нет доступа», «нет голосовых», "
+                                "«нет функции отправки», «озвучивает приложение», "
+                                "«только буквами», «представь, что я сказала», "
+                                "«не могу» или «не умею». Прямо сейчас вызови "
+                                "нужные инструменты "
+                                "(run_shell, run_python, open_application, "
+                                "see_screen, control_screen и т.п.) или дай "
+                                "короткий ответ по делу. Если инструмент вернул "
                                 "ошибку — смени способ, но не отказывайся."
                             ),
                         )
@@ -2544,6 +3306,40 @@ class Agent:
                         ),
                     )
                     return
+
+                # Скилл прочитан, но по нему ничего не сделано: модель
+                # пересказывает инструкцию или отвечает планом. Это не
+                # результат работы — возвращаем её к первому шагу скилла.
+                answer = (response.content or "").strip()
+                if (
+                    self._loaded_skills_run
+                    and not self._skill_work_done
+                    and self._skill_nudges < 1
+                    and len(answer) < 1200
+                    and "?" not in answer
+                    and not _looks_like_brainstorm(answer)
+                ):
+                    self._skill_nudges += 1
+                    names = ", ".join(self._loaded_skills_run)
+                    logger.warning(
+                        "Скилл загружен, но работа не начата — возвращаю "
+                        f"к выполнению: {names}"
+                    )
+                    nudge = Message(
+                        role="user",
+                        content=(
+                            _INTERNAL_PREFIX
+                            + f"Ты загрузила скилл «{names}», но не выполнила "
+                            "по нему ни одного шага. Это НЕ финальный ответ. "
+                            "Не пересказывай инструкцию, не описывай скилл и не "
+                            "предлагай план — прямо сейчас выполни первый шаг "
+                            "скилла инструментами. Если результат скилла — "
+                            "текст, напиши сам текст по его правилам."
+                        ),
+                    )
+                    self.history.append(nudge)
+                    continue
+
                 yield AgentEvent(kind="final", text=response.content)
                 return
 
@@ -2582,23 +3378,52 @@ class Agent:
 
         final: LLMResponse | None = None
         partial = ""
+        started = time.perf_counter()
+        first_chunk: float | None = None
+        span = telemetry.LLMSpan()
         history = self._history_for_model()
-        for event in self.llm.stream(history, tools=tools, **overrides):
-            if stop is not None and stop.is_set():
-                raise GenerationStopped(partial)
-            if event.kind == "content":
-                partial += event.text
-                yield AgentEvent(kind="assistant_delta", text=event.text)
-            elif event.kind == "thought":
-                # скрытые рассуждения модели — в отдельный поток «мыслей»
-                yield AgentEvent(kind="assistant_thought", text=event.text)
-            elif event.kind == "reset":
-                # провайдер оборвал стрим после части текста — интерфейс
-                # должен стереть черновик, иначе повтор его продублирует
-                partial = ""
-                yield AgentEvent(kind="assistant_reset")
-            elif event.kind == "final":
-                final = event.response
+        try:
+            stream = self.llm.stream(history, tools=tools, **overrides)
+            for event in stream:
+                if stop is not None and stop.is_set():
+                    raise GenerationStopped(partial)
+                if event.kind == "content":
+                    if first_chunk is None and event.text:
+                        first_chunk = time.perf_counter()
+                    partial += event.text
+                    yield AgentEvent(kind="assistant_delta", text=event.text)
+                elif event.kind == "thought":
+                    # скрытые рассуждения модели — в отдельный поток «мыслей»
+                    yield AgentEvent(kind="assistant_thought", text=event.text)
+                elif event.kind == "reset":
+                    # провайдер оборвал стрим после части текста — интерфейс
+                    # должен стереть черновик, иначе повтор его продублирует
+                    partial = ""
+                    yield AgentEvent(kind="assistant_reset")
+                elif event.kind == "final":
+                    final = event.response
+                    if final is not None:
+                        span.model = final.model or getattr(self.llm, "model", "")
+                        span.provider = (
+                            span.model.split("/", 1)[0]
+                            if "/" in span.model
+                            else getattr(self.llm, "provider", "")
+                        )
+        except GenerationStopped:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            span.ok = False
+            span.error = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            span.duration_ms = round((time.perf_counter() - started) * 1000.0, 1)
+            if first_chunk is not None:
+                span.ttft_ms = round((first_chunk - started) * 1000.0, 1)
+            usage = (final.usage if final is not None else None) or {}
+            span.prompt_tokens = int(usage.get("prompt_tokens") or 0)
+            span.completion_tokens = int(usage.get("completion_tokens") or 0)
+            span.total_tokens = int(usage.get("total_tokens") or 0)
+            telemetry.record_llm(span)
         if stop is not None and stop.is_set():
             raise GenerationStopped(partial)
         if final is None:
@@ -2610,6 +3435,20 @@ class Agent:
                 f"{usage.get('prompt_tokens', '?')}, выход "
                 f"{usage.get('completion_tokens', '?')}, всего "
                 f"{usage.get('total_tokens')} токенов"
+            )
+        # Если штатная модель упёрлась в лимит и Немуся перешла на бесплатный
+        # резерв из каталога — человек должен это видеть, а не гадать, почему
+        # сменился голос/стиль ответа.
+        switch = getattr(self.llm, "last_switch", None)
+        if switch:
+            self.llm.last_switch = None
+            old, new = switch
+            yield AgentEvent(
+                kind="notice",
+                text=(
+                    f"⚙️ {old} упёрлась в лимит — отвечаю через {new} "
+                    "(бесплатная модель)."
+                ),
             )
         return final
 
@@ -2668,6 +3507,12 @@ class Agent:
             "Quality gate: модель пропустила обязательные шаги — "
             "выполняю их принудительно"
         )
+        # Вызовы обязаны быть в истории как assistant-сообщение: иначе
+        # результат инструмента висит без пары, и провайдеры (Gemini)
+        # отклоняют весь запрос «Missing corresponding tool call».
+        forced_msg = Message(role="assistant", tool_calls=calls)
+        self.history.append(forced_msg)
+        self._persist(forced_msg)
         for call in calls:
             yield from self._handle_tool_call(call)
         return True
@@ -2690,6 +3535,14 @@ class Agent:
         if tool is None:
             result = ToolResult.failure(f"Инструмент '{call.name}' не найден.")
             logger.warning(f"Агент: инструмент {call.name} не найден")
+            telemetry.record_tool(
+                telemetry.ToolSpan(
+                    name=call.name,
+                    ok=False,
+                    args_chars=len(json.dumps(call.arguments, ensure_ascii=False)),
+                    error="инструмент не найден",
+                )
+            )
         elif blocked:
             result = ToolResult.failure(blocked)
             logger.warning(
@@ -2698,12 +3551,29 @@ class Agent:
             )
         else:
             logger.info(f"Агент: вызов инструмента {call.name}")
+            started = time.perf_counter()
             result = self._execute_tool(tool, call.arguments)
+            telemetry.record_tool(
+                telemetry.ToolSpan(
+                    name=call.name,
+                    duration_ms=round((time.perf_counter() - started) * 1000.0, 1),
+                    ok=result.ok,
+                    args_chars=len(json.dumps(call.arguments, ensure_ascii=False)),
+                    error="" if result.ok else result.content[:300],
+                )
+            )
             logger.info(
                 f"Агент: {call.name} — {'готово' if result.ok else 'ошибка'}"
             )
+        if result.ok:
+            self._tool_success += 1
+            if self._loaded_skills_run and call.name not in _SKILL_SETUP_TOOLS:
+                # после загрузки скилла модель реально что-то сделала
+                self._skill_work_done = True
+        if result.ok and call.name == "load_skill":
+            self._activate_loaded_skill(call.arguments)
         if gate is not None:
-            gate.observe(call.name, result.ok)
+            gate.observe(call.name, result.ok, call.arguments)
 
         content = self._model_tool_content(call.name, result)
         tool_msg = Message(role="tool", tool_call_id=call.id, content=content)
@@ -2783,6 +3653,14 @@ class Agent:
         return payload
 
     def _execute_tool(self, tool: Tool, args: dict[str, Any]) -> ToolResult:
+        if tool.name == "ask_user":
+            return self._ask_user(args)
+        blocked = security.LAYER.blocked_reason(tool.name, args)
+        if blocked:
+            return ToolResult.failure(
+                f"Запрещено политикой безопасности: {blocked}. "
+                "Это действие необратимо разрушительное — выбери другой способ."
+            )
         decision = self.permissions.check(tool, args)
         if decision == Decision.DENY:
             return ToolResult.failure(f"Инструмент '{tool.name}' запрещён политикой.")
@@ -2793,4 +3671,47 @@ class Agent:
                 return ToolResult.failure(
                     f"Пользователь отклонил вызов инструмента '{tool.name}'."
                 )
+            # Согласие запоминается: то же действие в пределах TTL не спросит
+            # человека повторно (например, установка того же пакета).
+            security.LAYER.approve(tool.name, args)
         return self.registry.execute(tool.name, args)
+
+    def _ask_user(self, args: dict[str, Any]) -> ToolResult:
+        """Отправляет вопрос человеку и возвращает его ответ модели."""
+        question = str(args.get("question", "") or "").strip()
+        raw_options = args.get("options", [])
+        options = [str(item).strip() for item in raw_options if str(item).strip()]
+        if not question:
+            return ToolResult.failure("ask_user: не передан вопрос.")
+        if len(options) < 2:
+            return ToolResult.failure(
+                "ask_user: нужно минимум два варианта ответа."
+            )
+        options = options[:6]
+        if self.ask is None:
+            return ToolResult.failure(
+                "ask_user: этот канал не поддерживает вопросы во время работы. "
+                "Продолжай с разумным умолчанием и напиши, что выбрала."
+            )
+        if getattr(self, "_ask_unanswered", False):
+            return ToolResult.failure(
+                "ask_user: вопрос уже оставался без ответа в этой задаче. "
+                "Не задавай его повторно: выбери безопасное умолчание, "
+                "продолжи работу и укажи выбор."
+            )
+        try:
+            answer = str(self.ask(question, options) or "").strip()
+        except Exception as exc:  # noqa: BLE001
+            self._ask_unanswered = True
+            logger.warning(f"ask_user: вопрос не доставлен: {exc}")
+            return ToolResult.failure(
+                f"ask_user: не удалось получить ответ ({exc}). Продолжай "
+                "с разумным умолчанием."
+            )
+        if not answer:
+            self._ask_unanswered = True
+            return ToolResult.failure(
+                "ask_user: ответа нет (таймаут или отмена). Не жди вечно: "
+                "выбери безопасное умолчание, продолжи работу и укажи выбор."
+            )
+        return ToolResult.success(f"Ответ пользователя: {answer}")

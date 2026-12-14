@@ -30,6 +30,8 @@ MAX_EVENTS = 1000
 MAX_FILE_EVENTS = 5
 #: сколько отложенных событий максимум ждут своей очереди
 MAX_PENDING = 100
+#: строки логов модулей: их шум не должен уходить в Telegram
+_MODULE_LOG_RE = re.compile(r"\|\s*nemus\.core\.modules\.[\w.]+:")
 
 
 @dataclass(frozen=True)
@@ -391,8 +393,12 @@ class Autopilot:
             "**Автопилот**",
             f"• режим: {'✅ включён' if self.enabled else '⏸ выключен'}",
             f"• правил: {len(self.cfg.rules)}",
-            f"• самостоятельность: "
-            f"{'✅ включена' if self.cfg.autonomy.enabled else '⏸ выключена'}",
+            "• сообщения от скуки: "
+            + (
+                "✅ включены (гасятся `/auto idle off`)"
+                if self.cfg.autonomy.enabled
+                else "⏸ выключены (`/auto idle on`)"
+            ),
             f"• тихие часы: {self.cfg.quiet_hours_start}–{self.cfg.quiet_hours_end}",
             f"• лимит уведомлений: {self.cfg.max_notifications_per_hour}/час",
         ]
@@ -515,6 +521,10 @@ class Autopilot:
 
     def _check_autonomy(self, *, initialize: bool = False) -> int:
         """Проверяет активность за компьютером и говорит первой."""
+        # «Писать первой» в характере — главный выключатель: если он снят,
+        # самостоятельные реплики не уходят, даже когда автономность включена.
+        if not getattr(self.config.character, "proactive_enabled", True):
+            return 0
         if not self.cfg.autonomy.enabled or not self.enabled:
             return 0
         try:
@@ -523,7 +533,9 @@ class Autopilot:
             logger.exception("Автономность: сбой наблюдения")
             return 0
         now = time.time()
-        if in_quiet_hours(self.cfg.quiet_hours_start, self.cfg.quiet_hours_end):
+        if self.cfg.quiet_hours_enabled and in_quiet_hours(
+            self.cfg.quiet_hours_start, self.cfg.quiet_hours_end
+        ):
             # Ночью не копим пачку утренних реплик: просто обновляем сессию.
             if signal is not None:
                 self._autonomy.mark_emitted(now)
@@ -690,7 +702,21 @@ class Autopilot:
         for line in text.splitlines():
             if not line.strip() or not regex.search(line):
                 continue
+            # Шум воркеров модулей уже лежит в
+            # modules/<id>/data/worker.log. В Telegram его не пересылаем:
+            # при запуске модуля таких строк десятки, и это выглядит как спам.
+            if _MODULE_LOG_RE.search(line):
+                continue
             clean = re.sub(r"\s+", " ", line).strip()[:500]
+            # Для отпечатка убираем метку времени: «Bot API не отвечает» с
+            # разными секундами — одна и та же проблема, а не новая ошибка.
+            # День в отпечатке оставляет возможность напомнить о повторе.
+            normalized = re.sub(
+                r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?\s*\|\s*",
+                "",
+                clean,
+            )
+            day = datetime.now().strftime("%Y-%m-%d")
             message = _safe_format(
                 rule.message or "Ошибка в логе: {line}", {"line": clean, "path": str(path)}
             )
@@ -707,7 +733,7 @@ class Autopilot:
                     data={
                         "path": str(path),
                         "line": clean,
-                        "fingerprint": _fingerprint(rule.id, clean),
+                        "fingerprint": _fingerprint(rule.id, normalized, day),
                     },
                 )
             )
@@ -898,7 +924,9 @@ class Autopilot:
         if not self._rule_ready(event.rule_id, now):
             logger.debug(f"Автопилот: cooldown правила {event.rule_id}")
             return False
-        if in_quiet_hours(self.cfg.quiet_hours_start, self.cfg.quiet_hours_end):
+        if self.cfg.quiet_hours_enabled and in_quiet_hours(
+            self.cfg.quiet_hours_start, self.cfg.quiet_hours_end
+        ):
             # Не теряем событие: оно дождётся конца тихих часов и придёт утром.
             self._queue(
                 event,
@@ -932,7 +960,9 @@ class Autopilot:
 
     def _flush_pending(self) -> int:
         """Доставляет то, что ждало тихих часов или лимита в час."""
-        if in_quiet_hours(self.cfg.quiet_hours_start, self.cfg.quiet_hours_end):
+        if self.cfg.quiet_hours_enabled and in_quiet_hours(
+            self.cfg.quiet_hours_start, self.cfg.quiet_hours_end
+        ):
             return 0
         now = time.time()
         sent = 0

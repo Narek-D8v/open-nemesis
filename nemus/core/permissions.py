@@ -7,6 +7,7 @@ from enum import Enum
 from typing import Any
 
 from nemus.config import Config
+from nemus.core import security
 from nemus.core.tools.base import RiskLevel, Tool
 
 
@@ -53,16 +54,24 @@ class PermissionManager:
         self.auto_allow = set(config.tools.auto_allow)
         self.deny = set(config.tools.deny)
         self.confirm_installs = bool(getattr(config.tools, "confirm_installs", True))
+        security.configure(config)
 
     def check(self, tool: Tool, args: dict[str, Any] | None = None) -> Decision:
         if tool.name in self.deny:
             return Decision.DENY
         # Установка меняет ноутбук: даже full-auto не должен тихо её выполнять.
+        # Это правило сильнее кеша согласий — повторная установка тоже
+        # подтверждается каждый раз.
         if self.confirm_installs:
             if tool.name in _FORCED_ASK_TOOLS:
                 return Decision.ASK
             if tool.name in _COMMAND_TOOLS and is_install_command(args):
                 return Decision.ASK
+        # Однажды выданное согласие действует на то же действие до истечения
+        # TTL: повтор того же вызова в пределах срока не спрашивает заново.
+        args = args or {}
+        if security.LAYER.approved(tool.name, args):
+            return Decision.ALLOW
         if self.mode == "full-auto":
             return Decision.ALLOW
         if self.mode == "confirm-all":

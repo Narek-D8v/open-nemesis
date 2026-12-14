@@ -38,6 +38,7 @@ from nemus.core.skills import (
     get_skill,
     load_skills,
     parse_skill,
+    skills_cache_clear,
     skills_root,
     slugify,
 )
@@ -46,6 +47,14 @@ from nemus.utils.logger import logger
 #: GitHub API и сырые файлы
 API = "https://api.github.com"
 RAW = "https://raw.githubusercontent.com"
+
+#: публичный индекс скиллов (его же использует CLI ``npx skills``): по нему
+#: находятся скиллы в репозиториях без тем GitHub — например fanfiction.
+SKILLS_INDEX = "https://skills.sh"
+
+#: индекс отдаёт и не-GitHub источники (skills.volces.com/…, clawhub.ai/…):
+#: ставить умеем только из репозитория owner/repo
+_GITHUB_SOURCE_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
 
 #: таймаут одного сетевого запроса, секунды
 TIMEOUT = 15.0
@@ -551,6 +560,44 @@ class GitHubClient:
         if self._load_cache().pop(f"{kind}:{key}", None) is not None:
             self._save_cache()
 
+    def search_skills_index(self, query: str, limit: int = 40) -> list[dict[str, Any]]:
+        """Скиллы из публичного индекса skills.sh (``source`` + ``skillId``).
+
+        GitHub ищет репозитории по имени/описанию/темам, поэтому скилл из
+        репозитория без темы (например ``serejaris/kimi-skills``) в выдачу
+        магазина не попадал. Индекс знает имена самих скиллов, поэтому
+        результаты находятся по ``fanfiction``, а не только по теме.
+        """
+        query = (query or "").strip()
+        if len(query) < 2:
+            return []
+        cache_key = f"index:{query.lower()}"
+        cached = self.cache_get("search", cache_key, SEARCH_TTL)
+        if isinstance(cached, list):
+            return [item for item in cached if isinstance(item, dict)][:limit]
+        count = max(1, min(int(limit), 200))
+        url = f"{SKILLS_INDEX}/api/search?q={quote(query)}&limit={count}"
+        try:
+            with urlopen(  # noqa: S310 — https-адрес индекса
+                Request(
+                    url,
+                    headers={
+                        "User-Agent": "Nemus-SkillStore/1.0",
+                        "Accept": "application/json",
+                    },
+                ),
+                timeout=self.timeout,
+            ) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+        except HTTPError as exc:
+            raise StoreError(f"Индекс skills.sh ответил ошибкой {exc.code}.") from None
+        except (URLError, TimeoutError, OSError, ValueError):
+            raise StoreError("Нет связи с индексом skills.sh.") from None
+        items = data.get("skills") if isinstance(data, dict) else None
+        found = [item for item in items or [] if isinstance(item, dict)]
+        self.cache_put("search", cache_key, found)
+        return found[:limit]
+
     def search_repos(self, query: str, limit: int = 6) -> list[str]:
         """Имена репозиториев по запросу (``owner/name``), по звёздам."""
         query = (query or "").strip()
@@ -649,6 +696,79 @@ def _skill_from_text(
         repo_description=repo_description,
         updated=updated,
         plugin=plugin,
+    )
+
+
+def _index_skill(item: dict[str, Any]) -> StoreSkill | None:
+    """Карточка из результата индекса skills.sh (без чтения GitHub).
+
+    ``files`` пока пустой: точную папку и файлы скилла узнаём при установке
+    по его имени, чтобы поиск не тратил лимит GitHub на каждый результат.
+    """
+    source = str(item.get("source") or "").strip()
+    skill_id = str(item.get("skillId") or "").strip()
+    if not skill_id or not _GITHUB_SOURCE_RE.fullmatch(source):
+        return None
+    name = str(item.get("name") or skill_id).strip() or skill_id
+    return StoreSkill(
+        name=name,
+        description="",
+        repo=source,
+        path=skill_id,
+        ref="",
+        files=(),
+    )
+
+
+def _norm_name(value: str) -> str:
+    """Сравнимое имя папки: регистр, подчёркивания и пробелы не важны."""
+    return re.sub(r"[^a-z0-9]+", "-", (value or "").lower()).strip("-")
+
+
+def _resolve_index_skill(skill: StoreSkill, client: GitHubClient) -> StoreSkill:
+    """Находит папку и файлы скилла, найденного через индекс skills.sh.
+
+    Вызывается только при установке: поиск показывает карточку сразу, а
+    GitHub читается один раз — дерево репозитория и его SKILL.md.
+    """
+    if skill.files:
+        return skill
+    info = client.repo_info(skill.repo)
+    branch = skill.ref or str(info.get("ref") or "main")
+    found = _skill_files(client.tree(skill.repo, branch))
+    wanted = _norm_name(skill.path)
+    matches = [
+        folder
+        for folder in found
+        if wanted and _norm_name(folder.split("/")[-1]) == wanted
+    ]
+    if not matches:
+        matches = [folder for folder in found if _norm_name(folder) == wanted]
+    if not matches:
+        raise StoreError(
+            f"Скилл «{skill.name}» не найден в {skill.repo} — возможно, его "
+            "переименовали или удалили."
+        )
+    folder = min(matches, key=len)
+    files = found[folder]
+    path = f"{folder}/{SKILL_FILE}" if folder else SKILL_FILE
+    try:
+        text = client.read_text(skill.repo, branch, path)
+        meta, _ = parse_skill(text)
+    except (StoreError, ValueError):
+        meta = {}
+    name = str(meta.get("name") or skill.name or Path(folder).name).strip()
+    description = str(meta.get("description") or "").strip() or skill.description
+    return replace(
+        skill,
+        name=name or skill.name,
+        description=description,
+        path=folder,
+        ref=branch,
+        files=tuple(files),
+        stars=int(info.get("stars") or 0),
+        repo_description=str(info.get("description") or ""),
+        updated=str(info.get("updated") or ""),
     )
 
 
@@ -1073,7 +1193,30 @@ def search(
                 break
         if repos:
             client.cache_put("search", cache_key, repos)
-    return _by_stars(_dedupe(_scan_repos(client, repos[:limit_repos], per_repo)))
+    github = _by_stars(_dedupe(_scan_repos(client, repos[:limit_repos], per_repo)))
+    # Индекс skills.sh знает имена самих скиллов: сюда попадают репозитории
+    # без тем GitHub, которых обычный поиск репозиториев не видит.
+    try:
+        listed = client.search_skills_index(
+            query, limit=max(24, limit_repos * 8)
+        )
+    except StoreError as exc:
+        logger.debug(f"Магазин: индекс skills.sh — {exc}")
+        listed = []
+    index_skills = [
+        skill for skill in (_index_skill(item) for item in listed) if skill is not None
+    ]
+    # индекс знает имена самих скиллов, поэтому его результаты важнее:
+    # совпадения с GitHub схлопываются, чтобы не было дублей-карточек
+    seen: set[tuple[str, str]] = set()
+    merged: list[StoreSkill] = []
+    for skill in [*index_skills, *github]:
+        key = (skill.name.lower(), skill.plugin.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(skill)
+    return merged
 
 
 def recommended_pool(
@@ -1274,13 +1417,17 @@ def is_installed(skill: StoreSkill, directory: str | Path | None = None) -> bool
     """Есть ли уже этот скилл в папке скиллов (по источнику, а не по имени)."""
     root = skills_root(directory)
     origins = _read_origins(directory)
+    unresolved = not skill.files  # карточка из индекса: точный путь ещё неизвестен
     for slug, entry in origins.items():
         if (
             isinstance(entry, dict)
             and entry.get("repo") == skill.repo
-            and entry.get("path") == skill.path
             and entry.get("kind", "skill") != "plugin"
             and (root / slug).is_dir()
+            and (
+                entry.get("path") == skill.path
+                or (unresolved and slugify(str(entry.get("name") or "")) == skill.slug)
+            )
         ):
             return True
     base = skill.slug
@@ -1351,6 +1498,9 @@ def install(
     именем не перезаписывается: свои правки важнее.
     """
     client = client or GitHubClient()
+    # найденный через индекс скилл приходит без папки и файлов: находим их
+    # по имени, прежде чем выбирать имя папки и качать
+    skill = _resolve_index_skill(skill, client)
     root = skills_root(directory)
     slug = install_slug(skill, directory)
     target = root / slug
@@ -1371,6 +1521,7 @@ def install(
         shutil.rmtree(tmp, ignore_errors=True)
         raise
 
+    skills_cache_clear()
     remember_origin(directory, slug, skill)
     logger.info(f"Магазин: скилл «{slug}» установлен из {skill.repo} → {target}")
     installed = get_skill(slug, directory)
@@ -1583,6 +1734,9 @@ def update(
         shutil.rmtree(tmp, ignore_errors=True)
         raise
 
+    # Файлы на диске уже новые: закешированное сканирование всё ещё отдаёт
+    # старое описание, поэтому сброс обязателен прямо перед get_skill().
+    skills_cache_clear()
     remember_origin(directory, slug, skill)
     logger.info(f"Магазин: скилл «{slug}» обновлён из {skill.repo}")
     fresh = get_skill(slug, directory)
@@ -1645,6 +1799,22 @@ def update_installed(
             break
         if skill.name.lower() == name.lower() or skill.slug == slug:
             fresh = skill
+    if fresh is None and origin["path"]:
+        # большой репозиторий не влезает в лимит repo_skills: ищем ровно ту
+        # папку, из которой скилл ставился (например skills/fanfiction)
+        try:
+            fresh = _resolve_index_skill(
+                StoreSkill(
+                    name=origin.get("name") or name,
+                    description="",
+                    repo=origin["repo"],
+                    path=origin["path"],
+                    ref="",
+                ),
+                client,
+            )
+        except StoreError:
+            fresh = None
     if fresh is None:
         raise StoreError("Скилл больше не найден в репозитории на GitHub.")
     return update(fresh, directory, client)
@@ -1759,6 +1929,7 @@ def install_plugin(
         shutil.rmtree(tmp, ignore_errors=True)
         raise
 
+    skills_cache_clear()
     remember_origin(directory, slug, plugin, kind="plugin")
     logger.info(f"Магазин: плагин «{slug}» установлен из {plugin.repo} → {target}")
     return slug
@@ -1974,6 +2145,7 @@ def install_plugin_local(
         shutil.rmtree(tmp, ignore_errors=True)
         raise
 
+    skills_cache_clear()
     remember_local_origin(directory, folder, src, name, kind="plugin")
     logger.info(f"Магазин: плагин «{folder}» установлен из {src.as_posix()}")
     return folder, changed
@@ -2372,6 +2544,7 @@ def install_local_bundle(
             )
         installed_folders = tuple(plan["folder"] for plan in plans)
         installed_skills: list[Skill] = []
+        skills_cache_clear()
         for skill in load_skills(directory, builtin=False):
             if skill.kind == "command":
                 continue
@@ -2567,6 +2740,7 @@ def install_skill_local(
         shutil.rmtree(tmp, ignore_errors=True)
         raise
 
+    skills_cache_clear()
     remember_local_origin(directory, folder, src, name, kind="skill")
     logger.info(f"Магазин: скилл «{folder}» установлен из {src.as_posix()}")
     skills = [
@@ -2706,6 +2880,7 @@ def update_plugin(
         shutil.rmtree(tmp, ignore_errors=True)
         raise
 
+    skills_cache_clear()
     remember_origin(directory, slug, fresh, kind="plugin")
     logger.info(f"Магазин: плагин «{slug}» обновлён из {fresh.repo}")
     return slug, True
@@ -2725,6 +2900,7 @@ def remove_plugin(folder: str, directory: str | Path | None = None) -> bool:
     shutil.rmtree(target, ignore_errors=True)
     if target.exists():
         return False
+    skills_cache_clear()
     forget_origin(directory, name)
     logger.info(f"Магазин: плагин «{name}» удалён из {root}")
     return True

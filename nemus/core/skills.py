@@ -37,6 +37,13 @@ DEFAULT_SKILLS_DIR = ".agents/skills"
 #: одноимённый скилл из пользовательской папки их перекрывает
 BUILTIN_SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
 
+#: куда ставит скиллы Claude Code: ``npx skills add … --agent claude-code -g``
+#: кладёт их в ``~/.claude/skills``, без ``-g`` — в ``.claude/skills`` проекта
+CLAUDE_SKILLS_DIRS: tuple[Path, ...] = (
+    Path.home() / ".claude" / "skills",
+    PROJECT_ROOT / ".claude" / "skills",
+)
+
 #: имя файла скилла
 SKILL_FILE = "SKILL.md"
 
@@ -348,6 +355,30 @@ def _scan_plugin_commands(root: Path, disabled: set[str]) -> list[Skill]:
     return found
 
 
+def _external_skill_roots(root: Path) -> list[Path]:
+    """Папки Claude Code, дополняющие основной магазин скиллов.
+
+    Команда ``npx skills add … --agent claude-code -g`` ставит скилл в
+    ``~/.claude/skills``, без ``-g`` — в ``.claude/skills`` проекта. Немуся
+    читает обе папки, поэтому поставленный так скилл работает без
+    переустановки.
+
+    Читаем их только рядом с основным магазином: произвольная папка (тесты,
+    другой профиль) не должна неожиданно тянуть глобальные скиллы.
+    """
+    try:
+        if root.resolve() != skills_root().resolve():
+            return []
+        current = root.resolve()
+    except OSError:
+        return []
+    return [
+        path
+        for path in CLAUDE_SKILLS_DIRS
+        if path.is_dir() and path.resolve() != current
+    ]
+
+
 def _load_skills_uncached(
     root: Path,
     off: set[str],
@@ -355,11 +386,17 @@ def _load_skills_uncached(
 ) -> list[Skill]:
     """Собирает скиллы без кэша (внутренняя часть ``load_skills``)."""
     merged: dict[str, Skill] = {}
-    if builtin and root.resolve() != BUILTIN_SKILLS_DIR.resolve():
-        for skill in _scan_skills(BUILTIN_SKILLS_DIR, off):
+    # глобальные скиллы Claude Code и проектное ``.claude/skills``
+    for extra in _external_skill_roots(root):
+        for skill in _scan_skills(extra, off):
             merged[skill.name.lower()] = skill
+    # своя папка важнее: одноимённый скилл из неё перекрывает чужие
     for skill in _scan_skills(root, off):
         merged[skill.name.lower()] = skill
+    if builtin:
+        # встроенные — самые нижние по приоритету
+        for skill in _scan_skills(BUILTIN_SKILLS_DIR, off):
+            merged.setdefault(skill.name.lower(), skill)
     # команды плагинов не должны перекрывать настоящие скиллы с тем же именем
     for command in _scan_plugin_commands(root, off):
         merged.setdefault(command.name.lower(), command)
@@ -583,8 +620,10 @@ def skill_highlights(body: str, limit: int = 8) -> list[str]:
 #: корни, которые встречаются в реальных просьбах. Скилл с описанием на
 #: английском иначе не находится по запросу «сделай презентацию».
 SKILL_TRIGGERS: dict[str, tuple[str, ...]] = {
-    "pptx-design-styles": (
+    "frontend-slides": (
         "презентац", "слайд", "колода", "powerpoint", "pptx", "deck", "slide",
+        # армянский: շնորհանդես / պրեզենտացիա / սլայդներ
+        "շնորհանդես", "պրեզենտաց", "սլայդ",
     ),
     "slideshow": ("слайдшоу", "slideshow", "слайд-шоу"),
     "superimage-generator": (
@@ -602,8 +641,14 @@ SKILL_TRIGGERS: dict[str, tuple[str, ...]] = {
         "remotion", "motion graphics", "моушн", "видео", "ролик", "клип",
     ),
     "code-craft": (
-        "код", "напиши", "скрипт", "функци", "модул", "класс", "python",
+        "код", "скрипт", "функци", "модул", "класс", "python",
         "рефактор", "багфикс", "plugin", "плагин", "code",
+    ),
+    # «напиши» больше не тянет code-craft на любой текст: фанфик, письмо
+    # и статья — не код. Зато художественная проза сама находит свой скилл.
+    "fanfiction": (
+        "фанфик", "фанфики", "fanfic", "fanfiction", "роман", "повесть",
+        "новелл", "проза", "同人", "二创",
     ),
     "software-install": (
         "установи", "установить", "установка", "поставь", "скачай прилож",
@@ -644,6 +689,23 @@ SKILL_TRIGGERS: dict[str, tuple[str, ...]] = {
 }
 
 
+def _trigger_hit(trigger: str, text: str) -> bool:
+    """Триггер как отдельное слово для коротких основ («код», «роман»).
+
+    Подстрока здесь давала ложные срабатывания: «роман» внутри
+    «романтический» тянул скилл фанфиков на бытовой запрос.
+    """
+    if len(trigger) > 5:
+        return trigger in text
+    return bool(
+        re.search(
+            rf"(?<![a-zа-яё0-9\u0531-\u0587]){re.escape(trigger)}"
+            rf"(?![a-zа-яё0-9\u0531-\u0587])",
+            text,
+        )
+    )
+
+
 def match_skills(
     query: str, skills: Iterable[Skill], limit: int = 2
 ) -> list[Skill]:
@@ -664,7 +726,7 @@ def match_skills(
         if name in text:
             score += 10
         for trigger in SKILL_TRIGGERS.get(name, ()):
-            if trigger in text:
+            if _trigger_hit(trigger, text):
                 score += 5
                 break
         if score:
@@ -693,17 +755,32 @@ SEARCH_SYNONYMS: dict[str, tuple[str, ...]] = {
     "презентац": (
         "presentation", "slide", "deck", "pptx", "презентац", "слайд",
     ),
+    # армянский запрос тоже должен находить англоязычные скиллы
+    "շնորհանդես": (
+        "presentation", "slide", "deck", "pptx", "slides", "презентац",
+    ),
     "картин": (
         "image", "изображен", "картин", "art", "design", "иллюстрац",
         "poster", "постер", "logo", "аватар",
     ),
     "текст": ("text", "writing", "статья", "документ", "docx", "pdf"),
+    # русский запрос должен находить англоязычные описания: иначе
+    # установленный fanfiction не виден ни find_skills, ни авто-загрузке
+    "фанфик": (
+        "fanfiction", "fanfic", "fiction", "creative writing", "story",
+        "novel", "chapter", "prose", "writing",
+    ),
+    "роман": ("novel", "book", "fiction", "story", "prose", "writing"),
+    "повесть": ("novella", "novel", "story", "fiction", "prose"),
+    "рассказ": ("story", "short story", "fiction", "prose", "writing"),
+    "проз": ("prose", "fiction", "creative writing", "story", "novel"),
     "аудио": ("audio", "music", "музык", "voice", "озвуч", "sound"),
 }
 
 #: служебные слова запроса — не участвуют в поиске
 _SEARCH_STOPWORDS = {
-    "сделай", "создай", "нужно", "надо", "хочу", "можешь", "пожалуйста",
+    "сделай", "создай", "напиши", "написать", "сочини", "нужно", "надо",
+    "хочу", "можешь", "пожалуйста",
     "the", "and", "for", "with", "make", "create", "please", "this",
     "that", "как", "для", "про", "мне", "еще", "уже", "все", "что",
 }
@@ -714,16 +791,19 @@ def _search_terms(query: str) -> list[str]:
     text = (query or "").lower().replace("ё", "е")
     words = [
         word
-        for word in re.findall(r"[a-zа-я0-9-]{3,}", text)
+        for word in re.findall(r"[a-zа-я\u0531-\u0587\d-]{3,}", text)
         if word not in _SEARCH_STOPWORDS
     ]
     terms: list[str] = []
     for key, synonyms in SEARCH_SYNONYMS.items():
-        if key in text:
+        if _trigger_hit(key, text):
             terms.extend(synonyms)
     for word in words:
         terms.append(word)
         for key, synonyms in SEARCH_SYNONYMS.items():
+            # «романтический» начинается с «роман», но это не роман-книга
+            if key == "роман":
+                continue
             if word.startswith(key[:5]) and len(key) >= 5:
                 terms.extend(synonyms)
     # уникальные, длинные — раньше: они точнее
@@ -738,7 +818,10 @@ def _term_hits(term: str, text: str) -> int:
     """
     if len(term) > 4:
         return text.count(term)
-    pattern = rf"(?<![a-zа-я0-9]){re.escape(term)}(?![a-zа-я0-9])"
+    pattern = (
+        rf"(?<![a-zа-яё0-9\u0531-\u0587]){re.escape(term)}"
+        rf"(?![a-zа-яё0-9\u0531-\u0587])"
+    )
     return len(re.findall(pattern, text))
 
 
@@ -774,7 +857,7 @@ def search_skills(
             if hits:
                 score += min(8.0, 1.5 + hits * 0.35)
         for trigger in SKILL_TRIGGERS.get(name, ()):
-            if trigger in (query or "").lower():
+            if _trigger_hit(trigger, (query or "").lower()):
                 score += 10
         if score:
             # точное имя в запросе — самый сильный сигнал
@@ -805,12 +888,16 @@ def format_skills_block(
     skills: list[Skill],
     directory: str | Path | None = None,
     description_limit: int = 140,
+    names_only: bool = False,
 ) -> str:
     """Блок для системного промпта: краткие описания + как ими пользоваться.
 
     ``description_limit`` важен для контекста: 100+ полных описаний съедают
     тысячи токенов на каждом шаге. Полное описание всё равно доступно через
     ``find_skills``/``load_skill``.
+
+    ``names_only`` — только имена: для 100+ скиллов это экономит ещё тысячи
+    токенов на шаге, а нужное описание приносит ``find_skills``.
     """
     if not skills:
         return ""
@@ -826,10 +913,18 @@ def format_skills_block(
             f"{len(commands)} шт."
         )
     for skill in skills:
+        if names_only:
+            lines.append(f"- {skill.name}")
+            continue
         description = skill.description or "без описания"
         if description_limit > 0 and len(description) > description_limit:
             description = description[: description_limit - 1].rstrip() + "…"
         lines.append(f"- {skill.name}: {description}")
+    if names_only:
+        lines.append(
+            "Здесь только имена. Что именно делает скилл и подходит ли он — "
+            "покажет find_skills(тема)."
+        )
     lines.append(
         "Список исчерпывающий и обновляется при каждом запросе: скиллов, которых "
         "здесь нет, не существует. Для задачи на код, видео, сайт, дизайн, "
@@ -841,13 +936,16 @@ def format_skills_block(
         "найдены альтернативные подходы (HyperFrames/Remotion и т.п.) — покажи "
         "пользователю варианты и спроси, какой делать или нужны ли оба; не "
         "выбирай первый молча. Если подходящего скилла нет, но задача будет "
-        "повторяться — сохрани свой через create_skill."
+        "повторяться — сохрани свой через create_skill или установи готовый "
+        "через install_skill(команда вида «npx -y skills add owner/repo "
+        "--skill имя»)."
     )
     return "\n".join(lines) + "\n"
 
 
 __all__ = [
     "BUILTIN_SKILLS_DIR",
+    "CLAUDE_SKILLS_DIRS",
     "DEFAULT_SKILLS_DIR",
     "PLUGIN_COMMANDS_DIR",
     "PLUGIN_MANIFEST",

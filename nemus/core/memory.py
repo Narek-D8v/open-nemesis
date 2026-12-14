@@ -402,6 +402,73 @@ class Memory:
             rows = self._conn.execute(sql, params).fetchall()
         return [dict(row) for row in reversed(rows)]
 
+    def timeline(
+        self, session_id: int | None = None, limit: int = 200
+    ) -> list[dict]:
+        """Реплики диалога для таймлайна: id, роль, текст и время."""
+        sid = self._current_session_id if session_id is None else int(session_id)
+        sql = (
+            "SELECT id, role, content, ts FROM messages "
+            "WHERE session_id = ? AND role IN ('user', 'assistant') "
+            "ORDER BY id DESC"
+        )
+        params: list[Any] = [sid]
+        if limit > 0:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [dict(row) for row in reversed(rows)]
+
+    def last_user_message(self, session_id: int | None = None) -> dict | None:
+        """Последняя реплика пользователя — точка отката на один ход."""
+        sid = self._current_session_id if session_id is None else int(session_id)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, content FROM messages "
+                "WHERE session_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1",
+                (sid,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def truncate_from(
+        self, message_id: int, session_id: int | None = None
+    ) -> int:
+        """Удаляет сообщения с ``id >= message_id`` (откат хода/таймлайна).
+
+        Выжимка сбрасывается: она могла вобрать удалённые реплики, и модель
+        продолжала бы «помнить» отменённое. Возвращает число удалённых строк.
+        """
+        sid = self._current_session_id if session_id is None else int(session_id)
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                "DELETE FROM messages WHERE session_id = ? AND id >= ?",
+                (sid, int(message_id)),
+            )
+            self._conn.execute(
+                "DELETE FROM session_summaries WHERE session_id = ?", (sid,)
+            )
+            self._conn.execute(
+                "UPDATE sessions SET updated_at = ? WHERE id = ?", (_now(), sid)
+            )
+            return int(cursor.rowcount or 0)
+
+    def copy_session(self, source_id: int, target_id: int) -> int:
+        """Копирует все сообщения диалога в другой (форк) и возвращает их число."""
+        src, dst = int(source_id), int(target_id)
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                "INSERT INTO messages "
+                "(role, content, tool_calls, tool_call_id, name, session_id, ts) "
+                "SELECT role, content, tool_calls, tool_call_id, name, ?, ts "
+                "FROM messages WHERE session_id = ? ORDER BY id",
+                (dst, src),
+            )
+            self._conn.execute(
+                "UPDATE sessions SET updated_at = ? WHERE id = ?", (_now(), dst)
+            )
+            return int(cursor.rowcount or 0)
+
     def clear_messages(self) -> None:
         """Очищает текущий диалог и его выжимку (остальные не трогает)."""
         with self._lock, self._conn:

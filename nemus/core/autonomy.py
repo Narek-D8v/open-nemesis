@@ -24,6 +24,10 @@ from nemus.core.providers import Message
 from nemus.utils.logger import logger
 from nemus.utils.redact import redact_secrets
 
+#: Начало текущего процесса. Сессия, начавшаяся до него, — не «непрерывная»:
+#: она пережила перезапуск и не должна пугать человека утром.
+_PROCESS_START = time.time()
+
 
 @dataclass(frozen=True)
 class Activity:
@@ -146,6 +150,14 @@ class AutonomyWatcher:
         self._app_since = 0.0
         self._last_comment = 0.0
         self._load()
+        # Сессия из прошлого запуска процесса не должна выглядеть как
+        # «он сидит без перерыва с прошлой ночи».
+        if self._session_start > 0 and self._session_start < _PROCESS_START - 5:
+            self._session_start = 0.0
+            self._idle_since = 0.0
+            self._app_since = 0.0
+            self._last_sample = 0.0
+            self._save(self.clock(), force=True)
 
     # --------------------------------------------------------------- storage
     def _meta(self, key: str, default: str = "") -> str:
@@ -204,16 +216,30 @@ class AutonomyWatcher:
             return None
 
         day = datetime.fromtimestamp(now).date().isoformat()
-        if day != self._daily_day:
+        day_changed = day != self._daily_day
+        if day_changed:
             self._daily_day = day
             self._daily_seconds = 0.0
-
-        delta = 0.0
-        if self._last_sample > 0:
-            delta = min(max(0.0, now - self._last_sample), 120.0)
-        self._last_sample = now
+            # Непрерывная сессия не переносится через полночь: иначе утром
+            # она выдаёт вчерашние 15 часов за сегодняшние.
+            self._session_start = 0.0
+            self._app_since = 0.0
 
         idle_limit = max(1, int(self.cfg.idle_minutes)) * 60
+        gap = max(0.0, now - self._last_sample) if self._last_sample > 0 else 0.0
+        # Если наблюдение прервалось надолго (ночь, сон, перезапуск),
+        # это не непрерывная работа: начинаем сессию заново.
+        stale_gap = gap > max(idle_limit, 2 * 3600)
+        if stale_gap:
+            self._session_start = 0.0
+            self._app_since = 0.0
+            self._idle_since = 0.0
+
+        delta = 0.0
+        if self._last_sample > 0 and not stale_gap and not day_changed:
+            delta = min(max(0.0, gap), 120.0)
+        self._last_sample = now
+
         if activity.idle_seconds >= idle_limit:
             if self._session_start > 0:
                 self._session_start = 0.0
@@ -316,7 +342,7 @@ class AutonomyWatcher:
                 },
             )
 
-        self._save(now, force=signal is not None)
+        self._save(now, force=signal is not None or day_changed or stale_gap)
         return signal
 
     def mark_emitted(self, now: float | None = None) -> None:

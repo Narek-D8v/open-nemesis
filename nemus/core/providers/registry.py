@@ -37,6 +37,18 @@ PROVIDER_SPECS: dict[str, ProviderSpec] = {
     "openai": ProviderSpec(
         "openai", "openai/", "OPENAI_API_KEY", True, "OpenAI"
     ),
+    # Groq и Cerebras — OpenAI-совместимые API со своими ключами и базой.
+    # api_base необязателен: пусто — LiteLLM берёт официальный адрес.
+    "groq": ProviderSpec(
+        "groq", "groq/", "GROQ_API_KEY", True, "Groq"
+    ),
+    "cerebras": ProviderSpec(
+        "cerebras", "cerebras/", "CEREBRAS_API_KEY", True, "Cerebras"
+    ),
+    # NVIDIA NIM — OpenAI-совместимый API (integrate.api.nvidia.com).
+    "nvidia_nim": ProviderSpec(
+        "nvidia_nim", "nvidia_nim/", "NVIDIA_NIM_API_KEY", True, "NVIDIA NIM"
+    ),
     "ollama": ProviderSpec(
         "ollama", "ollama/", "", True, "Ollama (локально)"
     ),
