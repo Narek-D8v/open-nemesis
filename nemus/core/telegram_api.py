@@ -86,15 +86,12 @@ class TelegramAdvancedAPI:
             if self._is_unsupported(exc):
                 self._unavailable.add(endpoint)
                 logger.info(
-                    "Telegram: метод %s недоступен (%s) — работаю по старой схеме",
-                    endpoint,
-                    self._safe_error(exc),
+                    f"Telegram: метод {endpoint} недоступен "
+                    f"({self._safe_error(exc)}) — работаю по старой схеме"
                 )
             else:
                 logger.debug(
-                    "Telegram: %s не выполнен: %s",
-                    endpoint,
-                    self._safe_error(exc),
+                    f"Telegram: {endpoint} не выполнен: {self._safe_error(exc)}"
                 )
             raise
 

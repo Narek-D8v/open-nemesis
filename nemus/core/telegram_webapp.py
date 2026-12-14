@@ -15,13 +15,15 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import mimetypes
+import secrets
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from socketserver import TCPServer
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, quote, urlsplit
 
 from nemus.config import PROJECT_ROOT, Config
 from nemus.core import telegram_settings as settings_ui
@@ -47,12 +49,26 @@ from nemus.core.providers.hf_download import (
     parse_hf_source,
 )
 from nemus.core.providers.models import fetch_models, list_models
+from nemus.core.telegram_files import (
+    BOXES,
+    INCOMING,
+    TelegramFiles,
+    files_asset,
+    files_page_html,
+)
 from nemus.utils.logger import logger
 
 #: initData живёт сутки; более старый запрос считаем повторным.
 MAX_INIT_AGE = 86400
-#: ограничение тела запроса, чтобы сервер не съел память
-MAX_BODY = 128 * 1024
+#: ограничение тела запроса, чтобы сервер не съел память; голосовой ход
+#: звонка приходит base64-аудио и заметно больше обычных настроек
+MAX_BODY = 8 * 1024 * 1024
+#: больше этого один голосовой фрагмент не принимаем
+MAX_CALL_AUDIO = 3 * 1024 * 1024
+#: потолок одного куска загрузки: страница шлёт по 8 МБ, запас — на повторы
+MAX_CHUNK = 32 * 1024 * 1024
+#: кусок чтения с диска при отдаче файла: 4 ГБ не должны попасть в память
+STREAM_CHUNK = 256 * 1024
 
 
 def validate_init_data(
@@ -148,6 +164,45 @@ class WebAppSettings:
             list(self.config.telegram.allowed_users),
         )
 
+    def admin_user_id(self) -> int:
+        """Главный администратор из GUI; 0 — не назначен."""
+        try:
+            return max(0, int(self.config.telegram.admin_user_id or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def admin_chat_key(self) -> str:
+        """Подписанный ключ для ссылки на админский веб-чат.
+
+        Telegram присылает ``initData`` только внутри Mini App. Чтобы админ
+        мог открыть тот же чат в обычном браузере (в том числе через
+        публичный туннель), бот добавляет в ссылку этот ключ. Он выводится
+        из токена бота и ID администратора, поэтому не хранится отдельно,
+        но и не действует, если админ не назначен.
+        """
+        admin = self.admin_user_id()
+        token = self.token
+        if admin <= 0 or not token:
+            return ""
+        return hmac.new(
+            token.encode("utf-8"),
+            f"nemus-admin-chat:{admin}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()[:32]
+
+    def authorize_admin(self, init_data: str) -> dict[str, Any] | None:
+        """Проверяет подпись Telegram и что открыл именно админ."""
+        admin = self.admin_user_id()
+        if admin <= 0 or not init_data:
+            return None
+        data = validate_init_data(init_data, self.token, [admin])
+        if data is None:
+            return None
+        try:
+            return data if int(data.get("_user_id") or 0) == admin else None
+        except (TypeError, ValueError):
+            return None
+
     def _save_live(self, before: Config | None = None) -> tuple[bool, str]:
         """Сохраняет копию, не ломая абсолютные пути живого конфига."""
         disk = self.config.model_copy(deep=True)
@@ -226,12 +281,13 @@ class WebAppSettings:
                             "label": field.label,
                             "kind": field.kind,
                             "choices": [str(choice) for choice in field.choices],
+                            "placeholder": field.placeholder,
                             "minimum": field.minimum,
                             "maximum": field.maximum,
                             "step": field.step,
                             "unit": field.unit,
                             "secret": field.secret,
-                                "hint": field.hint,
+                            "hint": field.hint,
                                 "has_value": _masked(value) if field.secret else True,
                             "bool": bool(value) if field.kind == "bool" else None,
                             "value": (
@@ -277,6 +333,8 @@ class WebAppSettings:
                         for name, enabled in self._skills()
                     ],
                 },
+                "whitelist": [int(item) for item in self.config.telegram.allowed_users],
+                "sticker_packs": list(self.config.stickers.packs),
                 "autostart": autostart,
                 "models": {
                     "default_provider": self.config.llm.default_provider,
@@ -974,6 +1032,79 @@ class WebAppSettings:
                 return False, message
             return self._save_live(before)
 
+    def update_whitelist(
+        self,
+        action: str,
+        user_id: int,
+        *,
+        actor_id: int | None = None,
+    ) -> tuple[bool, str]:
+        """Добавляет или убирает ID в списке доступа из Mini App.
+
+        Свой ID убрать нельзя: иначе страница настроек и бот сразу закрываются
+        для единственного владельца, который это сделал. Пустой список тоже
+        не сохраняем — с ним бот не запустится.
+        """
+        if user_id <= 0:
+            return False, "ID должен быть положительным числом."
+        with self._lock:
+            before = self.config.model_copy(deep=True)
+            current = [int(item) for item in self.config.telegram.allowed_users]
+            if action == "add":
+                if user_id in current:
+                    return True, "Этот ID уже в списке."
+                current.append(user_id)
+                message = f"ID {user_id} добавлен."
+            elif action == "remove":
+                if actor_id is not None and user_id == actor_id:
+                    return False, "Нельзя убрать свой ID — потеряешь доступ."
+                if user_id not in current:
+                    return True, "Этого ID уже нет в списке."
+                current.remove(user_id)
+                if not current:
+                    return False, "В списке должен остаться хотя бы один ID."
+                message = f"ID {user_id} убран."
+            else:
+                return False, "Неизвестное действие."
+            # TelegramBot и WebApp делят один объект Config, поэтому новый
+            # список начинает проверяться сразу, без перезапуска.
+            self.config.telegram.allowed_users = current
+            ok, save_message = self._save_live(before)
+            return ok, save_message if not ok else message
+
+    def update_sticker_packs(self, action: str, ref: str) -> tuple[bool, str]:
+        """Добавляет или убирает стикерпак, заданный ссылкой или именем.
+
+        Наборов можно сколько угодно (до разумного предела): Немуся сама
+        выбирает случайный пак и берёт из него стикер под ситуацию.
+        """
+        from nemus.core.stickers import parse_pack_refs
+
+        names = parse_pack_refs([ref])
+        if not names:
+            return False, "Нужна ссылка вида t.me/addstickers/Name или имя набора."
+        name = names[0]
+        with self._lock:
+            before = self.config.model_copy(deep=True)
+            current = list(self.config.stickers.packs)
+            if action == "add":
+                if name in current:
+                    return True, "Этот набор уже добавлен."
+                if len(current) >= 30:
+                    return False, "Хватит 30 наборов — больше не нужно."
+                current.append(name)
+                message = f"Набор {name} добавлен."
+            elif action == "remove":
+                if name not in current:
+                    return True, "Этого набора уже нет."
+                current.remove(name)
+                message = f"Набор {name} убран."
+            else:
+                return False, "Неизвестное действие."
+            self.config.stickers.packs = current
+            ok, save_message = self._save_live(before)
+            return ok, save_message if not ok else message
+
     def update_skills_enabled(self, enabled: bool) -> tuple[bool, str]:
         with self._lock:
             if self.config.skills.enabled == enabled:
@@ -1007,18 +1138,33 @@ class _WebAppHandler(BaseHTTPRequestHandler):
         except Exception:  # noqa: BLE001
             logger.debug(f"Web App: {fmt} {args}")
 
-    def _send_bytes(self, status: int, body: bytes, content_type: str) -> None:
+    def _send_bytes(
+        self,
+        status: int,
+        body: bytes,
+        content_type: str,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
 
-    def _json(self, status: int, payload: dict[str, Any]) -> None:
+    def _json(
+        self,
+        status: int,
+        payload: dict[str, Any],
+        headers: dict[str, str] | None = None,
+    ) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self._send_bytes(status, body, "application/json; charset=utf-8")
+        self._send_bytes(
+            status, body, "application/json; charset=utf-8", headers=headers
+        )
 
     def _read_json(self) -> dict[str, Any] | None:
         try:
@@ -1046,6 +1192,226 @@ class _WebAppHandler(BaseHTTPRequestHandler):
     def _auth(self, body: dict[str, Any] | None = None) -> dict[str, Any] | None:
         return self.service.settings.authorize(self._init_data(body))
 
+    # ------------------------------------------------------- админский чат
+    def _is_local_request(self) -> bool:
+        """Запрос с самой машины владельца (браузер без initData)."""
+        if self.headers.get("X-Forwarded-For") or self.headers.get("X-Real-IP"):
+            return False  # через прокси/туннель локальный обход не работает
+        client = (self.client_address[0] or "").strip("[]").lower()
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
+        host = host.strip("[]").lower()
+        return client in {"127.0.0.1", "::1"} and host in {
+            "127.0.0.1",
+            "localhost",
+            "::1",
+        }
+
+    def _cookie_token(self) -> str:
+        raw = self.headers.get("Cookie") or ""
+        for part in raw.split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == "nemus_admin":
+                return value.strip()
+        return ""
+
+    def _admin_key(self, body: dict[str, Any] | None = None) -> str:
+        """Ключ из ссылки/заголовка/тела — для браузера без initData."""
+        header = (self.headers.get("X-Nemus-Admin-Key") or "").strip()
+        if header:
+            return header
+        if body is not None:
+            value = str(body.get("key") or "").strip()
+            if value:
+                return value
+        query = dict(parse_qsl(urlsplit(self.path).query, keep_blank_values=True))
+        return str(query.get("key") or "").strip()
+
+    def _admin_key_ok(self, body: dict[str, Any] | None = None) -> bool:
+        expected = self.service.settings.admin_chat_key()
+        received = self._admin_key(body)
+        return bool(
+            expected
+            and received
+            and hmac.compare_digest(expected, received)
+        )
+
+    def _admin_ok(self, body: dict[str, Any] | None = None) -> bool:
+        service = self.service
+        if service.admin_chat is None or service.settings.admin_user_id() <= 0:
+            return False
+        if service.settings.authorize_admin(self._init_data(body)) is not None:
+            return True
+        if self._admin_key_ok(body):
+            return True
+        token = self._cookie_token()
+        return bool(token and service.admin_session_ok(token))
+
+    def _admin_guard(self, body: dict[str, Any] | None = None) -> bool:
+        """Проверяет доступ к админскому чату или отправляет отказ."""
+        if self._admin_ok(body):
+            return True
+        if self._is_local_request() and self.service.settings.admin_user_id() > 0:
+            return True
+        self._json(
+            403,
+            {
+                "ok": False,
+                "error": "Чужие чаты доступны только главному администратору "
+                "(ID задаётся в GUI).",
+            },
+        )
+        return False
+
+    def _files_token(self, body: dict[str, Any] | None = None) -> str:
+        """Личный токен страницы файлов: заголовок, тело или query ``u``."""
+        header = (self.headers.get("X-Nemus-Files-Token") or "").strip()
+        if header:
+            return header
+        if body is not None:
+            value = str(body.get("u") or body.get("token") or "").strip()
+            if value:
+                return value
+        query = dict(parse_qsl(urlsplit(self.path).query, keep_blank_values=True))
+        return str(query.get("u") or "").strip()
+
+    def _files_access(
+        self, body: dict[str, Any] | None = None
+    ) -> tuple[int, bool] | None:
+        """Доступ к папкам обмена: ``(id, по_личной_ссылке)`` или 403 отправлен.
+
+        Админ/локальный браузер выбирает любого пользователя, а личная ссылка
+        (её выдаёт команда ``/files``) — только своего: подменить ``user``
+        в запросе нельзя.
+        """
+        if body is not None:
+            raw_user = body.get("user")
+        else:
+            query = dict(parse_qsl(urlsplit(self.path).query, keep_blank_values=True))
+            raw_user = query.get("user")
+        try:
+            requested = int(raw_user or 0)
+        except (TypeError, ValueError):
+            requested = 0
+        token_user = self.service.files.resolve_user_token(self._files_token(body))
+        if token_user:
+            if requested and requested != token_user:
+                self._json(
+                    403,
+                    {
+                        "ok": False,
+                        "error": "Личная ссылка открывает только свою папку файлов.",
+                    },
+                )
+                return None
+            return token_user, True
+        admin = self.service.settings.admin_user_id() > 0
+        if self._admin_ok(body) or (admin and self._is_local_request()):
+            return requested, False
+        self._json(
+            403,
+            {
+                "ok": False,
+                "error": "Ссылка на файлы недействительна или истекла. "
+                "Открой /files в боте заново.",
+            },
+        )
+        return None
+
+    def _send_file(self, path: Path, *, download_name: str = "") -> None:
+        self._send_stream(path, download_name=download_name)
+
+    def _send_stream(
+        self,
+        path: Path,
+        *,
+        download_name: str = "",
+        inline: bool | None = None,
+    ) -> None:
+        """Отдаёт файл кусками: 4 ГБ не должны читаться в память целиком.
+
+        ``Range`` работает для любого типа, а не только для медиа: браузер
+        телефона докачивает прерванную загрузку и просит куски у плееров.
+        """
+        try:
+            size = int(path.stat().st_size)
+        except OSError:
+            self._json(404, {"ok": False, "error": "Файл не найден."})
+            return
+        content_type = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+        name = download_name or path.name
+        if inline is None:
+            inline = content_type.startswith(("image/", "audio/", "video/"))
+        headers = {
+            "Content-Disposition": (
+                f"{'inline' if inline else 'attachment'}; "
+                f"filename*=UTF-8''{quote(name)}"
+            ),
+            "Accept-Ranges": "bytes",
+        }
+        start, end, partial = 0, size - 1, False
+        range_header = (self.headers.get("Range") or "").strip()
+        if range_header.startswith("bytes=") and size > 0:
+            spec = range_header[6:].split(",", 1)[0].strip()
+            start_text, _, end_text = spec.partition("-")
+            try:
+                if start_text:
+                    start = max(0, int(start_text))
+                    end = int(end_text) if end_text else size - 1
+                else:
+                    length = int(end_text)
+                    start = max(0, size - length)
+                    end = size - 1
+                end = min(end, size - 1)
+            except ValueError:
+                start, end = 0, size - 1
+            if not (0 <= start <= end < size):
+                self._send_bytes(
+                    416,
+                    b"",
+                    content_type,
+                    headers={"Content-Range": f"bytes */{size}"},
+                )
+                return
+            partial = True
+            headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        length = 0 if size <= 0 else end - start + 1
+        self.send_response(206 if partial else 200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for key, value in headers.items():
+            self.send_header(key, value)
+        self.end_headers()
+        if length <= 0:
+            return
+        remaining = length
+        try:
+            with path.open("rb") as handle:
+                handle.seek(start)
+                while remaining > 0:
+                    chunk = handle.read(min(STREAM_CHUNK, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            # Телефон ушёл в фон или сеть оборвалась: это не ошибка сервера.
+            self.close_connection = True
+            logger.debug(f"Web App: отдача {name} прервана клиентом")
+
+    def _read_body(self, length: int) -> bytes | None:
+        """Читает ровно ``length`` байт тела (rfile может отдать меньше)."""
+        parts: list[bytes] = []
+        remaining = length
+        while remaining > 0:
+            chunk = self.rfile.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                return None
+            parts.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(parts) if parts else b""
+
     def do_GET(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
         if path in ("/", "/index.html"):
@@ -1063,12 +1429,278 @@ class _WebAppHandler(BaseHTTPRequestHandler):
                 return
             self._send_bytes(200, page.encode("utf-8"), "text/html; charset=utf-8")
             return
+        if path in ("/chats", "/chats.html"):
+            from nemus.core.telegram_admin_chat import chats_page_html
+
+            try:
+                page = chats_page_html()
+            except OSError as exc:
+                logger.exception(f"Админ-чат: не удалось прочитать страницу: {exc}")
+                self._send_bytes(
+                    500,
+                    "Не удалось загрузить страницу чата.".encode("utf-8"),
+                    "text/plain; charset=utf-8",
+                )
+                return
+            self._send_bytes(200, page.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if path in ("/webapp/chats.css", "/webapp/chats.js"):
+            from nemus.core.telegram_admin_chat import chats_asset
+
+            asset = chats_asset(path.rsplit("/", 1)[-1])
+            if asset is None:
+                self._json(404, {"ok": False, "error": "Не найдено."})
+                return
+            try:
+                body, content_type = asset
+            except OSError as exc:
+                logger.exception(f"Админ-чат: не удалось прочитать {path}: {exc}")
+                self._json(404, {"ok": False, "error": "Файл не найден."})
+                return
+            self._send_bytes(200, body, content_type)
+            return
+        if path in ("/files", "/files.html"):
+            try:
+                page = files_page_html()
+            except OSError as exc:
+                logger.exception(f"Файлы: не удалось прочитать страницу: {exc}")
+                self._send_bytes(
+                    500,
+                    "Не удалось загрузить страницу файлов.".encode("utf-8"),
+                    "text/plain; charset=utf-8",
+                )
+                return
+            self._send_bytes(200, page.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if path in ("/webapp/files.css", "/webapp/files.js"):
+            asset = files_asset(path.rsplit("/", 1)[-1])
+            if asset is None:
+                self._json(404, {"ok": False, "error": "Не найдено."})
+                return
+            try:
+                body, content_type = asset
+            except OSError as exc:
+                logger.exception(f"Файлы: не удалось прочитать {path}: {exc}")
+                self._json(404, {"ok": False, "error": "Файл не найден."})
+                return
+            self._send_bytes(200, body, content_type)
+            return
+        if path.startswith("/f/"):
+            # Подписанная ссылка: она и есть авторизация, админка не нужна.
+            target = self.service.files.resolve_token(path[3:])
+            if target is None:
+                self._send_bytes(
+                    404,
+                    "Ссылка недействительна или истекла.".encode("utf-8"),
+                    "text/plain; charset=utf-8",
+                )
+                return
+            logger.info(f"Файлы: скачивание по ссылке {target.name}")
+            self._send_stream(target, inline=False)
+            return
+        if path == "/api/admin/chats":
+            if not self._admin_guard():
+                return
+            try:
+                payload = self.service.admin_chat.chats()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Админ-чат: список не прочитан: {exc}")
+                self._json(500, {"ok": False, "error": "Не удалось прочитать чаты."})
+                return
+            self._json(200, {"ok": True, **payload})
+            return
+        if path == "/api/admin/chat":
+            if not self._admin_guard():
+                return
+            query = dict(parse_qsl(urlsplit(self.path).query, keep_blank_values=True))
+            try:
+                user_id = int(query.get("user") or 0)
+                payload = self.service.admin_chat.chat(user_id)
+            except (TypeError, ValueError) as exc:
+                self._json(400, {"ok": False, "error": str(exc)})
+                return
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Админ-чат: чат не прочитан: {exc}")
+                self._json(500, {"ok": False, "error": "Не удалось прочитать чат."})
+                return
+            self._json(200, {"ok": True, **payload})
+            return
+        if path == "/api/admin/contexts":
+            if not self._admin_guard():
+                return
+            query = dict(parse_qsl(urlsplit(self.path).query, keep_blank_values=True))
+            try:
+                user_id = int(query.get("user") or 0)
+                payload = self.service.admin_chat.contexts(user_id)
+            except (TypeError, ValueError) as exc:
+                self._json(400, {"ok": False, "error": str(exc)})
+                return
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Админ-чат: контексты не прочитаны: {exc}")
+                self._json(500, {"ok": False, "error": "Не удалось прочитать контексты."})
+                return
+            self._json(200, {"ok": True, **payload})
+            return
+        if path == "/api/admin/context":
+            if not self._admin_guard():
+                return
+            query = dict(parse_qsl(urlsplit(self.path).query, keep_blank_values=True))
+            try:
+                payload = self.service.admin_chat.context_messages(
+                    int(query.get("user") or 0),
+                    int(query.get("id") or 0),
+                )
+            except (TypeError, ValueError) as exc:
+                self._json(400, {"ok": False, "error": str(exc)})
+                return
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Админ-чат: контекст не прочитан: {exc}")
+                self._json(
+                    503,
+                    {"ok": False, "error": "Контекст недоступен, попробуйте ещё раз."},
+                )
+                return
+            self._json(200, {"ok": True, **payload})
+            return
+        if path in ("/api/admin/file", "/api/admin/avatar"):
+            query = dict(parse_qsl(urlsplit(self.path).query, keep_blank_values=True))
+            # Подписанная ссылка — и есть авторизация: её выдают сервер
+            # (ссылки в сообщениях и аватары), поэтому <img> и скачивание
+            # работают без admin-ключа и initData.
+            try:
+                signed_user = int(query.get("user") or 0)
+            except (TypeError, ValueError):
+                signed_user = 0
+            signed_name = (
+                "__avatar__"
+                if path == "/api/admin/avatar"
+                else str(query.get("name") or "")
+            )
+            signature_ok = bool(
+                signed_user
+                and self.service.admin_chat is not None
+                and self.service.admin_chat.signature_ok(
+                    signed_user,
+                    signed_name,
+                    str(query.get("sig") or ""),
+                )
+            )
+            if path == "/api/admin/avatar":
+                if not signature_ok and not self._admin_guard():
+                    return
+                try:
+                    user_id = int(query.get("user") or 0)
+                    avatar = self.service.admin_chat.avatar_path(user_id)
+                except (TypeError, ValueError) as exc:
+                    self._json(400, {"ok": False, "error": str(exc)})
+                    return
+                if avatar is None:
+                    self._json(404, {"ok": False, "error": "Аватара нет."})
+                    return
+                self._send_file(avatar, download_name="avatar.jpg")
+                return
+            if signature_ok:
+                try:
+                    file_path = self.service.admin_chat.file_path(
+                        signed_user, str(query.get("name") or "")
+                    )
+                except (TypeError, ValueError) as exc:
+                    self._json(400, {"ok": False, "error": str(exc)})
+                    return
+                except FileNotFoundError:
+                    self._json(404, {"ok": False, "error": "Файл не найден."})
+                    return
+                self._send_file(file_path, download_name=Path(file_path.name).name)
+                return
+            access = self._files_access()
+            if access is None:
+                return
+            user_id, scoped = access
+            try:
+                name = str(query.get("name") or "")
+                box = str(query.get("box") or "").strip()
+                if box in BOXES:
+                    file_path = self.service.files.file_path(user_id, box, name)
+                elif scoped:
+                    self._json(404, {"ok": False, "error": "Файл не найден."})
+                    return
+                else:
+                    file_path = self.service.admin_chat.file_path(user_id, name)
+            except (TypeError, ValueError) as exc:
+                self._json(400, {"ok": False, "error": str(exc)})
+                return
+            except FileNotFoundError:
+                self._json(404, {"ok": False, "error": "Файл не найден."})
+                return
+            self._send_file(file_path, download_name=Path(file_path.name).name)
+            return
+        if path == "/api/admin/files":
+            access = self._files_access()
+            if access is None:
+                return
+            user_id, _scoped = access
+            try:
+                payload = self.service.files.listing(user_id)
+            except (TypeError, ValueError) as exc:
+                self._json(400, {"ok": False, "error": str(exc)})
+                return
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Файлы: список не прочитан: {exc}")
+                self._json(500, {"ok": False, "error": "Не удалось прочитать файлы."})
+                return
+            disk = self.service.files.disk()
+            self._json(
+                200,
+                {
+                    "ok": True,
+                    "user": user_id,
+                    "limit": self.service.files.max_bytes,
+                    **disk,
+                    **payload,
+                },
+            )
+            return
+        if path == "/api/admin/upload":
+            access = self._files_access()
+            if access is None:
+                return
+            user_id, _scoped = access
+            query = dict(parse_qsl(urlsplit(self.path).query, keep_blank_values=True))
+            try:
+                state = self.service.files.status(
+                    user_id,
+                    str(query.get("box") or INCOMING),
+                    str(query.get("name") or ""),
+                )
+            except (TypeError, ValueError) as exc:
+                self._json(400, {"ok": False, "error": str(exc)})
+                return
+            disk = self.service.files.disk()
+            self._json(
+                200,
+                {
+                    "ok": True,
+                    **state,
+                    "limit": self.service.files.max_bytes,
+                    "free": disk["free"],
+                },
+            )
+            return
         if path == "/api/health":
             self._json(
                 200,
                 {
                     "ok": True,
-                    "features": ["models", "hf", "local_models"],
+                    "features": [
+                        "models",
+                        "hf",
+                        "local_models",
+                        "whitelist",
+                        "sticker_packs",
+                        "call",
+                        "admin_chat",
+                        "files",
+                    ],
                 },
             )
             return
@@ -1122,8 +1754,126 @@ class _WebAppHandler(BaseHTTPRequestHandler):
             return
         self._json(404, {"ok": False, "error": "Не найдено."})
 
+    def do_PUT(self) -> None:  # noqa: N802
+        """Куски загрузки больших файлов (страница ``/files``)."""
+        path = urlsplit(self.path).path
+        if path != "/api/admin/upload":
+            self._json(404, {"ok": False, "error": "Не найдено."})
+            return
+        access = self._files_access()
+        if access is None:
+            # Тело куска не прочитано: без закрытия оно испортит следующий
+            # запрос на том же keep-alive соединении.
+            self.close_connection = True
+            return
+        user_id, _scoped = access
+        query = dict(parse_qsl(urlsplit(self.path).query, keep_blank_values=True))
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            length = 0
+        if length <= 0 or length > MAX_CHUNK:
+            self.close_connection = True
+            self._json(
+                413,
+                {
+                    "ok": False,
+                    "error": f"Кусок должен быть от 1 байта до {MAX_CHUNK // (1024 * 1024)} МБ.",
+                },
+            )
+            return
+        body = self._read_body(length)
+        if body is None:
+            self._json(400, {"ok": False, "error": "Тело запроса оборвалось."})
+            return
+        try:
+            offset = int(query.get("offset") or 0)
+            result = self.service.files.save_chunk(
+                user_id,
+                str(query.get("box") or INCOMING),
+                str(query.get("name") or ""),
+                offset,
+                body,
+            )
+        except (TypeError, ValueError) as exc:
+            self._json(400, {"ok": False, "error": str(exc)})
+            return
+        except OSError as exc:
+            logger.warning(f"Файлы: кусок не записан: {exc}")
+            self._json(507, {"ok": False, "error": "Не удалось записать файл на диск."})
+            return
+        if result.get("mismatch"):
+            # Клиент отстал (повтор после обрыва) — пусть продолжит с нового места.
+            self._json(
+                409,
+                {"ok": False, "error": "Смещение не совпало.", **result},
+            )
+            return
+        self._json(200, {"ok": True, **result})
+
     def do_POST(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
+        if path == "/api/restart":
+            body = self._read_json() or {}
+            authorized = self.service.settings.authorize_admin(self._init_data(body))
+            # Перезапуск — действие владельца: подпись Mini App или сессия
+            # админского чата, без локального обхода.
+            if authorized is None and not self._admin_ok(body):
+                self._json(
+                    403,
+                    {"ok": False, "error": "Перезапуск доступен только администратору."},
+                )
+                return
+            if self.service.restart_func is None:
+                self._json(
+                    503,
+                    {"ok": False, "error": "Перезапуск в этом режиме недоступен."},
+                )
+                return
+            # Ответ уходит раньше, чем сервер начнёт закрываться.
+            self._json(202, {"ok": True, "message": "Перезапускаюсь…"})
+            self.service.restart_func()
+            return
+        if path == "/api/admin/session":
+            body = self._read_json() or {}
+            service = self.service
+            if (
+                service.settings.authorize_admin(self._init_data(body)) is None
+                and not self._admin_key_ok(body)
+            ):
+                self._json(
+                    403,
+                    {"ok": False, "error": "Открыть чаты может только администратор."},
+                )
+                return
+            token = service.new_admin_session()
+            self._json(
+                200,
+                {"ok": True},
+                headers={
+                    "Set-Cookie": (
+                        f"nemus_admin={token}; Path=/; HttpOnly; "
+                        "SameSite=Strict; Max-Age=43200"
+                    )
+                },
+            )
+            return
+        if path.startswith("/api/admin/"):
+            body = self._read_json()
+            if body is None:
+                self._json(400, {"ok": False, "error": "Некорректный запрос."})
+                return
+            if path in ("/api/admin/upload/finish", "/api/admin/files/delete"):
+                access = self._files_access(body)
+                if access is None:
+                    return
+                # Личная ссылка может писать только в свою папку: user из
+                # тела запроса здесь заменяется на владельца токена.
+                body["user"], body["scoped"] = access
+            elif not self._admin_guard(body):
+                return
+            self._admin_post(path, body)
+            return
         body = self._read_json()
         if body is None:
             self._json(400, {"ok": False, "error": "Некорректный запрос."})
@@ -1153,6 +1903,53 @@ class _WebAppHandler(BaseHTTPRequestHandler):
             )
         elif path == "/api/autostart":
             ok, message = self.service.settings.update_autostart(bool(body.get("enabled")))
+        elif path == "/api/whitelist":
+            try:
+                target_id = int(body.get("id"))
+            except (TypeError, ValueError):
+                self._json(400, {"ok": False, "error": "ID — это число."})
+                return
+            ok, message = self.service.settings.update_whitelist(
+                str(body.get("action") or ""),
+                target_id,
+                actor_id=int(auth.get("_user_id") or 0) or None,
+            )
+        elif path == "/api/sticker-packs":
+            ok, message = self.service.settings.update_sticker_packs(
+                str(body.get("action") or ""), str(body.get("pack") or "")
+            )
+        elif path == "/api/call":
+            handler = self.service.call_handler
+            if handler is None:
+                self._json(
+                    503, {"ok": False, "error": "Звонок сейчас недоступен."}
+                )
+                return
+            audio = body.get("audio")
+            if not isinstance(audio, str) or not audio.strip():
+                self._json(400, {"ok": False, "error": "Не пришло аудио."})
+                return
+            if len(audio) > MAX_CALL_AUDIO * 4 // 3:
+                self._json(413, {"ok": False, "error": "Слишком длинная запись."})
+                return
+            try:
+                payload = handler(
+                    audio,
+                    str(body.get("mime") or "audio/webm"),
+                    int(auth.get("_user_id") or 0),
+                )
+            except ValueError as exc:
+                self._json(400, {"ok": False, "error": str(exc)})
+                return
+            except Exception as exc:  # noqa: BLE001
+                logger.exception(f"Web App: звонок упал: {exc}")
+                self._json(
+                    500,
+                    {"ok": False, "error": "Не удалось обработать голос."},
+                )
+                return
+            self._json(200, {"ok": True, **(payload or {})})
+            return
         elif path == "/api/hf/download":
             ok, message, download = self.service.settings.start_download(
                 str(body.get("repo") or ""),
@@ -1206,6 +2003,79 @@ class _WebAppHandler(BaseHTTPRequestHandler):
             payload["settings"] = self.service.settings.snapshot()
         self._json(200 if ok else 400, payload)
 
+    def _admin_post(self, path: str, body: dict[str, Any]) -> None:
+        """Действия админского чата: отправить, изменить, удалить, реакция."""
+        service = self.service.admin_chat
+        try:
+            user_id = int(body.get("user") or 0)
+        except (TypeError, ValueError):
+            self._json(400, {"ok": False, "error": "ID пользователя — число."})
+            return
+        try:
+            if path == "/api/admin/send":
+                reply = body.get("reply_to")
+                payload = service.send(
+                    user_id,
+                    str(body.get("text") or ""),
+                    int(reply) if reply else None,
+                )
+            elif path == "/api/admin/edit":
+                payload = service.edit(
+                    user_id, int(body.get("id") or 0), str(body.get("text") or "")
+                )
+            elif path == "/api/admin/delete":
+                service.delete(user_id, int(body.get("id") or 0))
+                payload = {"deleted": True}
+            elif path == "/api/admin/context/delete":
+                payload = service.delete_context(
+                    user_id, int(body.get("id") or 0)
+                )
+            elif path == "/api/admin/react":
+                reactions = service.react(
+                    user_id,
+                    int(body.get("id") or 0),
+                    str(body.get("emoji") or ""),
+                )
+                payload = {"reactions": reactions}
+            elif path == "/api/admin/notes":
+                payload = {"notes": service.save_notes(user_id, str(body.get("text") or ""))}
+            elif path == "/api/admin/upload/finish":
+                box = str(body.get("box") or INCOMING)
+                entry = self.service.files.finish(
+                    user_id,
+                    box,
+                    str(body.get("name") or ""),
+                    int(body.get("size") or 0) or None,
+                )
+                # Немуся должна узнать о файле без напоминания владельца —
+                # и когда файл кинул он сам, и когда его прислали ей.
+                self.service.admin_chat.note_file(
+                    user_id, entry["name"], entry["size"], box
+                )
+                payload = {"file": entry}
+            elif path == "/api/admin/files/delete":
+                deleted = self.service.files.delete(
+                    user_id,
+                    str(body.get("box") or INCOMING),
+                    str(body.get("name") or ""),
+                )
+                payload = {"deleted": bool(deleted)}
+            else:
+                self._json(404, {"ok": False, "error": "Не найдено."})
+                return
+        except (TypeError, ValueError) as exc:
+            self._json(400, {"ok": False, "error": str(exc)})
+            return
+        except (RuntimeError, OSError) as exc:
+            logger.warning(f"Админ-чат: действие {path} не удалось: {exc}")
+            self._json(503, {"ok": False, "error": str(exc)})
+            return
+        except Exception as exc:  # noqa: BLE001
+            logger.exception(f"Админ-чат: действие {path} упало: {exc}")
+            self._json(500, {"ok": False, "error": "Не удалось выполнить действие."})
+            return
+        self._json(200, {"ok": True, **payload})
+
 
 class _WebAppHTTPServer(ThreadingHTTPServer):
     """HTTP-сервер без обратного DNS при старте.
@@ -1235,13 +2105,49 @@ class WebAppServer:
         host: str | None = None,
         port: int | None = None,
         save_func: Any | None = None,
+        call_handler: Any | None = None,
+        admin_chat: Any | None = None,
+        restart_func: Any | None = None,
     ) -> None:
         self.config = config
+        #: перезапуск всего процесса (кнопка в Mini App); None — недоступен
+        self.restart_func = restart_func
+        #: ``audio_b64, mime -> dict`` — живой звонок из Mini App
+        self.call_handler = call_handler
+        #: админский веб-чат со всей перепиской пользователей
+        self.admin_chat = admin_chat
+        #: обмен большими файлами (папки incoming/outbox, ссылки /f/<token>)
+        self.files = TelegramFiles(config)
         self.settings = WebAppSettings(config, save_func=save_func)
         self.host = host or config.telegram.web_app_host or "127.0.0.1"
         self.port = int(port if port is not None else config.telegram.web_app_port)
         self._httpd: _WebAppHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._admin_sessions: dict[str, float] = {}
+        self._admin_lock = threading.Lock()
+
+    def new_admin_session(self) -> str:
+        """Короткоживущий токен для cookie админского чата."""
+        token = secrets.token_urlsafe(24)
+        expires = time.time() + 43200
+        with self._admin_lock:
+            self._admin_sessions = {
+                key: value
+                for key, value in self._admin_sessions.items()
+                if value > time.time()
+            }
+            self._admin_sessions[token] = expires
+        return token
+
+    def admin_session_ok(self, token: str) -> bool:
+        if not token:
+            return False
+        with self._admin_lock:
+            expires = self._admin_sessions.get(token, 0.0)
+            if expires <= time.time():
+                self._admin_sessions.pop(token, None)
+                return False
+        return True
 
     @property
     def running(self) -> bool:

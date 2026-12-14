@@ -1,36 +1,48 @@
 """Telegram-бот Немуси: управление ноутбуком из чата.
 
+
 Бот работает в отдельном потоке (свой asyncio-loop), поднимает long polling
 через python-telegram-bot и отдаёт задачи тому же агенту, что и GUI, но со
 своей историей диалога и своим подтверждением опасных инструментов.
 
+
 Что умеет:
 - принимать текст, файлы, фото, видео, голосовые (локальный STT);
-- складывать вложения в ``<workspace>/telegram/<chat_id>`` и говорить агенту,
-  где они лежат;
+- складывать вложения в личную папку ``data/users/<id>/files`` и говорить
+  агенту, где они лежат;
 - показывать прогресс в «живом» сообщении и присылать итог;
 - спрашивать разрешение на опасные действия inline-кнопками;
 - отправлять файлы обратно в чат (инструмент ``send_telegram``), включая
   видео-кружки: ffmpeg сам обрезает ролик до квадрата 512×512 и минуты.
 
+
 Безопасность: бот слушает только ID из ``telegram.allowed_users``; пустой
 список — бот не запускается. Группы по умолчанию отключены.
 """
+
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
+import hmac
+import html
 import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
+from contextlib import asynccontextmanager
+from contextvars import ContextVar, copy_context
+from dataclasses import dataclass, field
+from datetime import datetime
 from html import escape
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncIterator
 
 from nemus.config import DATA_DIR, Config
 from nemus.core import telegram_settings as settings_ui
@@ -49,6 +61,7 @@ from nemus.core.cleanup import (
     cleanup_storage,
     human_bytes,
 )
+from nemus.core.config_watch import WATCH_SECONDS, config_stamp, reload_if_changed
 from nemus.core.diary import diary_access
 from nemus.core.document_text import SUPPORTED_SUFFIXES, document_context
 from nemus.core.download_events import (
@@ -75,12 +88,14 @@ from nemus.core.telegram_format import (
     TEXT_LIMIT,
     clip_utf16,
     html_chunks,
+    quote_excerpt,
     split_message,
     strip_html,
     to_html,
 )
 from nemus.core.telegram_health import doctor_report, pc_report
 from nemus.core.telegram_rich import RichTextTooLong, build_rich_markdown
+from nemus.core.telegram_users import TelegramUserData, display_name
 from nemus.core.telegram_ux import (
     HINT_MUTED_PREFIX,
     HINT_SHOWN_PREFIX,
@@ -98,6 +113,13 @@ from nemus.core.telegram_ux import (
     skills_list_text,
     start_text,
 )
+from nemus.core.telegram_voice import (
+    VOICE_MIN_CHARS,
+    asks_for_voice,
+    clip_for_speech,
+    speech_style,
+    strip_for_speech,
+)
 from nemus.core.todo import TodoList
 from nemus.core.tools.telegram import (
     _ALLOWED_REACTIONS,
@@ -110,20 +132,39 @@ from nemus.utils.redact import redact_secrets
 #: не показывать консольное окно ffmpeg/ffprobe поверх рабочего стола
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+
 #: предел подписи к файлу
 CAPTION_LIMIT = 1024
 #: сколько ждём нажатия кнопки подтверждения, сек
 CONFIRM_TIMEOUT = 300.0
+#: сколько ждём ответа на вопрос посреди задачи, сек; вместе с +30 с в
+#: _wait_answer_future укладывается в STALL_WARN_SECONDS, иначе чат молчит
+ASK_TIMEOUT = 75.0
 #: больше этого Bot API не примет файл без локального сервера
 SEND_LIMIT_MB = 50
 #: больше этого облачный Bot API не отдаёт файл через get_file
 MAX_DOWNLOAD_MB = 20
 #: сколько секунд держим «живое» сообщение с прогрессом
 PROGRESS_INTERVAL = 1.5
+#: как часто проверяем, не замолчала ли задача, сек
+STALL_POLL_SECONDS = 30.0
+#: после стольких секунд молчания предупреждаем, что работа идёт дольше обычного
+STALL_WARN_SECONDS = 120.0
+#: после стольких секунд без событий задачу считаем зависшей и останавливаем
+STALL_LIMIT_SECONDS = 600.0
+#: сколько ждём освобождения агента, прежде чем сказать, что он занят, сек
+AGENT_LOCK_WAIT = 20.0
+#: сколько раз пробуем удалить статус: сеть Telegram иногда отвечает ошибкой
+PROGRESS_DELETE_ATTEMPTS = 3
+#: пауза между попытками удаления статуса, сек
+PROGRESS_DELETE_BACKOFF = 0.2
+
 
 #: Сколько ждать готовности Telegram при старте. Сеть/DNS иногда отвечают
 #: дольше 20 секунд; слишком короткий лимит убивал уже почти поднявшийся бот.
 START_TIMEOUT = 60.0
+#: как часто проверять config.yaml на изменения (GUI живёт в другом процессе)
+CONFIG_WATCH_SECONDS = WATCH_SECONDS
 #: как часто повторяем нативный draft, чтобы он не истёк (30 с у Telegram)
 DRAFT_KEEPALIVE = 10.0
 #: сколько подряд сбоев keepalive терпим до отката на обычный прогресс
@@ -133,11 +174,69 @@ DOWNLOAD_RETENTION_DAYS = 7
 #: максимум файлов в папке одного чата (старые удаляются первыми)
 DOWNLOAD_MAX_FILES = 500
 
+
+@dataclass
+class ChatSession:
+    """Всё состояние одного Telegram-чата: свой агент, память и блокировки."""
+
+
+    chat_id: int
+    memory: Any = None
+    agent: Any = None
+    session_id: int = 0
+    task_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    inbox_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    agent_lock: threading.Lock = field(default_factory=threading.Lock)
+    waiting: int = 0
+    pending: dict[str, tuple[asyncio.Future, str]] = field(default_factory=dict)
+    pending_asks: dict[str, tuple[asyncio.Future, str, list[str]]] = field(
+        default_factory=dict
+    )
+    pending_attachments: dict[
+        tuple[int, int], tuple[str, list[str], float, int | None, int | None]
+    ] = field(default_factory=dict)
+    brainstorm: dict[str, Any] = field(default_factory=dict)
+    settings_message: int | None = None
+    settings_pending: tuple[str, str, int | None, int] | None = None
+    last_task: tuple[str, list[str] | None, int | None, int | None] | None = None
+    last_task_id: int = 0
+    task_seq: int = 0
+    task_sources: tuple[int | None, str] | None = None
+    stop_event: threading.Event | None = None
+    current_task_id: int | None = None
+    current_task_chat: int | None = None
+    current_user_id: int | None = None
+    current_message_id: int | None = None
+    reaction_set: bool = False
+    draft_id: int | None = None
+    draft_chat_id: int | None = None
+    active_progress: Any = None
+    active_context: dict[str, Any] | None = None
+    stop_note_task: asyncio.Task | None = None
+    agent_thread: threading.Thread | None = None
+    hints_shown: bool = False
+    hints_muted: bool = False
+    download_rows: dict[tuple[int, str], str] = field(default_factory=dict)
+    base_system_suffix: str = ""
+    base_notes_file: str = ""
+
+
+
+
+
+#: сессия текущей задачи: инструменты из потока агента видят свой чат
+_current_session: ContextVar[ChatSession | None] = ContextVar(
+    "nemus_telegram_session", default=None
+)
+
+
 #: активный экземпляр бота: инструмент send_telegram находит его отсюда
 _active_bot: TelegramBot | None = None
 
+
 #: имя команды списка скиллов (псевдоним /skill не нужен)
 SKILL_COMMANDS = ("skills",)
+
 
 #: выбор реакции: отдельный короткий запрос, потому что в общем наборе из
 #: десятков инструментов модель почти не вызывает react_telegram
@@ -153,6 +252,9 @@ _REACTION_SYSTEM = (
     "{\"emoji\": null}.\n"
     f"Доступные эмодзи: {' '.join(REACTION_EMOJIS)}."
 )
+
+
+
 
 
 def _reaction_from_reply(reply: str) -> str:
@@ -180,6 +282,7 @@ def _reaction_from_reply(reply: str) -> str:
         logger.warning(f"Telegram: модель выбрала недопустимую реакцию «{raw}»")
     return ""
 
+
 #: сколько секунд помним вложение, к которому ещё не написали задачу
 ATTACHMENT_CONTEXT_TTL = 1800.0
 #: расширения, которые можно отдать модели как изображение
@@ -188,9 +291,15 @@ IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 IMAGE_MAX_SIDE = 1600
 
 
+
+
+
 def active_bot() -> TelegramBot | None:
     """Запущенный бот (или None) — точка входа для инструмента отправки."""
     return _active_bot
+
+
+
 
 
 # ---------------------------------------------------------------- утилиты
@@ -203,6 +312,9 @@ def safe_filename(name: str, fallback: str = "file") -> str:
     return cleaned or fallback
 
 
+
+
+
 def human_size(size: int) -> str:
     """Размер в человекочитаемом виде."""
     value = float(size)
@@ -211,6 +323,9 @@ def human_size(size: int) -> str:
             return f"{value:.0f} {unit}" if unit == "Б" else f"{value:.1f} {unit}"
         value /= 1024
     return f"{value:.1f} ГБ"
+
+
+
 
 
 def guess_kind(path: Path) -> str:
@@ -225,6 +340,9 @@ def guess_kind(path: Path) -> str:
     return "document"
 
 
+
+
+
 def _image_data_url(path: Path) -> str | None:
     """Готовит изображение для vision-модели: уменьшает и кодирует в data URL."""
     if path.suffix.lower() not in IMAGE_SUFFIXES:
@@ -233,6 +351,7 @@ def _image_data_url(path: Path) -> str | None:
         from io import BytesIO
 
         from PIL import Image, ImageOps
+
 
         with Image.open(path) as source:
             image = ImageOps.exif_transpose(source)
@@ -268,6 +387,9 @@ def _image_data_url(path: Path) -> str | None:
     return f"data:{mime};base64,{encoded}"
 
 
+
+
+
 def _attachment_context(paths: list[Path]) -> str:
     """Строка с путями вложений — чтобы следующая задача знала, о чём речь."""
     lines = []
@@ -275,6 +397,35 @@ def _attachment_context(paths: list[Path]) -> str:
         size = human_size(path.stat().st_size) if path.exists() else "?"
         lines.append(f"- {path} ({size})")
     return "Пользователь прислал файл(ы):\n" + "\n".join(lines)
+
+
+
+
+
+def _media_placeholder(paths: list[Path]) -> str:
+    """Текст для истории, когда пользователь прислал только вложение."""
+    labels: list[str] = []
+    for path in paths:
+        base = path.name.lower()
+        suffix = path.suffix.lower()
+        if suffix in IMAGE_SUFFIXES:
+            label = "📷 Фото"
+        elif "circle" in base and suffix in {".mp4", ".mov", ".webm"}:
+            label = "⭕ Видео-кружок"
+        elif suffix in {".ogg", ".oga", ".opus"}:
+            label = "🎤 Голосовое"
+        elif suffix in {".mp4", ".mov", ".mkv", ".webm"}:
+            label = "🎬 Видео"
+        elif suffix in {".mp3", ".m4a", ".wav", ".flac", ".aac"}:
+            label = "🎵 Аудио"
+        else:
+            label = f"📎 {path.name}"
+        if label not in labels:
+            labels.append(label)
+    return " · ".join(labels) or "📎 Вложение"
+
+
+
 
 
 def _attachment_question(paths: list[Path], short: bool = False) -> str:
@@ -318,11 +469,17 @@ def _attachment_question(paths: list[Path], short: bool = False) -> str:
     )
 
 
+
+
+
 def _ffmpeg() -> str:
     exe = shutil.which("ffmpeg")
     if not exe:
         raise RuntimeError("ffmpeg не найден в PATH")
     return exe
+
+
+
 
 
 def media_duration(path: Path) -> float:
@@ -352,8 +509,12 @@ def media_duration(path: Path) -> float:
         return 0.0
 
 
+
+
+
 def convert_to_video_note(src: Path, dst: Path) -> None:
     """Готовит видео-кружок: квадрат 512×512, не длиннее минуты.
+
 
     Telegram принимает video_note только с соотношением 1:1 и длительностью
     до 60 с, поэтому вертикальные и широкие ролики обрезаются по центру.
@@ -393,6 +554,9 @@ def convert_to_video_note(src: Path, dst: Path) -> None:
         raise RuntimeError("; ".join(tail) or "ffmpeg вернул ошибку")
 
 
+
+
+
 def _pcm_16k(path: Path) -> bytes:
     """Декодирует аудио в PCM int16 16 кГц моно для локального STT."""
     proc = subprocess.run(
@@ -420,6 +584,47 @@ def _pcm_16k(path: Path) -> bytes:
     return proc.stdout
 
 
+
+
+
+def _looks_like_speech_audio(audio: Any) -> bool:
+    """Похоже ли аудиофайл на запись речи, а не на трек с тегами."""
+    if getattr(audio, "title", "") or getattr(audio, "performer", ""):
+        return False
+    try:
+        duration = int(getattr(audio, "duration", 0) or 0)
+    except (TypeError, ValueError):
+        duration = 0
+    # без длительности или длиннее 30 минут — скорее музыка/лекция, не заметка
+    if duration <= 0 or duration > 1800:
+        return False
+    mime = str(getattr(audio, "mime_type", "") or "").lower()
+    return not mime or mime.startswith("audio/")
+
+
+
+
+
+def _transcript_preview(text: str, limit: int = 600) -> str:
+    """Короткая расшифровка для сообщения: полный текст всё равно уйдёт задачей."""
+    body = " ".join((text or "").split())
+    if len(body) <= limit:
+        return body
+    cut = body[:limit]
+    for mark in (". ", "! ", "? ", "… ", "; ", ", "):
+        index = cut.rfind(mark)
+        if index >= limit // 2:
+            cut = cut[: index + 1]
+            break
+    else:
+        cut = cut.rsplit(" ", 1)[0]
+    rest = len(body) - len(cut)
+    return f"{cut.rstrip()}… и ещё {rest} символов — полный текст в задаче"
+
+
+
+
+
 def telegram_status() -> dict[str, Any]:
     """Состояние бота для GUI: работает ли и под каким именем."""
     bot = _active_bot
@@ -434,12 +639,84 @@ def telegram_status() -> dict[str, Any]:
     return {"running": True, "username": bot.username, "error": ""}
 
 
+
+
+
 _last_error = ""
 
 
+
+
+
 # ------------------------------------------------------------ прогресс
+#: срочные просьбы выполняются и ночью: сон не должен мешать выключить ноут
+NIGHT_URGENT_RE = re.compile(
+    r"(?i)\b(shutdown|reboot|выключ\w*|перезагруз\w*|отмени\s+выключение)\b"
+)
+#: прощание на ночь: на него она отвечает и уходит спать
+GOODNIGHT_RE = re.compile(r"(?i)\b(спокойной ночи|доброй ночи|сладких снов)\b")
+#: явная просьба проснуться: сон не должен запирать на весь вечер
+WAKE_RE = re.compile(
+    r"(?i)\b(проснись|просыпайся|вставай|проснуться|wake\s*up)\b"
+)
+#: «стой» должно срабатывать сразу, даже пока в чате идёт задача:
+#: без этого сообщение ждало освобождения замка и теряло смысл.
+STOP_COMMAND_RE = re.compile(
+    r"^\s*(?:вс[её]\s+)?(?:стой(?:те)?|стоять|стоп|stop|остановись|останови(?:те)?|"
+    r"хватит|замри|отставить|cancel)(?:\s*,?\s*пожалуйста)?\s*[!.,…]*\s*$",
+    re.IGNORECASE,
+)
+#: «запомни, что …» — прямой приказ записать факт о пользователе
+REMEMBER_RE = re.compile(
+    r"(?i)^\s*(?:запомни(?!\w)(?:\s*,?\s*что)?|запиши\s+в\s+заметки)\s*[:,—–-]?\s*(.+)$",
+    re.S,
+)
+#: строки лога для /stats
+_TOKEN_LINE_RE = re.compile(r"вход (\d+), выход (\d+)")
+
+
+
+
+
+def _note_numbers(values: list[str], total: int) -> list[int]:
+    """Номера заметок из аргументов ``/notes del``: ``2``, ``2,5``, ``2-4``."""
+    numbers: set[int] = set()
+    for chunk in values:
+        for part in re.split(r"[,\s]+", str(chunk)):
+            match = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
+            if not match:
+                continue
+            start = int(match.group(1))
+            end = int(match.group(2) or start)
+            if end < start:
+                start, end = end, start
+            numbers.update(n for n in range(start, end + 1) if 1 <= n <= total)
+    return sorted(numbers)
+
+
+
+
+
+def _note_line_text(line: str) -> str:
+    """Строка заметки без служебной даты: ``- 2026-11-10 00:00 — текст``."""
+    text = line[2:] if line.startswith("- ") else line
+    match = re.match(
+        r"(\d{4})-(\d{2})-(\d{2})(?:\s+\d{2}:\d{2})?\s*[—-]\s*(.*)$", text
+    )
+    if not match:
+        return text.strip()
+    _, month, day, body = match.groups()
+    return f"{day}.{month} — {body.strip()}"
+_TOOL_LINE_RE = re.compile(r"Агент: вызов инструмента (\S+)")
+_FAST_LINE_RE = re.compile(r"Быстрый ответ за ([\d.]+) с")
+
+
+
+
+
 class _Progress:
     """Одно редактируемое сообщение: «Думаю…», инструменты, хвост ответа."""
+
 
     def __init__(self, bot: Any, chat_id: int) -> None:
         self.bot = bot
@@ -452,12 +729,14 @@ class _Progress:
         self._last = 0.0
         self._closed = False
 
+
     def _render(self) -> str:
         parts = [self._base, *self._notes, self._download]
         if self._tail:
             parts.append("…" + self._tail[-700:])
         text = "\n".join(p for p in parts if p)
         return clip_utf16(text[-3900:], 3900)
+
 
     async def start(self, text: str) -> None:
         self._base = text
@@ -467,19 +746,23 @@ class _Progress:
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"Telegram: не удалось отправить статус: {exc}")
 
+
     async def note(self, text: str) -> None:
         self._notes.append(text)
         self._notes = self._notes[-6:]
         await self._flush()
+
 
     async def download(self, text: str, *, force: bool = False) -> None:
         """Строка прогресса загрузки (не дублируется в notes)."""
         self._download = text
         await self._flush(force=force)
 
+
     async def tail(self, text: str, *, force: bool = False) -> None:
         self._tail = (text or "").strip()
         await self._flush(force=force)
+
 
     async def _flush(self, force: bool = False) -> None:
         if self.message_id is None:
@@ -495,8 +778,9 @@ class _Progress:
         except Exception:  # noqa: BLE001
             pass  # «message is not modified» и гонки правок — не повод падать
 
+
     async def close(self) -> None:
-        """Удаляет статус; повторные вызовы (старый путь + finally) безопасны."""
+        """Удаляет статус; повторные вызовы безопасны, сетевые сбои повторяются."""
         if self._closed:
             return
         self._closed = True
@@ -504,10 +788,25 @@ class _Progress:
             return
         message_id = self.message_id
         self.message_id = None
+        last_error: Exception | None = None
+        for attempt in range(PROGRESS_DELETE_ATTEMPTS):
+            try:
+                await self.bot.delete_message(self.chat_id, message_id)
+                return
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                if attempt + 1 < PROGRESS_DELETE_ATTEMPTS:
+                    await asyncio.sleep(PROGRESS_DELETE_BACKOFF * (attempt + 1))
+        logger.warning(f"Telegram: не удалось удалить статус: {last_error}")
+        # Если удалить так и не вышло, хотя бы убираем «Думаю…» и список
+        # инструментов: иначе ответ висит рядом со старым прогрессом.
         try:
-            await self.bot.delete_message(self.chat_id, message_id)
-        except Exception:  # noqa: BLE001
-            pass
+            await self.bot.edit_message_text(
+                "✅ Готово", chat_id=self.chat_id, message_id=message_id
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Telegram: не удалось очистить статус: {exc}")
+
 
     async def fail(self, text: str, reply_markup: Any | None = None) -> None:
         self._closed = True
@@ -538,6 +837,7 @@ class _Progress:
             except Exception:  # noqa: BLE001
                 pass
 
+
     async def plain(self, text: str) -> None:
         """Показывает ответ простым текстом, если отправка с разметкой упала."""
         plain_text = clip_utf16(
@@ -557,7 +857,7 @@ class _Progress:
         try:
             await self.bot.send_message(self.chat_id, plain_text)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Telegram: простой ответ не отправлен: %s", exc)
+            logger.warning(f"Telegram: простой ответ не отправлен: {exc}")
         if self.message_id is not None:
             message_id = self.message_id
             self.message_id = None
@@ -567,14 +867,19 @@ class _Progress:
                 pass
 
 
+
+
+
 class _DraftProgress:
     """Нативный draft-прогресс с кнопкой «Стоп»; умеет откатиться.
+
 
     Черновик живёт около 30 секунд, поэтому раз в ``DRAFT_KEEPALIVE``
     повторяем текущий рендер, даже если событий нет. Первый сбой обычного
     обновления сразу переводит на ``_Progress``; keepalive терпит два сбоя
     подряд, чтобы случайная гонка не ломала нативный стрим.
     """
+
 
     def __init__(self, api: Any, bot: Any, chat_id: int) -> None:
         self.api = api
@@ -591,12 +896,14 @@ class _DraftProgress:
         self._keepalive: asyncio.Task | None = None
         self._closed = False
 
+
     def _render(self) -> str:
         parts = [self._base, *self._notes, self._download]
         if self._tail:
             parts.append("…" + self._tail[-700:])
         text = "\n".join(p for p in parts if p)
         return clip_utf16(text[-3900:], 3900)
+
 
     async def _send(self, text: str) -> bool:
         try:
@@ -607,6 +914,7 @@ class _DraftProgress:
             logger.debug(f"Telegram: draft не обновился: {exc}")
             return False
 
+
     async def start(self, text: str) -> None:
         self._base = text
         # Пустой текст Telegram показывает как "Thinking..."; свой статус
@@ -616,6 +924,7 @@ class _DraftProgress:
             return
         self._keepalive = asyncio.create_task(self._keepalive_loop())
 
+
     async def note(self, text: str) -> None:
         if self._fallback is not None:
             await self._fallback.note(text)
@@ -624,6 +933,7 @@ class _DraftProgress:
         self._notes = self._notes[-6:]
         await self._flush()
 
+
     async def download(self, text: str, *, force: bool = False) -> None:
         if self._fallback is not None:
             await self._fallback.download(text, force=force)
@@ -631,12 +941,14 @@ class _DraftProgress:
         self._download = text
         await self._flush(force=force)
 
+
     async def tail(self, text: str, *, force: bool = False) -> None:
         if self._fallback is not None:
             await self._fallback.tail(text, force=force)
             return
         self._tail = (text or "").strip()
         await self._flush(force=force)
+
 
     async def _flush(self, *, force: bool = False) -> None:
         if self._closed or self._fallback is not None:
@@ -650,6 +962,7 @@ class _DraftProgress:
         else:
             await self._to_progress()
 
+
     async def _keepalive_loop(self) -> None:
         try:
             while not self._closed:
@@ -657,6 +970,7 @@ class _DraftProgress:
                 await self._keepalive_tick()
         except asyncio.CancelledError:
             pass
+
 
     async def _keepalive_tick(self) -> None:
         """Один тик удержания черновика (тесты зовут напрямую)."""
@@ -669,10 +983,12 @@ class _DraftProgress:
         if self._fails >= DRAFT_KEEPALIVE_FAILS:
             await self._to_progress()
 
+
     def _cancel_keepalive(self) -> None:
         if self._keepalive is not None and not self._keepalive.done():
             self._keepalive.cancel()
         self._keepalive = None
+
 
     async def _to_progress(self) -> None:
         """Переводит объект на обычное сообщение, переиграв состояние."""
@@ -689,12 +1005,14 @@ class _DraftProgress:
             await progress.tail(self._tail, force=True)
         self._fallback = progress
 
+
     def _clear_text(self) -> None:
         """Очищает состояние черновика (пустой draft = «Thinking…» в Telegram)."""
         self._base = ""
         self._notes = []
         self._download = ""
         self._tail = ""
+
 
     async def close(self) -> None:
         """Снимает черновик «Думаю…»; повторный вызов ничего не делает."""
@@ -705,6 +1023,14 @@ class _DraftProgress:
         self._clear_text()
         if self._fallback is not None:
             await self._fallback.close()
+        else:
+            # Черновик остаётся на экране, если его не снять: пустой текст
+            # убирает «Думаю…» и статус «печатает…» после ответа или сбоя.
+            try:
+                await self._send("")
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"Telegram: черновик не снят: {exc}")
+
 
     async def fail(self, text: str, reply_markup: Any | None = None) -> None:
         self._closed = True
@@ -720,6 +1046,7 @@ class _DraftProgress:
             reply_markup=reply_markup,
         )
 
+
     async def plain(self, text: str) -> None:
         """Черновик нельзя редактировать — шлём ответ обычным сообщением."""
         self._closed = True
@@ -734,7 +1061,10 @@ class _DraftProgress:
         try:
             await self.bot.send_message(self.chat_id, plain_text)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Telegram: простой ответ не отправлен: %s", exc)
+            logger.warning(f"Telegram: простой ответ не отправлен: {exc}")
+
+
+
 
 
 async def start_message(
@@ -745,8 +1075,10 @@ async def start_message(
     reply_markup: Any | None = None,
     return_message_id: bool = False,
     raw_html: bool = False,
+    reply_quote: str = "",
 ) -> int | None:
     """Отправляет ответ с форматированием Telegram и разбивкой по лимиту.
+
 
     Если Telegram не принял разметку (например, модель выдала странный тег),
     тот же текст уходит обычным сообщением — без падения задачи.
@@ -757,11 +1089,22 @@ async def start_message(
     chunks = (split_message(text) if raw_html else html_chunks(text)) or ["…"]
     last_id: int | None = None
     for index, chunk in enumerate(chunks):
-        kwargs = {
-            "reply_to_message_id": reply_to if index == 0 else None,
+        kwargs: dict[str, Any] = {
             "allow_sending_without_reply": True,
             "reply_markup": reply_markup if index == len(chunks) - 1 else None,
         }
+        if index == 0 and reply_to:
+            if reply_quote:
+                from telegram import ReplyParameters
+
+
+                kwargs["reply_parameters"] = ReplyParameters(
+                    message_id=reply_to,
+                    quote=reply_quote,
+                    allow_sending_without_reply=True,
+                )
+            else:
+                kwargs["reply_to_message_id"] = reply_to
         try:
             sent = await bot.send_message(
                 chat_id, chunk, parse_mode="HTML", **kwargs
@@ -782,9 +1125,13 @@ async def start_message(
     return last_id if return_message_id else None
 
 
+
+
+
 # ------------------------------------------------------------------- бот
 class TelegramBot:
     """Long polling бот Немуси и мост «Telegram ↔ агент»."""
+
 
     def __init__(self, config: Config, core: Any) -> None:
         self.config = config
@@ -792,16 +1139,18 @@ class TelegramBot:
         self.cfg = config.telegram
         if self.cfg.max_download_mb > MAX_DOWNLOAD_MB:
             logger.warning(
-                "Telegram: max_download_mb=%s больше лимита Bot API (%s МБ) — "
-                "использую %s МБ.",
-                self.cfg.max_download_mb,
-                MAX_DOWNLOAD_MB,
-                MAX_DOWNLOAD_MB,
+                f"Telegram: max_download_mb={self.cfg.max_download_mb} больше "
+                f"лимита Bot API ({MAX_DOWNLOAD_MB} МБ) — использую "
+                f"{MAX_DOWNLOAD_MB} МБ."
             )
         self._loop: asyncio.AbstractEventLoop | None = None
         self._download_listener = self._on_model_download_event
         #: единая шина прогресса: строки загрузок по (чат, task_id)
         self._download_rows: dict[tuple[int, str], str] = {}
+        #: task_id загрузки -> чат, чтобы обновлять progress нужной сессии
+        self._download_chat_by_task: dict[str, int] = {}
+        #: сессии чатов создаются лениво, чтобы не открывать лишние БД
+        self._sessions: dict[int, ChatSession] = {}
         # подписка создаётся в потоке бота: незапущенный экземпляр не должен
         # оставлять слушателя в глобальной шине
         self._download_token = ""
@@ -813,7 +1162,22 @@ class TelegramBot:
         self._stopping = threading.Event()
         self._start_error = ""
         self._pending: dict[str, tuple[asyncio.Future, str]] = {}
+        #: вопросы посреди работы: key -> (future, текст, варианты)
+        self._pending_asks: dict[str, tuple[asyncio.Future, str, list[str]]] = {}
         self._task_lock: asyncio.Lock | None = None
+        #: горячая перезагрузка config.yaml: GUI и бот — разные процессы,
+        #: без неё переключатели из окна применялись только после рестарта
+        self._config_watch_stop = threading.Event()
+        self._config_watch_thread: threading.Thread | None = None
+        self._config_reload_lock = threading.Lock()
+        self._config_stamp = self._config_file_stamp()
+        #: перезапуск всего процесса: ``restart_hook`` задаёт GUI, чтобы
+        #: Mini App перезапускала окно, а не отдельный демон
+        self.restart_hook: Any = None
+        self._restarting = False
+        #: задачи, которые уже ждут своей очереди (общий счётчик и на чат)
+        self._waiting_total = 0
+        self._waiting_by_chat: dict[int, int] = {}
         #: сериализует приём текста/медиа, чтобы вложение и подпись не разъехались
         self._inbox_lock: asyncio.Lock | None = None
         self._chat_id: int | None = None
@@ -831,10 +1195,14 @@ class TelegramBot:
         #: первая подсказка и персональный мьют (в памяти, если нет telegram.db)
         self._hints_shown: set[int] = set()
         self._hints_muted: set[int] = set()
+        #: одно объяснение «я сплю» на чат за ночь (чтобы не молчать загадочно)
+        self._sleep_notices: dict[int, str] = {}
         #: последняя задача чата для кнопки «Повторить»
         self._last_tasks: dict[
             int, tuple[str, list[str] | None, int | None, int | None]
         ] = {}
+        #: (message_id, исходный текст) — для короткой цитаты в ответе
+        self._task_sources: dict[int, tuple[int | None, str]] = {}
         #: задача, которую можно повторить, и счётчик задач на чат
         self._last_task_ids: dict[int, int] = {}
         self._task_seq: dict[int, int] = {}
@@ -853,6 +1221,10 @@ class TelegramBot:
         self._active_context: dict[str, Any] | None = None
         #: поток текущей задачи, чтобы stop() дождался его, а не бросал в фоне
         self._agent_thread: threading.Thread | None = None
+        #: один агент — один разговор: звонок и чат не должны идти одновременно
+        self._agent_lock = threading.Lock()
+        #: создатель стикеров (лениво, чтобы не трогать генерацию без просьбы)
+        self._sticker_maker: Any = None
         #: сообщение панели настроек на чат и незавершённый ввод значения
         self._settings_message: dict[int, int] = {}
         self._settings_pending: dict[int, tuple[str, str, int | None, int]] = {}
@@ -876,11 +1248,22 @@ class TelegramBot:
         self._healing: Any = None
         #: характер, текущие эмоции и проактивные сообщения «соскучилась»
         self._emotions: EmotionManager | None = None
+        #: утренние/вечерние ритуалы и ночные сны
+        self._rituals: Any = None
+        #: фоновые задачи по расписанию (интервалы, ежедневные сводки)
+        self._scheduler: Any = None
         #: чат для фоновых уведомлений (напоминания): не сбрасывается после
-        #: ответа, в отличие от _chat_id текущей задачи
+        #: ответа, в отличие от _chat_id текущей задачи. Админ из GUI важнее
+        #: первого allowed_users; если он не задан — прежнее поведение.
         self._notify_chat_id: int | None = (
-            self.cfg.allowed_users[0] if self.cfg.allowed_users else None
+            int(getattr(self.cfg, "admin_user_id", 0) or 0)
+            or (self.cfg.allowed_users[0] if self.cfg.allowed_users else None)
         )
+        #: личные папки data/users/<id> (история, файлы, профиль)
+        self._user_data = TelegramUserData()
+        #: админский веб-чат и попытки скачать аватар (не чаще раза в час)
+        self._admin_chat: Any = None
+        self._avatar_attempts: dict[int, float] = {}
         self._stt: Any = None
         self._stt_lock = threading.Lock()
         #: имена скиллов для маршрутизации /имя (лениво, один раз)
@@ -906,12 +1289,174 @@ class TelegramBot:
             confirm=self._confirm,
             memory=self.memory,
             system_suffix=self._system_suffix(),
+            ask=self._ask_user,
+            modules=getattr(core, "modules", None),
+            # чат не должен тратить сотни шагов на одну задачу
+            max_steps=int(getattr(self.cfg, "max_steps", 30) or 30),
         )
+        #: эталонные объекты: если тест/вызывающий код подменил agent/memory,
+        #: сессии используют подмену, иначе создают свои独立的 экземпляры.
+        self._default_memory = self.memory
+        self._default_agent = self.agent
+
+
+    # -------------------------------------------------- состояние по чатам
+    def _ensure_sessions(self) -> dict[int, ChatSession]:
+        sessions = getattr(self, "_sessions", None)
+        if sessions is None:
+            sessions = {}
+            self._sessions = sessions
+        return sessions
+
+
+    def _session_for(self, chat_id: int) -> ChatSession:
+        """Лениво создаёт независимую сессию чата (живёт до рестарта)."""
+        chat_id = int(chat_id)
+        sessions = self._ensure_sessions()
+        session = sessions.get(chat_id)
+        if session is not None:
+            return session
+        session = ChatSession(chat_id=chat_id)
+        sessions[chat_id] = session
+        # Эти словари уже ключуются по chat_id, поэтому общий доступ безопасен.
+        session.pending = getattr(self, "_pending", {})
+        session.pending_asks = getattr(self, "_pending_asks", {})
+        session.pending_attachments = getattr(self, "_pending_attachments", {})
+        session.brainstorm = getattr(self, "_brainstorm", {})
+        session.settings_message = getattr(self, "_settings_message", {})
+        session.settings_pending = getattr(self, "_settings_pending", {})
+        session.download_rows = getattr(self, "_download_rows", {})
+        session.task_seq = int(getattr(self, "_task_seq", {}).get(chat_id, 0) or 0)
+        session.last_task = getattr(self, "_last_tasks", {}).get(chat_id)
+        session.last_task_id = int(
+            getattr(self, "_last_task_ids", {}).get(chat_id, 0) or 0
+        )
+        session.memory = self._make_session_memory(chat_id)
+        session.agent = self._make_session_agent(chat_id, session.memory)
+        self.agent = session.agent  # зеркало «последнего тронутого» чата
+        return session
+
+
+    def _make_session_memory(self, chat_id: int) -> Any:
+        injected = getattr(self, "memory", None)
+        if not hasattr(self, "_default_memory"):
+            return injected  # ручная сборка бота в тесте
+        default = getattr(self, "_default_memory", None)
+        if injected is not None and injected is not default:
+            return injected  # тестовая подмена
+        try:
+            from pathlib import Path
+
+            from nemus.core.memory import Memory
+
+
+            database = getattr(getattr(self, "config", None), "memory", None)
+            path = Path(getattr(database, "database", "") or "data/nemus.db")
+            return Memory(path.with_name("telegram.db"))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Telegram: отдельная память чата {chat_id} недоступна: {exc}")
+            return injected
+
+
+    def _make_session_agent(self, chat_id: int, memory: Any) -> Any:
+        injected = getattr(self, "agent", None)
+        if not hasattr(self, "_default_agent"):
+            return injected  # ручная сборка бота в тесте
+        default = getattr(self, "_default_agent", None)
+        sessions = self._ensure_sessions()
+        known = any(injected is item.agent for item in sessions.values())
+        if injected is not None and injected is not default and not known:
+            return injected  # тестовая подмена
+        from nemus.core.agent import Agent
+
+
+        suffix = self._system_suffix() if callable(getattr(self, "_system_suffix", None)) else ""
+        return Agent(
+            config=self.config,
+            llm=self.core.llm,
+            registry=self.core.registry,
+            permissions=self.core.permissions,
+            confirm=self._confirm,
+            memory=memory,
+            system_suffix=suffix,
+            ask=self._ask_user,
+            modules=getattr(self.core, "modules", None),
+            max_steps=int(getattr(self.cfg, "max_steps", 30) or 30),
+        )
+
+
+    def _task_lock_for(self, chat_id: int) -> asyncio.Lock:
+        chat_id = int(chat_id)
+        lock = getattr(self, "_task_lock", None)
+        session = self._ensure_sessions().get(chat_id)
+        if session is not None:
+            # Совместимость со старыми тестами: если глобальный лок уже занят
+            # задачей этого чата, используем именно его.
+            legacy_chat = getattr(self, "_legacy_task_lock_chat", None)
+            if (
+                lock is not None
+                and lock.locked()
+                and (legacy_chat is None or int(legacy_chat) == chat_id)
+                and not session.task_lock.locked()
+            ):
+                session.task_lock = lock
+                self._legacy_task_lock_chat = chat_id
+            return session.task_lock
+        if lock is None:
+            lock = asyncio.Lock()
+            self._task_lock = lock
+        return lock
+
+
+    def _session_for_call(self, user_id: int) -> ChatSession | None:
+        """Сессия голосового звонка — та, где пользователь говорил в чате."""
+        chat_id = 0
+        if user_id:
+            try:
+                chat_id = int(
+                    self._user_store().profile(int(user_id)).get("last_chat_id") or 0
+                )
+            except (OSError, ValueError, AttributeError):
+                chat_id = 0
+        if not chat_id:
+            chat_id = int(getattr(self, "_notify_chat_id", 0) or 0)
+        if not chat_id:
+            return None
+        return self._session_for(chat_id)
+
+
+    def _current_session(self) -> ChatSession | None:
+        session = _current_session.get()
+        if session is not None:
+            return session
+        chat_id = getattr(self, "_chat_id", None)
+        if chat_id is None:
+            return None
+        return self._ensure_sessions().get(int(chat_id))
+
+
+    def _state(self, name: str) -> Any:
+        """Читает состояние задачи из сессии, с fallback на старые поля."""
+        session = self._current_session()
+        if session is not None:
+            value = getattr(session, name, None)
+            if value is not None:
+                return value
+        return getattr(self, f"_{name}", None)
+
+
+    def _stop_event_for(self, chat_id: int | None) -> Any:
+        session = self._ensure_sessions().get(int(chat_id)) if chat_id else None
+        if session is not None and session.stop_event is not None:
+            return session.stop_event
+        return getattr(self, "_stop_event", None)
+
 
     @property
     def _hints_enabled(self) -> bool:
         """Включены ли подсказки глобально."""
         return bool(getattr(self.cfg, "hints_enabled", True))
+
 
     def _hint_shown(self, chat_id: int) -> bool:
         """Показывали ли уже первую подсказку в этом чате."""
@@ -920,6 +1465,7 @@ class TelegramBot:
             return memory.get_meta(HINT_SHOWN_PREFIX + str(chat_id)) == "1"
         return chat_id in self._hints_shown
 
+
     def _mark_hint_shown(self, chat_id: int) -> None:
         """Запоминает факт показа первой подсказки."""
         self._hints_shown.add(chat_id)
@@ -927,12 +1473,14 @@ class TelegramBot:
         if memory is not None:
             memory.set_meta(HINT_SHOWN_PREFIX + str(chat_id), "1")
 
+
     def _hint_muted(self, chat_id: int) -> bool:
         """Отключил ли пользователь подсказки в этом чате."""
         memory = getattr(self, "memory", None)
         if memory is not None:
             return memory.get_meta(HINT_MUTED_PREFIX + str(chat_id)) == "1"
         return chat_id in self._hints_muted
+
 
     def _set_hint_muted(self, chat_id: int, muted: bool) -> None:
         """Включает или выключает подсказки для одного чата."""
@@ -946,9 +1494,11 @@ class TelegramBot:
                 HINT_MUTED_PREFIX + str(chat_id), "1" if muted else "0"
             )
 
+
     def _hints_active(self, chat_id: int) -> bool:
         """Глобальные подсказки включены и чат не нажал «Больше не показывать»."""
         return self._hints_enabled and not self._hint_muted(chat_id)
+
 
     def _keyboard(self, rows: list[list[tuple[str, str]]]) -> Any | None:
         """Собирает inline-клавиатуру из пар «подпись, callback»."""
@@ -956,12 +1506,14 @@ class TelegramBot:
             return None
         from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
+
         def short(label: str) -> str:
             """Telegram ограничивает подпись кнопки 64 байтами UTF-8."""
             text = str(label)
             while len(text.encode("utf-8")) > 60 and len(text) > 1:
                 text = text[:-1]
             return text
+
 
         return InlineKeyboardMarkup(
             [
@@ -973,9 +1525,11 @@ class TelegramBot:
             ]
         )
 
+
     def _error_keyboard(self, chat_id: int) -> Any | None:
         """Кнопки восстановления; «Повторить» — только если есть что повторять."""
         return self._keyboard(error_rows(chat_id in self._last_tasks))
+
 
     def _brainstorm_markup(
         self, group: ChoiceGroup, group_index: int
@@ -991,6 +1545,7 @@ class TelegramBot:
             rows.append([(label, f"bs:{group_index}:{option_index}")])
         rows.append([("✖ Отмена", "bs:cancel")])
         return self._keyboard(rows)
+
 
     def _brainstorm_text(self, state: dict[str, Any], note: str = "") -> str:
         """Текст текущего вопроса с вариантами и подсказкой про свой ответ."""
@@ -1013,6 +1568,7 @@ class TelegramBot:
             lines.extend(["", "✍️ Напишите свой вариант одним сообщением."])
         return "\n".join(lines)
 
+
     def _brainstorm_note(
         self,
         group: ChoiceGroup,
@@ -1026,6 +1582,7 @@ class TelegramBot:
             f"✅ <b>{group_index + 1}. {escape(group.title)}</b>\n"
             f"{escape(value)}"
         )
+
 
     async def _edit_brainstorm_message(
         self,
@@ -1048,8 +1605,9 @@ class TelegramBot:
                 )
                 return True
             except Exception as exc:  # noqa: BLE001
-                logger.debug("Telegram: не удалось обновить вопрос: %s", exc)
+                logger.debug(f"Telegram: не удалось обновить вопрос: {exc}")
         return False
+
 
     async def _send_brainstorm(
         self,
@@ -1084,6 +1642,7 @@ class TelegramBot:
         )
         state["prompt_message_id"] = prompt_id
 
+
     async def _advance_brainstorm(
         self,
         chat_id: int,
@@ -1110,6 +1669,7 @@ class TelegramBot:
             return_message_id=True,
             raw_html=True,
         )
+
 
     async def _finish_brainstorm(
         self,
@@ -1141,6 +1701,7 @@ class TelegramBot:
             chat_type=state.get("chat_type"),
         )
 
+
     async def _on_brainstorm_callback(self, query: Any) -> None:
         """Ответ на текущий вопрос: отметить вариант и открыть следующий."""
         data = query.data or ""
@@ -1164,15 +1725,26 @@ class TelegramBot:
         selected: dict[int, int] = state["selected"]
         message_id = getattr(message, "message_id", None)
 
+
         if data == "bs:cancel":
             self._brainstorm.pop(chat_id, None)
-            await self._edit_brainstorm_message(
-                chat_id, message_id or state.get("prompt_message_id"),
-                "⏹ Брейншторм отменён. Можете сразу написать новую задачу.",
-                None,
+            # Если задача всё-таки успела стартовать — останавливаем и её.
+            self._request_stop(chat_id)
+            cancelled = (
+                "⏹ Брейншторм отменён. Можете сразу написать новую задачу."
             )
+            # Если правка не удалась, старое сообщение с кнопками осталось
+            # бы живым: пишем подтверждение отдельно.
+            if not await self._edit_brainstorm_message(
+                chat_id,
+                message_id or state.get("prompt_message_id"),
+                cancelled,
+                None,
+            ):
+                await start_message(self._app.bot, chat_id, cancelled)
             await query.answer("Отменено")
             return
+
 
         parts = data.split(":")
         if len(parts) != 3 or not parts[1].isdigit() or not parts[2].isdigit():
@@ -1211,6 +1783,9 @@ class TelegramBot:
             await query.answer("Напишите свой вариант")
             return
         state["custom"].pop(group_index, None)
+        # обычный ответ снимает режим ввода своего варианта, иначе текст
+        # следующего сообщения был бы проглочен как ответ на прошлый вопрос
+        state["awaiting_custom"] = False
         state["index"] = group_index + 1
         await query.answer(option.text[:180])
         await self._advance_brainstorm(
@@ -1219,6 +1794,7 @@ class TelegramBot:
             note=self._brainstorm_note(group, group_index, option),
             message_id=message_id,
         )
+
 
     async def _handle_brainstorm_text(self, update: Any, text: str) -> bool:
         """Принимает свой вариант ответа и сразу показывает следующий вопрос."""
@@ -1262,6 +1838,7 @@ class TelegramBot:
         )
         return True
 
+
     async def _maybe_show_first_hint(self, chat_id: int) -> None:
         """Один раз на чат показывает, что бот умеет ещё и файлы/медиа."""
         if not self._hints_active(chat_id) or self._hint_shown(chat_id):
@@ -1274,49 +1851,154 @@ class TelegramBot:
             reply_markup=self._keyboard(first_hint_rows()),
         )
 
+
     def _session_key(self, chat_id: int) -> str:
         """Ключ meta с session_id для конкретного Telegram-чата."""
         return f"telegram_session:{chat_id}"
 
+
     def _prepare_session(self, chat_id: int) -> None:
-        """Переключает агента на сохранённую сессию чата (или создаёт её)."""
-        if self.memory is None:
+        """Открывает сохранённый диалог в сессии этого чата (или создаёт её)."""
+        session = self._session_for(chat_id)
+        memory = session.memory or getattr(self, "memory", None)
+        agent = session.agent or getattr(self, "agent", None)
+        if memory is None or agent is None:
             return
         key = self._session_key(chat_id)
-        raw = self.memory.get_meta(key)
+        raw = memory.get_meta(key)
         try:
             session_id = int(raw) if raw else 0
         except (TypeError, ValueError):
             session_id = 0
         if session_id:
             try:
-                self.agent.switch_session(session_id)
+                agent.switch_session(session_id)
+                session.session_id = session_id
+                self.agent = agent
                 return
             except ValueError:
                 logger.info(
-                    "Telegram: сессия %s для чата %s не найдена — создаю новую",
-                    session_id,
-                    chat_id,
+                    f"Telegram: сессия {session_id} для чата {chat_id} "
+                    "не найдена — создаю новую"
                 )
-        session_id = self.agent.new_session(f"Telegram {chat_id}")
-        self.memory.set_meta(key, str(session_id))
+        session_id = agent.new_session(f"Telegram {chat_id}")
+        memory.set_meta(key, str(session_id))
+        session.session_id = session_id
+        self.agent = agent
+
+
+    @staticmethod
+    def _context_title(chat_id: int) -> str:
+        """Название контекста, по которому видно, какому чату он принадлежит."""
+        return f"Telegram {int(chat_id)}"
+
+
+    def _contexts_for_chat(self, chat_id: int) -> list[dict[str, Any]]:
+        """Контексты только этого чата (свежие первыми)."""
+        session = self._session_for(chat_id)
+        memory = session.memory or getattr(self, "memory", None)
+        if memory is None:
+            return []
+        title = self._context_title(chat_id)
+        try:
+            rows = memory.list_sessions(limit=200)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Telegram: контексты чата {chat_id} не прочитаны: {exc}")
+            return []
+        return [row for row in rows if str(row.get("title") or "") == title]
+
+
+    def _switch_context(self, chat_id: int, session_id: int) -> tuple[bool, str]:
+        """Переключает контекст чата; возвращает (успех, текст для человека)."""
+        chat_id = int(chat_id)
+        session_id = int(session_id)
+        session = self._session_for(chat_id)
+        if self._task_lock_for(chat_id).locked():
+            return False, "Сначала дождись завершения текущей задачи."
+        memory = session.memory or getattr(self, "memory", None)
+        agent = session.agent or getattr(self, "agent", None)
+        if memory is None or agent is None:
+            return False, "Контексты пока недоступны."
+        try:
+            title = memory.session_title(session_id)
+        except Exception:  # noqa: BLE001
+            title = ""
+        if title != self._context_title(chat_id):
+            return False, "Этот контекст принадлежит другому чату."
+        if session_id == session.session_id:
+            return True, "Этот контекст уже открыт."
+        try:
+            agent.switch_session(session_id)
+        except ValueError:
+            return False, "Контекст уже удалён — обнови список /contexts."
+        memory.set_meta(self._session_key(chat_id), str(session_id))
+        session.session_id = session_id
+        self.agent = agent
+        self._brainstorm.pop(chat_id, None)
+        self._clear_pending_attachments(chat_id)
+        self._last_tasks.pop(chat_id, None)
+        self._last_task_ids.pop(chat_id, None)
+        getattr(self, "_task_sources", {}).pop(chat_id, None)
+        return True, f"Открыт контекст #{session_id}."
+
+
+    def _contexts_text(self, chat_id: int) -> str:
+        rows = self._contexts_for_chat(chat_id)
+        if not rows:
+            return "Контекстов пока нет — напиши сообщение или создай /new."
+        session = self._session_for(chat_id)
+        active = session.session_id
+        lines = ["Контексты этого чата", ""]
+        for row in rows:
+            mark = "✅" if int(row["id"]) == active else "▫️"
+            date = str(row.get("updated_at") or "")
+            try:
+                date = datetime.fromisoformat(date).strftime("%d.%m %H:%M")
+            except ValueError:
+                date = date[:16].replace("T", " ")
+            lines.append(
+                f"{mark} #{int(row['id'])} · {int(row.get('messages') or 0)} сообщ. · {date}"
+            )
+        lines += ["", "Нажми кнопку ниже или отправь /contexts <id>."]
+        return "\n".join(lines)
+
+
+    def _contexts_markup(self, chat_id: int) -> Any | None:
+        rows = self._contexts_for_chat(chat_id)
+        if not rows:
+            return None
+        buttons = [
+            (f"#{int(row['id'])} · {int(row.get('messages') or 0)} сообщ.", f"ctx:use:{int(row['id'])}")
+            for row in rows[:10]
+        ]
+        return self._keyboard([[item] for item in buttons])
+
 
     def _new_session_for_chat(self, chat_id: int) -> None:
         """/new: новый диалог только для этого чата."""
-        if self.memory is None:
-            self.agent.reset()
+        session = self._session_for(chat_id)
+        memory = session.memory or getattr(self, "memory", None)
+        agent = session.agent or getattr(self, "agent", None)
+        if memory is None:
+            if agent is not None:
+                agent.reset()
             return
-        session_id = self.agent.new_session(f"Telegram {chat_id}")
-        self.memory.set_meta(self._session_key(chat_id), str(session_id))
+        session_id = agent.new_session(self._context_title(chat_id))
+        memory.set_meta(self._session_key(chat_id), str(session_id))
+        session.session_id = session_id
+        self.agent = agent
+
 
     # ----------------------------------------------------------- публичное
     @property
     def running(self) -> bool:
         return bool(self._thread and self._thread.is_alive() and self._app)
 
+
     @property
     def healthy(self) -> bool:
         """Живы ли поток бота и polling, а не только объект приложения.
+
 
         ``running`` проверяет поток и ``Application``, но updater может
         остановиться сам после фатальной ошибки сети. Для headless-режима
@@ -1330,8 +2012,10 @@ class TelegramBot:
         except Exception:  # noqa: BLE001
             return False
 
+
     def ping(self, timeout: float = 10.0) -> bool:
         """Проверяет, отвечает ли Bot API (без перезапуска polling).
+
 
         ``updater.running`` может оставаться True, даже если сеть до
         Telegram пропала. Headless-сторож вызывает ping раз в минуту,
@@ -1347,9 +2031,10 @@ class TelegramBot:
             return True
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "Telegram: проверка Bot API не прошла: %s", self._mask(str(exc))
+                f"Telegram: проверка Bot API не прошла: {self._mask(str(exc))}"
             )
             return False
+
 
     def health_report(self) -> str:
         """Короткая диагностика для лога, когда polling перестал быть живым."""
@@ -1365,8 +2050,10 @@ class TelegramBot:
             f"updater={running}, ошибка={self._start_error or 'нет'}"
         )
 
+
     def recover_polling(self) -> bool:
         """Перезапускает polling, не убивая процесс и текущую задачу.
+
 
         Сетевой сбой может остановить updater, хотя поток бота и приложение
         живы. Headless-демон раньше в этом случае завершался, теряя задачу и
@@ -1383,6 +2070,7 @@ class TelegramBot:
         if updater is None:
             return False
 
+
         async def _restart() -> bool:
             try:
                 if updater.running:
@@ -1394,38 +2082,58 @@ class TelegramBot:
             except Exception:  # noqa: BLE001
                 pass
             try:
-                await updater.start_polling(drop_pending_updates=False)
+                from telegram import Update
+
+
+                await updater.start_polling(
+                    drop_pending_updates=False,
+                    allowed_updates=Update.ALL_TYPES,
+                )
                 return bool(updater.running)
             except Exception as exc:  # noqa: BLE001
                 logger.error(
-                    "Telegram: не удалось восстановить polling: %s",
-                    self._mask(str(exc)),
+                    "Telegram: не удалось восстановить polling: "
+                    f"{self._mask(str(exc))}"
                 )
                 return False
+
 
         try:
             future = asyncio.run_coroutine_threadsafe(_restart(), loop)
             return bool(future.result(timeout=20))
         except Exception as exc:  # noqa: BLE001
             logger.error(
-                "Telegram: восстановление polling упало: %s",
-                self._mask(str(exc)),
+                "Telegram: восстановление polling упало: "
+                f"{self._mask(str(exc))}"
             )
             return False
+
 
     @property
     def current_chat_id(self) -> int | None:
         """Чат, из которого пришла текущая задача (для отправки файлов)."""
-        return self._chat_id
+        return self._chat_target()
+
 
     @property
     def notify_chat_id(self) -> int | None:
         """Постоянный чат для фоновых уведомлений и напоминаний."""
         return self._notify_chat_id
 
+
     def _chat_target(self, chat_id: int | None = None) -> int | None:
-        """Куда отправить: явный чат → текущая задача → постоянный чат."""
-        return chat_id or self._chat_id or self._notify_chat_id
+        """Явный чат → чат текущей сессии → постоянный чат."""
+        if chat_id:
+            return chat_id
+        session = _current_session.get()
+        if session is not None and (
+            session.current_task_id is not None
+            or session.current_message_id is not None
+            or session.current_user_id is not None
+        ):
+            return session.chat_id
+        return self._chat_id or self._notify_chat_id
+
 
     def _remember_pending_attachment(
         self,
@@ -1439,6 +2147,7 @@ class TelegramBot:
     ) -> None:
         """Запоминает вложение без подписи для конкретного чата.
 
+
         ``message_id`` — сообщение с кнопками, ``user_id`` — кто прислал
         файл. Они не дают старой кнопке забрать более новое вложение или
         чужой файл в общем чате.
@@ -1451,6 +2160,7 @@ class TelegramBot:
             user_id,
         )
 
+
     def _pending_attachment_key(
         self, chat_id: int, user_id: int | None
     ) -> tuple[int, int]:
@@ -1462,6 +2172,7 @@ class TelegramBot:
         if not keys:
             return (chat_id, 0)
         return max(keys, key=lambda key: self._pending_attachments[key][2])
+
 
     def _peek_pending_attachment(
         self, chat_id: int, user_id: int | None = None
@@ -1476,6 +2187,7 @@ class TelegramBot:
             self._pending_attachments.pop(key, None)
             return "", []
         return text, list(images)
+
 
     def _pending_attachment_matches(
         self,
@@ -1498,6 +2210,7 @@ class TelegramBot:
             return False
         return True
 
+
     def _take_pending_attachment(
         self, chat_id: int, user_id: int | None = None
     ) -> tuple[str, list[str]]:
@@ -1507,6 +2220,7 @@ class TelegramBot:
             self._pending_attachment_key(chat_id, user_id), None
         )
         return text, images
+
 
     def _clear_pending_attachments(
         self, chat_id: int | None = None, user_id: int | None = None
@@ -1522,12 +2236,20 @@ class TelegramBot:
                 self._pending_attachment_key(chat_id, user_id), None
             )
 
+
     def react_current(self, emoji: str) -> tuple[bool, str]:
         """Ставит реакцию на сообщение текущей задачи из любого потока."""
         if not self.running or self._loop is None:
             return False, "Telegram-бот не запущен — поставить реакцию нельзя."
-        chat_id = self._chat_id
-        message_id = self._message_id
+        session = _current_session.get() or self._current_session()
+        chat_id = (
+            session.chat_id
+            if session and session.current_message_id
+            else self._chat_id
+        )
+        message_id = (
+            session.current_message_id if session else None
+        ) or self._message_id
         if not chat_id or not message_id:
             return False, (
                 "Реакция доступна только во время задачи из Telegram."
@@ -1542,8 +2264,11 @@ class TelegramBot:
             return False, f"Не удалось поставить реакцию {emoji}: {exc}"
         if not ok:
             return False, f"Telegram не принял реакцию {emoji}."
+        if session is not None:
+            session.reaction_set = True
         self._reaction_set = True
         return True, f"Реакция {emoji} поставлена."
+
 
     async def _auto_react(
         self, text: str, answer: str, chat_id: int, message_id: int
@@ -1555,6 +2280,7 @@ class TelegramBot:
                 logger.info(f"Telegram: реакция {emoji} поставлена по смыслу.")
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"Telegram: реакция не поставлена: {exc}")
+
 
     def _choose_reaction(self, text: str, answer: str = "") -> str:
         """Просит ИИ выбрать реакцию на сообщение (пустая строка — не ставить)."""
@@ -1582,8 +2308,116 @@ class TelegramBot:
             logger.debug("Telegram: реакция не выбрана")
         return emoji
 
+
+    # ------------------------------------------------- горячий конфиг
+    @staticmethod
+    def _config_file_stamp(path: Path | None = None) -> tuple[int, int]:
+        """Отпечаток config.yaml: время изменения и размер."""
+        return config_stamp(path)
+
+    def _start_config_watch(self) -> None:
+        if getattr(self, "_config_watch_thread", None) is not None and (
+            self._config_watch_thread.is_alive()
+        ):
+            return
+        if getattr(self, "_config_watch_stop", None) is None:
+            self._config_watch_stop = threading.Event()
+        self._config_watch_stop.clear()
+        self._config_watch_thread = threading.Thread(
+            target=self._config_watch_loop,
+            name="nemus-config-watch",
+            daemon=True,
+        )
+        self._config_watch_thread.start()
+
+    def _stop_config_watch(self) -> None:
+        stop = getattr(self, "_config_watch_stop", None)
+        if stop is not None:
+            stop.set()
+        thread = getattr(self, "_config_watch_thread", None)
+        self._config_watch_thread = None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=3)
+
+    def _config_watch_loop(self) -> None:
+        stop = self._config_watch_stop
+        while not stop.wait(CONFIG_WATCH_SECONDS):
+            try:
+                self._reload_config_if_changed()
+            except Exception:  # noqa: BLE001
+                logger.debug("Telegram: перечитывание конфига упало", exc_info=True)
+
+    def _reload_config_if_changed(self, path: Path | None = None) -> list[str]:
+        """Применяет изменения config.yaml к живому боту без перезапуска.
+
+        Значения переносятся в существующий объект конфига, поэтому агент,
+        ритуалы и автопилот сразу видят новые переключатели.
+        """
+        with self._config_reload_lock:
+            try:
+                changed, stamp = reload_if_changed(
+                    self.config, self._config_stamp, path
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    f"Telegram: config.yaml изменился, но не прочитался: {exc}"
+                )
+                return []
+            if not changed:
+                self._config_stamp = stamp
+                return []
+            self._config_stamp = stamp
+            self.cfg = self.config.telegram
+            agent = getattr(self, "agent", None)
+            if agent is not None:
+                agent.config = self.config
+            self._skill_names = None
+        if changed:
+            shown = ", ".join(changed[:8])
+            if len(changed) > 8:
+                shown += f" и ещё {len(changed) - 8}"
+            logger.info(
+                "Telegram: применил изменения config.yaml без перезапуска: " + shown
+            )
+        return changed
+
+    def request_restart(self) -> bool:
+        """Перезапустить процесс по кнопке из Mini App.
+
+        Ответ HTTP должен уйти раньше, чем закроется сервер, поэтому
+        остановка и запуск новой копии идут в отдельном потоке.
+        """
+        if self._restarting:
+            return False
+        self._restarting = True
+
+        def worker() -> None:
+            time.sleep(0.6)
+            try:
+                hook = self.restart_hook
+                if hook is not None:
+                    hook()
+                    return
+                logger.info("Telegram: перезапуск по кнопке из Mini App")
+                try:
+                    self.stop()
+                except Exception:  # noqa: BLE001
+                    logger.exception("Telegram: ошибка остановки перед перезапуском")
+                from nemus.core.restart import relaunch_process
+
+                relaunch_process()
+            except Exception:  # noqa: BLE001
+                logger.exception("Telegram: перезапуск не удался")
+                self._restarting = False
+
+        threading.Thread(
+            target=worker, name="nemus-restart", daemon=True
+        ).start()
+        return True
+
     def start(self, wait: bool = True) -> bool:
         """Поднимает бота в фоне.
+
 
         ``wait=False`` — не держать запуск приложения: поток сам сообщит об
         ошибке в лог и в :func:`telegram_status`.
@@ -1616,6 +2450,7 @@ class TelegramBot:
             )
             logger.warning(f"Telegram: {_last_error}")
             return False
+        self._warm_voice()
         self._ready.clear()
         self._stopping.clear()
         self._thread = threading.Thread(
@@ -1652,18 +2487,30 @@ class TelegramBot:
             self._release_lock()
             return False
         _active_bot = self
+        self._start_config_watch()
         logger.info(f"Telegram: бот @{self.username} слушает сообщения.")
         return True
+
 
     def stop(self) -> None:
         """Останавливает polling и закрывает поток бота."""
         global _active_bot, _last_error
         self._stopping.set()
+        self._stop_config_watch()
         self._unsubscribe_download()
-        # Просим агентский поток завершиться, а не только глушим polling.
-        stop_event = self._stop_event
+        # Просим все агентские потоки завершиться, а не только глушим polling.
+        agent_threads: list[threading.Thread] = []
+        stop_event = getattr(self, "_stop_event", None)
         if stop_event is not None:
             stop_event.set()
+        for session in getattr(self, "_sessions", {}).values():
+            if session.stop_event is not None:
+                session.stop_event.set()
+            if (
+                session.agent_thread is not None
+                and session.agent_thread is not threading.current_thread()
+            ):
+                agent_threads.append(session.agent_thread)
         _last_error = ""  # старое сообщение об ошибке больше не актуально
         self._stop_webapp()
         if self._loop is None or self._app is None:
@@ -1687,7 +2534,13 @@ class TelegramBot:
             and agent_thread is not threading.current_thread()
             and agent_thread.is_alive()
         ):
-            agent_thread.join(timeout=5)
+            agent_threads.append(agent_thread)
+        seen_threads: set[int] = set()
+        for thread in agent_threads:
+            if id(thread) in seen_threads or not thread.is_alive():
+                continue
+            seen_threads.add(id(thread))
+            thread.join(timeout=5)
         if _active_bot is self:
             _active_bot = None
         self._thread = None
@@ -1697,6 +2550,7 @@ class TelegramBot:
         self._release_lock()
         logger.info("Telegram: бот остановлен.")
 
+
     def send_text(
         self,
         text: str,
@@ -1705,6 +2559,7 @@ class TelegramBot:
         owner: bool = False,
     ) -> bool:
         """Отправляет текст в чат из любого потока (напоминания, уведомления).
+
 
         ``owner=True`` всегда выбирает личку владельца, а не текущую задачу:
         иначе напоминание, сработавшее во время групповой задачи, уйдёт в
@@ -1719,6 +2574,7 @@ class TelegramBot:
             return False
         chunks = html_chunks(text) or ["…"]
 
+
         async def _send() -> None:
             for chunk in chunks:
                 try:
@@ -1730,6 +2586,7 @@ class TelegramBot:
                         chat_id=target, text=strip_html(chunk)
                     )
 
+
         try:
             future = asyncio.run_coroutine_threadsafe(_send(), self._loop)
             future.result(timeout=30)
@@ -1737,6 +2594,202 @@ class TelegramBot:
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"Telegram: не удалось отправить текст: {exc}")
             return False
+
+
+    def create_poll(
+        self,
+        question: str,
+        options: list[str],
+        chat_id: int | None = None,
+    ) -> tuple[bool, str]:
+        """Создаёт нативный опрос: один вопрос, один голос, без анонимности.
+
+
+        Неанонимный опрос нужен Немусе, чтобы видеть, кто как проголосовал, и
+        ответить по-человечески. Несколько вопросов в одном вызове не
+        поддерживаем осознанно: это одно голосование по одной теме.
+        """
+        if not self.running or self._loop is None:
+            return False, "Telegram-бот не запущен."
+        target = self._chat_target(chat_id)
+        if target is None:
+            return False, "Опрос можно создать только в чате с ботом."
+        from nemus.core.polls import validate_poll
+
+
+        body = (question or "").strip()
+        options = [str(item).strip() for item in options if str(item).strip()]
+        ok, problem = validate_poll(body, options)
+        if not ok:
+            return False, problem
+
+
+        async def _send() -> Any:
+            return await self._app.bot.send_poll(
+                chat_id=target,
+                question=body,
+                options=options,
+                is_anonymous=False,
+                allows_multiple_answers=False,
+            )
+
+
+        try:
+            future = asyncio.run_coroutine_threadsafe(_send(), self._loop)
+            future.result(timeout=30)
+            return True, "Опрос создан: один вопрос, один голос на человека."
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Telegram: опрос не создан: {exc}")
+            return False, f"Не удалось создать опрос: {exc}"
+
+
+    def make_sticker(self, description: str, emoji: str = "") -> tuple[bool, str]:
+        """Стикер по референсу в общий набор и сразу в текущий чат."""
+        from nemus.core.stickers import StickerMaker
+
+
+        if not getattr(self.config.stickers, "enabled", False):
+            return False, "Стикеры выключены в настройках (stickers.enabled)."
+        if not self.running or self._loop is None:
+            return False, "Telegram-бот не запущен."
+        target = self._chat_target(None)
+        if target is None:
+            return False, "Стикер можно отправить только в чат с ботом."
+        maker = getattr(self, "_sticker_maker", None)
+        if maker is None:
+            maker = self._sticker_maker = StickerMaker(self.config, self)
+        return maker.add(description, emoji, target)
+
+
+    def send_pack_sticker(self, emoji: str = "") -> tuple[bool, str]:
+        """Отправляет готовый стикер из подключённых наборов по эмодзи.
+
+
+        Немуся решает сама, когда это уместно — и в личке, и в группе.
+        Эмодзи `?` возвращает список доступных, чтобы она выбрала подходящий.
+        """
+        from nemus.core.stickers import StickerCatalog
+
+
+        if not getattr(self.config.stickers, "enabled", False):
+            return False, "Стикеры выключены в настройках (stickers.enabled)."
+        if not self.running or self._loop is None:
+            return False, "Telegram-бот не запущен."
+        target = self._chat_target(None)
+        if target is None:
+            return False, "Стикер можно отправить только в текущий чат."
+        catalog = getattr(self, "_sticker_catalog", None)
+        if catalog is None:
+            catalog = self._sticker_catalog = StickerCatalog(self.config, self)
+        try:
+            future = asyncio.run_coroutine_threadsafe(
+                catalog.send(target, emoji), self._loop
+            )
+            return future.result(timeout=30)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Стикеры: не удалось отправить: {exc}")
+            return False, f"Не удалось отправить стикер: {exc}"
+
+
+    # ------------------------------------------------------------- звонок
+    def call_turn(
+        self, audio_b64: str, mime: str = "audio/webm", user_id: int = 0
+    ) -> dict[str, Any]:
+        """Один голосовой ход из Mini App: распознать, ответить, озвучить.
+
+
+        Это push-to-talk, а не непрерывный стрим: так работает и на iOS, где
+        Mini App не даёт долго держать микрофон. История та же, что в чате,
+        поэтому звонок продолжает разговор, а не начинает его заново.
+        """
+        if not self.running:
+            raise ValueError("Бот ещё не готов.")
+        raw = base64.b64decode(audio_b64, validate=False)
+        if not raw:
+            raise ValueError("Пустая запись.")
+        if len(raw) > 3 * 1024 * 1024:
+            raise ValueError("Запись слишком длинная — говори короче.")
+        suffix = {
+            "audio/ogg": ".ogg",
+            "audio/ogg; codecs=opus": ".ogg",
+            "audio/mp4": ".m4a",
+            "audio/mpeg": ".mp3",
+            "audio/wav": ".wav",
+            "audio/webm": ".webm",
+        }.get((mime or "").split(";")[0].strip().lower(), ".webm")
+        temp = Path(tempfile.gettempdir()) / f"nemus_call_{time.time_ns()}{suffix}"
+        temp.write_bytes(raw)
+        try:
+            heard = self._transcribe(temp).strip()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Звонок: распознавание не удалось: {exc}")
+            raise ValueError(f"Не удалось распознать речь: {exc}") from exc
+        finally:
+            temp.unlink(missing_ok=True)
+        if not heard:
+            raise ValueError("Не расслышала — попробуй ещё раз.")
+        session = self._session_for_call(user_id)
+        if session is not None:
+            try:
+                self._prepare_session(session.chat_id)
+            except Exception:  # noqa: BLE001
+                logger.debug("Звонок: не удалось открыть сессию чата", exc_info=True)
+        agent = session.agent if session is not None else getattr(self, "agent", None)
+        agent_lock = (
+            session.agent_lock
+            if session is not None
+            else getattr(self, "_agent_lock", threading.Lock())
+        )
+        token = _current_session.set(session) if session is not None else None
+        try:
+            with agent_lock:
+                final = self._agent_final
+                if session is not None and getattr(final, "__code__", None):
+                    reply = final(heard, agent=agent)
+                else:
+                    reply = final(heard)
+        finally:
+            if token is not None:
+                _current_session.reset(token)
+        if not reply:
+            reply = "Я здесь, но ответить не смогла."
+        speech = clip_for_speech(reply, 500)
+        audio = b""
+        audio_mime = "audio/mpeg"
+        if speech:
+            try:
+                path = self._synthesize_voice(speech)
+                audio = Path(path).read_bytes()
+                audio_mime = (
+                    "audio/wav" if Path(path).suffix == ".wav" else "audio/mpeg"
+                )
+                Path(path).unlink(missing_ok=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Звонок: озвучка не удалась: {exc}")
+        return {
+            "heard": heard,
+            "reply": reply,
+            "audio": base64.b64encode(audio).decode("ascii") if audio else "",
+            "mime": audio_mime,
+        }
+
+
+    def _agent_final(self, text: str, agent: Any | None = None) -> str:
+        """Прогоняет реплику через агента и возвращает финальный текст."""
+        source = agent or getattr(self, "agent", None)
+        final = ""
+        error = ""
+        for event in source.run(text, observe=False):
+            if event.kind == "final":
+                final = event.text or final
+            elif event.kind == "assistant_text":
+                final = final or event.text
+            elif event.kind == "error":
+                error = event.error or event.text or "ошибка"
+        if error and not final:
+            raise ValueError(error)
+        return final.strip()
+
 
     def send_file(
         self,
@@ -1762,24 +2815,88 @@ class TelegramBot:
         if size_mb > SEND_LIMIT_MB:
             return False, (
                 f"Файл {size_mb:.1f} МБ — Telegram Bot API принимает до "
-                f"{SEND_LIMIT_MB} МБ. Сожмите или отправьте ссылку."
+                f"{SEND_LIMIT_MB} МБ. Используй share_file: он даст ссылку "
+                "на скачивание через веб-страницу, без лимита Telegram."
             )
         try:
             future = asyncio.run_coroutine_threadsafe(
                 self._send_file(target, file_path, kind, caption), self._loop
             )
-            return future.result(timeout=300)
+            ok, message = future.result(timeout=300)
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"Telegram: отправка файла: {exc}")
             return False, f"Не удалось отправить файл: {exc}"
+        if ok:
+            self._remember_sent_file(file_path, caption)
+        return ok, message
+
+    def _remember_sent_file(self, path: Path, caption: str = "") -> None:
+        """Кладёт отправленный файл в папку пользователя и в веб-чат.
+
+        Без этого файл есть только в Telegram: веб-чат читает chat.jsonl и
+        папку files, а отправка документа туда ничего не писала.
+        """
+        user_id = getattr(self, "_user_id", None)
+        chat_id = getattr(self, "_chat_id", None)
+        if not user_id:
+            return
+        try:
+            folder = self._user_store().ensure(int(user_id), chat_id=chat_id) / "files"
+            folder.mkdir(parents=True, exist_ok=True)
+            # Имя получает числовой префикс: веб-чат его прячет
+            # (см. fileName в chats.js), а чужой файл не перезапишется.
+            stored = folder / f"{time.time_ns()}_{path.name}"
+            shutil.copy2(path, stored)
+            self._record_assistant_message(
+                user_id,
+                chat_id,
+                caption.strip() or f"📎 {path.name}",
+                files=[stored.name],
+            )
+        except (OSError, ValueError) as exc:
+            logger.warning(f"Telegram: отправленный файл не попал в веб-чат: {exc}")
+
+
+    def share_file(
+        self, path: str | Path, ttl_hours: int = 24
+    ) -> tuple[bool, str]:
+        """Подписанная ссылка на файл: скачивание в обход лимитов Telegram."""
+        server = getattr(self, "_webapp", None)
+        if server is None or not getattr(server, "running", False):
+            return False, "Веб-сервер не запущен — ссылку на файл не сделать."
+        base = self._web_app_url().rstrip("/")
+        if not base:
+            return False, (
+                "Публичный адрес Web App не задан (telegram.web_app_url) — "
+                "ссылку снаружи не открыть."
+            )
+        file_path = Path(str(path)).expanduser()
+        if not file_path.is_absolute():
+            file_path = Path(self.config.tools.workspace) / file_path
+        try:
+            file_path = file_path.resolve(strict=True)
+        except OSError:
+            return False, f"Файл не найден: {file_path}"
+        if not file_path.is_file():
+            return False, f"Это не файл: {file_path}"
+        hours = max(1, int(ttl_hours or 24))
+        token = server.files.share_token(file_path, ttl=hours * 3600)
+        size = human_size(file_path.stat().st_size)
+        return True, (
+            f"Ссылка на «{file_path.name}» ({size}), живёт {hours} ч:\n"
+            f"{base}/f/{token}"
+        )
+
 
     # ------------------------------------------------------------- замок
     def _lock_path(self) -> Path:
         """Файл-замок рядом с базой: один токен — один polling-процесс."""
         return Path(self.config.memory.database).parent / "telegram.lock"
 
+
     def _acquire_lock(self) -> bool:
         """Захватывает межпроцессный замок (Windows msvcrt / POSIX flock).
+
 
         Telegram допускает только один getUpdates на токен: если GUI и
         автозапуск поднимут бота одновременно, второй получит 409 и будет
@@ -1800,9 +2917,11 @@ class TelegramBot:
             if os.name == "nt":
                 import msvcrt
 
+
                 msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
+
 
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             handle.seek(0)
@@ -1827,6 +2946,7 @@ class TelegramBot:
         self._lock_handle = handle
         return True
 
+
     def _release_lock(self) -> None:
         """Освобождает замок и закрывает файл (вызывается из stop/ошибок)."""
         handle = self._lock_handle
@@ -1838,9 +2958,11 @@ class TelegramBot:
             if os.name == "nt":
                 import msvcrt
 
+
                 msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
             else:
                 import fcntl
+
 
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         except OSError:
@@ -1850,10 +2972,12 @@ class TelegramBot:
         except OSError:
             pass
 
+
     # ---------------------------------------------------------- поток/цикл
     def _build_application(self) -> Any:
         """Собирает Application с таймаутами, достаточными для видео."""
         from telegram.ext import ApplicationBuilder
+
 
         builder = (
             ApplicationBuilder()
@@ -1873,6 +2997,7 @@ class TelegramBot:
             builder = media_timeout(120)
         return builder.build()
 
+
     def _register_handlers(self) -> None:
         """Подключает команды, кнопки и медиа к текущему Application."""
         from telegram import Update
@@ -1880,9 +3005,11 @@ class TelegramBot:
             CallbackQueryHandler,
             CommandHandler,
             MessageHandler,
+            MessageReactionHandler,
             TypeHandler,
             filters,
         )
+
 
         # Раньше остальных: stopped_message_generation — неизвестное PTB
         # поле Update, его надо успеть прочитать до fallback'ов.
@@ -1895,7 +3022,15 @@ class TelegramBot:
         for name in SKILL_COMMANDS:
             self._app.add_handler(CommandHandler(name, self._cmd_skills))
         self._app.add_handler(CommandHandler("new", self._cmd_new))
+        for name in ("contexts", "context", "ctx"):
+            self._app.add_handler(CommandHandler(name, self._cmd_contexts))
         self._app.add_handler(CommandHandler("status", self._cmd_status))
+        self._app.add_handler(CommandHandler("wake", self._cmd_wake))
+        self._app.add_handler(CommandHandler("stats", self._cmd_stats))
+        self._app.add_handler(CommandHandler("files", self._cmd_files))
+        self._app.add_handler(CommandHandler("chats", self._cmd_chats))
+        self._app.add_handler(CommandHandler("chat", self._cmd_chat))
+        self._app.add_handler(CommandHandler("notes", self._cmd_notes))
         self._app.add_handler(CommandHandler("todo", self._cmd_todo))
         self._app.add_handler(CommandHandler("emotions", self._cmd_emotions))
         self._app.add_handler(CommandHandler("diary", self._cmd_diary))
@@ -1907,29 +3042,45 @@ class TelegramBot:
         self._app.add_handler(CommandHandler("doctor", self._cmd_doctor))
         self._app.add_handler(CommandHandler("read", self._cmd_read))
         self._app.add_handler(CommandHandler("run", self._cmd_run))
+        self._app.add_handler(CommandHandler("schedule", self._cmd_schedule))
         self._app.add_handler(CommandHandler("jobs", self._cmd_jobs))
         self._app.add_handler(CommandHandler("log", self._cmd_log))
         self._app.add_handler(CommandHandler("kill", self._cmd_kill))
+        self._app.add_handler(CommandHandler("modules", self._cmd_modules))
+        self._app.add_handler(CommandHandler("module", self._cmd_module))
         self._app.add_handler(CommandHandler("auto", self._cmd_auto))
         self._app.add_handler(CommandHandler("heal", self._cmd_heal))
+        self._app.add_handler(CommandHandler("macros", self._cmd_macros))
         self._app.add_handler(CommandHandler("cancel", self._cmd_cancel))
         self._app.add_handler(CallbackQueryHandler(self._on_callback))
+        self._app.add_handler(MessageReactionHandler(self._on_message_reaction))
+        # Только новые сообщения: PTB по умолчанию отдаёт и edited_message, и
+        # исправленная опечатка запускала бы всю задачу заново.
+        only_new = filters.UpdateType.MESSAGE
         self._app.add_handler(
             MessageHandler(
-                filters.PHOTO
-                | filters.Document.ALL
-                | filters.VIDEO
-                | filters.ANIMATION
-                | filters.AUDIO
-                | filters.VOICE
-                | filters.VIDEO_NOTE,
+                only_new
+                & (
+                    filters.PHOTO
+                    | filters.Document.ALL
+                    | filters.VIDEO
+                    | filters.ANIMATION
+                    | filters.AUDIO
+                    | filters.VOICE
+                    | filters.VIDEO_NOTE
+                ),
                 self._on_media,
             )
         )
         self._app.add_handler(
-            MessageHandler(filters.TEXT & ~filters.COMMAND, self._on_text)
+            MessageHandler(
+                only_new & filters.TEXT & ~filters.COMMAND, self._on_text
+            )
         )
-        self._app.add_handler(MessageHandler(filters.COMMAND, self._cmd_unknown))
+        self._app.add_handler(
+            MessageHandler(only_new & filters.COMMAND, self._cmd_unknown)
+        )
+
 
     def _thread_main(self) -> None:
         global _active_bot, _last_error
@@ -1946,6 +3097,7 @@ class TelegramBot:
             self._ready.set()
             return
 
+
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
         # Только единая шина: legacy-подписка модели дублировала бы события,
@@ -1958,10 +3110,15 @@ class TelegramBot:
             self._inbox_lock = asyncio.Lock()
             self._register_handlers()
 
+
             self._loop.run_until_complete(self._app.initialize())
             self._loop.run_until_complete(self._app.start())
+            from telegram import Update
+
+
             self._loop.run_until_complete(self._app.updater.start_polling(
-                drop_pending_updates=False
+                drop_pending_updates=False,
+                allowed_updates=Update.ALL_TYPES,
             ))
             me = self._loop.run_until_complete(self._app.bot.get_me())
             self.username = me.username or ""
@@ -1998,6 +3155,7 @@ class TelegramBot:
             if not self._ready.is_set():
                 self._ready.set()
 
+
     # -------------------------------------------------- прогресс загрузок
     @staticmethod
     def _model_to_download(event: Any) -> DownloadEvent:
@@ -2012,13 +3170,16 @@ class TelegramBot:
             message=getattr(event, "message", ""),
         )
 
+
     def _on_model_download_event(self, event: Any) -> None:
         """Событие загрузчика из чужого потока → в asyncio-цикл бота."""
         self._on_download_event(self._model_to_download(event))
 
+
     async def _update_model_download(self, event: Any) -> None:
         """Обратная совместимость: старый вызов теперь идёт через общую шину."""
         await self._update_download(self._model_to_download(event))
+
 
     def _on_download_event(self, event: DownloadEvent) -> None:
         """Событие загрузки из чужого потока → в asyncio-цикл бота."""
@@ -2029,6 +3190,7 @@ class TelegramBot:
             asyncio.run_coroutine_threadsafe(self._update_download(event), loop)
         except RuntimeError:
             pass
+
 
     @staticmethod
     def _download_line(event: DownloadEvent) -> str:
@@ -2049,6 +3211,7 @@ class TelegramBot:
             return f"⚠️ {name}: {detail}"
         from nemus.core.providers.hf_download import format_bytes
 
+
         bar = render_progress_bar(event.percent)
         if event.percent is None:
             return f"⬇️ {name}: {bar} ({format_bytes(event.done)})"
@@ -2057,34 +3220,60 @@ class TelegramBot:
             f"({format_bytes(event.done)} / {format_bytes(event.total)})"
         )
 
+
     async def _update_download(self, event: DownloadEvent) -> None:
-        """Обновляет строки прогресса в текущем «живом» сообщении."""
-        progress = self._active_progress
+        """Обновляет прогресс в сообщении того чата, где идёт загрузка."""
+        progress = None
+        if event.task_id:
+            mapped = getattr(self, "_download_chat_by_task", {}).get(event.task_id)
+            if mapped:
+                mapped_session = self._ensure_sessions().get(int(mapped))
+                if mapped_session is not None:
+                    progress = mapped_session.active_progress
+        if progress is None:
+            session = _current_session.get() or self._current_session()
+            if session is not None:
+                progress = session.active_progress
+        if progress is None:
+            progress = getattr(self, "_active_progress", None)
         if progress is None:
             return
         chat_id = getattr(progress, "chat_id", None)
         if chat_id is None:
             chat_id = self._chat_id or self._notify_chat_id or 0
         chat_id = int(chat_id)
+        if event.task_id:
+            getattr(self, "_download_chat_by_task", {})[event.task_id] = chat_id
         key = (chat_id, event.task_id or "model")
-        self._download_rows[key] = self._download_line(event)
-        text = "\n".join(
-            line for (cid, _), line in self._download_rows.items() if cid == chat_id
-        )
+        rows = self._download_rows
+        rows[key] = self._download_line(event)
+        text = "\n".join(line for (cid, _), line in rows.items() if cid == chat_id)
         force = event.phase in {"done", "error", "cancelled"}
         await progress.download(text, force=force)
         if force:
-            self._download_rows.pop(key, None)
+            rows.pop(key, None)
+            if event.task_id:
+                getattr(self, "_download_chat_by_task", {}).pop(event.task_id, None)
+
 
     def _clear_download_rows(self, chat_id: int) -> None:
         """Убирает строки этого чата при закрытии задачи, даже без terminal-события."""
-        for key in [key for key in self._download_rows if key[0] == int(chat_id)]:
-            self._download_rows.pop(key, None)
+        rows = self._download_rows
+        for key in [key for key in rows if key[0] == int(chat_id)]:
+            rows.pop(key, None)
+        mapping = getattr(self, "_download_chat_by_task", None)
+        if mapping:
+            for task_id, _owner in [
+                item for item in mapping.items() if item[1] == int(chat_id)
+            ]:
+                mapping.pop(task_id, None)
+
 
     def _subscribe_download(self) -> None:
         """Подписывает работающий бот на общую шину (идемпотентно)."""
         if not self._download_token:
             self._download_token = subscribe_download(self._on_download_event)
+
 
     def _unsubscribe_download(self) -> None:
         """Снимает подписку с единой шины (идемпотентно)."""
@@ -2093,14 +3282,17 @@ class TelegramBot:
             unsubscribe_download(token)
             self._download_token = ""
 
+
     def _mask(self, text: str) -> str:
         """Убирает токен из текста ошибки, чтобы он не попал в лог и GUI."""
         token = (self.cfg.token or "").strip()
         return str(text).replace(token, "***") if token else str(text)
 
+
     def _close_loop(self) -> None:
         """Закрывает цикл и висящие задачи (иначе предупреждения при выходе)."""
         from nemus.core.providers.hf_download import unsubscribe_model_download
+
 
         unsubscribe_model_download(self._download_listener)
         self._unsubscribe_download()
@@ -2123,8 +3315,10 @@ class TelegramBot:
                 pass
             loop.close()
 
+
     async def _stop_watchdog(self) -> None:
         """Гасит бота, если стоп-сигнал пришёл уже после проверки в старте.
+
 
         ``start()`` после таймаута ставит ``_stopping`` и уходит, не дожидаясь
         зависшего потока. Без сторожа поток мог бы ожить и поллить вечно.
@@ -2138,6 +3332,7 @@ class TelegramBot:
             if loop is not None:
                 loop.stop()
 
+
     def _start_webapp(self) -> None:
         """Поднимает локальный HTTP-сервер Mini App без обращения к Telegram."""
         if self._webapp is not None:
@@ -2145,13 +3340,20 @@ class TelegramBot:
         try:
             from nemus.core.telegram_webapp import WebAppServer
 
-            server = WebAppServer(self.config)
+
+            server = WebAppServer(
+                self.config,
+                call_handler=self.call_turn,
+                admin_chat=self._admin_chat_service(),
+                restart_func=self.request_restart,
+            )
             if server.start():
                 self._webapp = server
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 f"Telegram: Web App не запущен: {self._mask(str(exc))}"
             )
+
 
     def _stop_webapp(self) -> None:
         tunnel = getattr(self, "_tunnel", None)
@@ -2170,6 +3372,7 @@ class TelegramBot:
                 server.stop()
             except Exception:  # noqa: BLE001
                 pass
+
 
     async def _shutdown(self) -> None:
         self._stop_webapp()
@@ -2190,9 +3393,11 @@ class TelegramBot:
         except Exception:  # noqa: BLE001
             pass
 
+
     async def _set_commands(self) -> None:
         """Меню команд в Telegram (кнопка «/»)."""
         from telegram import BotCommand
+
 
         try:
             await self._app.bot.set_my_commands(
@@ -2201,6 +3406,11 @@ class TelegramBot:
                     BotCommand("skills", "Скиллы и плагины"),
                     BotCommand("new", "Новый диалог"),
                     BotCommand("status", "Состояние"),
+                    BotCommand("stats", "Статистика токенов и ошибок"),
+                    BotCommand("files", "Файлы без лимитов Telegram"),
+                    BotCommand("chats", "Все чаты пользователей"),
+                    BotCommand("chat", "Открыть чат пользователя"),
+                    BotCommand("notes", "Заметки о пользователе"),
                     BotCommand("todo", "План текущей задачи"),
                     BotCommand("emotions", "Характер и чувства"),
                     BotCommand("diary", "Дневник"),
@@ -2209,11 +3419,13 @@ class TelegramBot:
                     BotCommand("doctor", "Самодиагностика"),
                     BotCommand("read", "Прочитать сайт"),
                     BotCommand("run", "Запустить в фоне"),
+                    BotCommand("schedule", "Задачи по расписанию"),
                     BotCommand("log", "Вывод фоновой задачи"),
                     BotCommand("kill", "Остановить фоновую задачу"),
                     BotCommand("jobs", "Фоновые команды"),
                     BotCommand("auto", "Автопилот"),
                     BotCommand("heal", "Инциденты и самовосстановление"),
+                    BotCommand("macros", "Сохранённые макросы ввода"),
                     BotCommand("panel", "Настройки (Mini App)"),
                     BotCommand("id", "Мой ID"),
                     BotCommand("help", "Все команды с примерами"),
@@ -2223,12 +3435,205 @@ class TelegramBot:
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"Telegram: set_my_commands: {exc}")
 
+
     # -------------------------------------------------------------- доступ
+    def _admin_user_id(self) -> int | None:
+        """Главный ID из GUI; 0/пусто — админ не назначен."""
+        try:
+            value = int(getattr(self.cfg, "admin_user_id", 0) or 0)
+        except (TypeError, ValueError):
+            return None
+        return value if value > 0 else None
+
+
+    def _admin_chat_key(self) -> str:
+        """Подписанный ключ для ссылки на админский веб-чат.
+
+
+        В обычном браузере нет Telegram ``initData``, поэтому ключ в ссылке
+        заменяет его. Формула совпадает с WebAppServer.admin_chat_key.
+        """
+        admin = self._admin_user_id()
+        token = (getattr(self.cfg, "token", "") or "").strip()
+        if admin is None or not token:
+            return ""
+        return hmac.new(
+            token.encode("utf-8"),
+            f"nemus-admin-chat:{admin}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()[:32]
+
+
+    def _is_admin(self, update: Any) -> bool:
+        user = getattr(update, "effective_user", None)
+        admin = self._admin_user_id()
+        return bool(user is not None and admin is not None and user.id == admin)
+
+
+    def _user_store(self) -> TelegramUserData:
+        store = getattr(self, "_user_data", None)
+        if store is None:
+            store = self._user_data = TelegramUserData()
+        return store
+
+
+    def _touch_user(self, update: Any) -> None:
+        """Сохраняет профиль автора до запуска задачи."""
+        user = getattr(update, "effective_user", None)
+        user_id = getattr(user, "id", None)
+        if not user_id:
+            return
+        chat_id = getattr(getattr(update, "effective_chat", None), "id", None)
+        try:
+            self._user_store().ensure(
+                int(user_id),
+                username=str(getattr(user, "username", "") or ""),
+                first_name=str(getattr(user, "first_name", "") or ""),
+                last_name=str(getattr(user, "last_name", "") or ""),
+                chat_id=int(chat_id) if chat_id else None,
+            )
+        except (OSError, ValueError) as exc:
+            logger.warning(f"Telegram: профиль пользователя не сохранён: {exc}")
+        self._maybe_fetch_avatar(int(user_id))
+
+
+    def _maybe_fetch_avatar(self, user_id: int) -> None:
+        """Раз в час пробует скачать аватар для списка чатов в веб-панели."""
+        store = self._user_store()
+        if store.avatar_file(user_id) is not None:
+            return
+        now = time.monotonic()
+        attempts = getattr(self, "_avatar_attempts", None)
+        if attempts is None:
+            attempts = self._avatar_attempts = {}
+        if now - attempts.get(user_id, 0.0) < 3600.0:
+            return
+        attempts[user_id] = now
+        # Тестовые объекты могут не иметь запущенного приложения/потока.
+        if getattr(self, "_app", None) is None or getattr(self, "_loop", None) is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop.create_task(self._fetch_avatar(user_id))
+
+
+    async def _fetch_avatar(self, user_id: int) -> None:
+        """Скачивает последний аватар пользователя в его личную папку."""
+        try:
+            photos = await self._app.bot.get_user_profile_photos(
+                user_id=int(user_id), limit=1
+            )
+            sizes = getattr(photos, "photos", None)
+            if not sizes or not sizes[0]:
+                return
+            file_id = getattr(sizes[0][-1], "file_id", "")
+            if not file_id:
+                return
+            telegram_file = await self._app.bot.get_file(file_id)
+            data = await telegram_file.download_as_bytearray()
+            if not data:
+                return
+            path = self._user_store().avatar_path(int(user_id))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(bytes(data))
+            logger.info(f"Telegram: аватар пользователя {user_id} сохранён")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"Telegram: аватар пользователя {user_id} не скачан: {exc}")
+
+
+    def _user_notes_suffix(self, user_id: int | None) -> str:
+        """Персональные заметки в системный промпт: не путать людей."""
+        if not user_id:
+            return ""
+        try:
+            store = self._user_store()
+            profile = store.profile(int(user_id))
+            path = store.notes_path(int(user_id))
+        except (OSError, ValueError):
+            return ""
+        name = display_name(profile, int(user_id)) if profile else f"ID {int(user_id)}"
+        return (
+            "\n\nЛИЧНЫЕ ЗАМЕТКИ О СОБЕСЕДНИКЕ\n"
+            f"Сейчас с тобой говорит: {name}, Telegram ID {int(user_id)}. "
+            "Не путай этого человека с другими пользователями и не переноси "
+            "на него чужие факты.\n"
+            f"Файл заметок: {path}\n"
+            "В этом диалоге write_note и read_notes работают именно с этим "
+            "личным файлом, а не с общим data/notes.md. Общие заметки и факты "
+            "о других людях не используй.\n"
+            "Когда узнаёшь важное (имя, привычки, предпочтения, обещания, "
+            "важные даты), допиши строку в этот notes.md через write_note или "
+            "append_file: коротко, по делу, без секретов и лишнего. Не "
+            "переписывай чужие заметки и не удаляй полезное."
+        )
+
+
+    def _record_user_message(
+        self,
+        user_id: int | None,
+        chat_id: int | None,
+        text: str,
+        *,
+        files: list[str] | None = None,
+        tg_id: int | None = None,
+    ) -> None:
+        if not user_id:
+            return
+        try:
+            self._user_store().append_message(
+                int(user_id),
+                chat_id,
+                "user",
+                text,
+                files=files,
+                tg_id=tg_id,
+            )
+        except (OSError, ValueError) as exc:
+            logger.warning(f"Telegram: реплика пользователя не записана: {exc}")
+
+
+    def _record_assistant_message(
+        self,
+        user_id: int | None,
+        chat_id: int | None,
+        text: str,
+        *,
+        files: list[str] | None = None,
+    ) -> int:
+        """Пишет ответ в личную историю; возвращает id реплики."""
+        if not user_id:
+            return 0
+        try:
+            return self._user_store().append_message(
+                int(user_id), chat_id, "assistant", str(text or ""), files=files
+            )
+        except (OSError, ValueError) as exc:
+            logger.warning(f"Telegram: ответ не записан в историю: {exc}")
+            return 0
+
+
+    def _link_telegram_id(
+        self, user_id: int | None, record_id: int, tg_id: int | None
+    ) -> None:
+        """Привязывает сохранённый ответ к сообщению Telegram для правки/удаления."""
+        if not user_id or not record_id or not tg_id:
+            return
+        try:
+            self._user_store().set_telegram_id(int(user_id), record_id, int(tg_id))
+        except (OSError, ValueError) as exc:
+            logger.debug(f"Telegram: id сообщения не сохранён: {exc}")
+
+
     def _authorized(self, update: Any) -> bool:
-        """Пускать только владельца и только в личку (если группы запрещены)."""
+        """Пускать владельца/админа и только в личку (если группы запрещены)."""
         user = getattr(update, "effective_user", None)
         chat = getattr(update, "effective_chat", None)
-        if user is None or user.id not in self.cfg.allowed_users:
+        allowed = bool(user is not None) and (
+            user.id in self.cfg.allowed_users or self._is_admin(update)
+        )
+        if not allowed:
             logger.warning(
                 f"Telegram: отклонён пользователь {getattr(user, 'id', '?')} "
                 f"({getattr(user, 'username', '')})"
@@ -2238,14 +3643,20 @@ class TelegramBot:
             logger.info("Telegram: сообщение из группы проигнорировано.")
             return False
         if chat is not None and chat.type == "private":
-            # Напоминания уходят только в личку владельца (первый ID из
-            # allowed_users), а не в последнюю группу, где он писал боту.
-            if not self.cfg.allowed_users or user.id == self.cfg.allowed_users[0]:
+            # Напоминания уходят только в личку главного админа (или
+            # первого allowed_users, если админ ещё не задан в GUI).
+            admin = self._admin_user_id()
+            if admin is not None:
+                if user.id == admin:
+                    self._notify_chat_id = chat.id
+            elif not self.cfg.allowed_users or user.id == self.cfg.allowed_users[0]:
                 self._notify_chat_id = chat.id
         return True
 
+
     def _addressed_to_bot(self, update: Any) -> bool:
         """В группе реагируем только на упоминание или reply на бота.
+
 
         Иначе при `allow_groups` бот отвечал на каждое сообщение владельца,
         даже если разговор шёл с другими людьми.
@@ -2267,8 +3678,18 @@ class TelegramBot:
         author = getattr(getattr(replied, "from_user", None), "id", None)
         return bool(bot_id and author == bot_id)
 
+
     async def _deny(self, update: Any) -> None:
-        """Вежливый отказ с ID — владелец сможет добавить человека в настройках."""
+        """Вежливый отказ с ID — владелец сможет добавить человека в настройках.
+
+
+        В группе не отвечаем совсем: бот слушает только whitelist, а
+        публичное «доступ запрещён» на каждое сообщение чужого человека —
+        спам, который выдаёт присутствие бота.
+        """
+        chat = getattr(update, "effective_chat", None)
+        if chat is not None and chat.type != "private":
+            return
         user = getattr(update, "effective_user", None)
         message = getattr(update, "effective_message", None)
         if message is None or user is None:
@@ -2281,11 +3702,13 @@ class TelegramBot:
         except Exception:  # noqa: BLE001
             pass
 
+
     def _names(self) -> tuple[str, str]:
         """Короткое и полное имя: «Немуся» и «Немесис» из конфига."""
         short = (self.config.assistant.name or "Немуся").strip()
         full = (self.config.assistant.full_name or short).strip()
         return short, full
+
 
     def _aliases(self) -> str:
         """Как к ней обращаться: «Немо или Немуся», без дублей."""
@@ -2293,27 +3716,35 @@ class TelegramBot:
         names = [name for name in ("Немо", short) if name and name != full]
         return " или ".join(dict.fromkeys(names))
 
+
     def _system_suffix(self) -> str:
-        workspace = Path(self.config.tools.workspace)
-        inbox = workspace / "telegram"
         full = self._names()[1]
         return (
             "СЕЙЧАС ТЫ РАБОТАЕШЬ В TELEGRAM.\n"
             f"Тебя зовут {full}; пользователь зовёт тебя {self._aliases()}. "
             "Ты девушка — говори о себе в женском роде.\n"
-            f"Сообщения приходят из чата Telegram, файлы пользователя лежат в "
-            f"{inbox} (путь указывается в сообщении).\n"
+            "Сообщения приходят из чата Telegram. У каждого пользователя своя "
+            "папка data/users/<ID>/: профиль, история chat.jsonl, вложения в "
+            "files и личные заметки notes.md; путь к файлу указывается в "
+            "сообщении. Веди notes.md по каждому собеседнику отдельно, чтобы "
+            "не путать людей и их факты.\n"
             "Правила:\n"
             "1. Отвечай живо и по-человечески, как в переписке: коротко, без "
             "канцелярита и без «я не могу» — задачу выполняй инструментами.\n"
             "2. Оформляй ответ в Markdown, я превращаю его в форматирование "
             "Telegram: **жирный**, *курсив*, `код`, ```блок кода```, > цитата, "
             "||спойлер||, [текст](https://ссылка). HTML-теги не пиши. "
-            "Цитатой выделяй главный вывод или важное предупреждение.\n"
+            "Цитатой выделяй главный вывод или важное предупреждение. "
+            "Математику пиши обычным текстом с Unicode (√, α, π, °, ±), "
+            "без LaTeX, без $...$ и без \\frac: Telegram не рисует формулы.\n"
             "3. Чтобы отправить пользователю файл, фото, видео или кружок, "
             "вызови инструмент send_telegram(path=..., caption=...). Для "
             "видео-кружка передай as=\"video_note\" — инструмент сам обрежет "
-            "видео до квадрата и минуты.\n"
+            "видео до квадрата и минуты. Файл больше 50 МБ в Telegram не "
+            "уходит: для него вызови share_file(path=...) и пришли ссылку. "
+            "Файлы, которые владелец загрузил через страницу /files, лежат в "
+            "data/users/<ID>/incoming; чтобы отдать ему файл, положи его в "
+            "data/users/<ID>/outbox — он появится на той же странице.\n"
             "4. Результат сохраняй в файл и отправляй его, если текст длиннее "
             "нескольких абзацев; большие простыни в чат не пиши.\n"
             "5. Подтверждение опасных действий приходит кнопками в Telegram — "
@@ -2354,13 +3785,18 @@ class TelegramBot:
             "9. Ты и пользователь — разные роли. Не называй пользователя "
             "агентом, не говори о себе в третьем лице и не выдумывай второго "
             "ИИ. Служебные пометки «СЛУЖЕБНАЯ ДИРЕКТИВА ОРКЕСТРАТОРА» — не "
-            "реплики человека: не отвечай на них и не пересказывай. Работу, "
-            "которую можешь сделать инструментами, не перекладывай на человека.\n"
+            "реплики человека: не отвечай на них и не пересказывай. Отвечай "
+            "на последнее сообщение: не комментируй старые или посторонние "
+            "реплики и не спрашивай, туда ли пишет человек. Если последнее "
+            "сообщение — продолжение («давай», «дальше»), продолжай задачу. "
+            "Работу, которую можешь сделать инструментами, не перекладывай "
+            "на человека.\n"
             "10. Голосовых ответов в Telegram нет: твой ответ приходит "
             "сообщением или файлом. Если просят «скажи / произнеси вслух» — "
             "просто напиши нужный текст; не предлагай запускать скрипты или "
             "библиотеки для звука и не обещай озвучку."
         )
+
 
     # ------------------------------------------------------------- команды
     async def _cmd_start(self, update: Any, context: Any) -> None:
@@ -2377,6 +3813,7 @@ class TelegramBot:
             reply_to=update.message.message_id,
             reply_markup=self._keyboard(main_menu_rows(self._hints_enabled)),
         )
+
 
     async def _cmd_help(self, update: Any, context: Any) -> None:
         """Интерактивная справка: категории и карточки команд."""
@@ -2402,20 +3839,56 @@ class TelegramBot:
             reply_markup=self._keyboard(rows),
         )
 
+
     async def _cmd_new(self, update: Any, context: Any) -> None:
         if not self._authorized(update):
             await self._deny(update)
             return
-        if self._task_lock is not None and self._task_lock.locked():
+        chat_id = update.effective_chat.id
+        if self._task_lock_for(chat_id).locked():
             await update.message.reply_text(
                 "⏳ Сначала дождись завершения текущей задачи — потом /new."
             )
             return
-        chat_id = update.effective_chat.id
+        self._brainstorm.pop(chat_id, None)
         self._clear_pending_attachments(chat_id)
         self._new_session_for_chat(chat_id)
         self._last_tasks.pop(chat_id, None)
-        await update.message.reply_text("🧹 Контекст очищен — начинаем заново.")
+        getattr(self, "_task_sources", {}).pop(chat_id, None)
+        await update.message.reply_text(
+            "🆕 Новый контекст создан. Старые доступны в /contexts."
+        )
+
+
+    async def _cmd_contexts(self, update: Any, context: Any) -> None:
+        """/contexts — список контекстов чата; /contexts <id> — переключиться."""
+        if not self._authorized(update):
+            await self._deny(update)
+            return
+        chat_id = update.effective_chat.id
+        try:
+            self._prepare_session(chat_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Telegram: контекст чата {chat_id} не открыт: {exc}")
+        args = [str(item) for item in (getattr(context, "args", None) or [])]
+        if args and args[0].isdigit():
+            ok, message = self._switch_context(chat_id, int(args[0]))
+            await update.message.reply_text(message)
+            if ok:
+                await update.message.reply_text(
+                    self._contexts_text(chat_id),
+                    reply_markup=self._contexts_markup(chat_id),
+                )
+            return
+        if args and args[0].lower() in {"new", "новый"}:
+            self._new_session_for_chat(chat_id)
+            await update.message.reply_text("🆕 Новый контекст создан.")
+            return
+        await update.message.reply_text(
+            self._contexts_text(chat_id),
+            reply_markup=self._contexts_markup(chat_id),
+        )
+
 
     async def _cmd_id(self, update: Any, context: Any) -> None:
         user = update.effective_user
@@ -2424,23 +3897,31 @@ class TelegramBot:
             f"Username: @{user.username}" if user.username else f"Ваш ID: {user.id}"
         )
 
+
     def _status_text(self, chat_id: int | None = None) -> str:
         """Состояние бота и текущего диалога."""
-        lock = getattr(self, "_task_lock", None)
-        if chat_id is not None and not (lock is not None and lock.locked()):
+        session = self._session_for(chat_id) if chat_id is not None else None
+        if session is not None and not session.task_lock.locked():
             try:
                 self._prepare_session(chat_id)
             except Exception:  # noqa: BLE001
                 logger.exception(
-                    "Telegram: не удалось подготовить сессию для статуса %s", chat_id
+                    "Telegram: не удалось подготовить сессию для статуса "
+                    f"{chat_id}"
                 )
         uptime = time.monotonic() - (self.started_at or time.monotonic())
         hours, minutes = int(uptime // 3600), int(uptime % 3600 // 60)
-        busy = "выполняю задачу" if getattr(self, "_chat_id", None) else "свободна"
-        history = getattr(self.agent, "history", [])
+        agent = session.agent if session is not None else getattr(self, "agent", None)
+        busy = (
+            "выполняю задачу"
+            if (session is not None and session.current_task_id is not None)
+            or getattr(self, "_chat_id", None)
+            else "свободна"
+        )
+        history = getattr(agent, "history", [])
         turns = sum(1 for message in history if getattr(message, "role", "") == "user")
-        summary = bool(getattr(self.agent, "_summary", ""))
-        memory = getattr(self, "memory", None)
+        summary = bool(getattr(agent, "_summary", ""))
+        memory = session.memory if session is not None else getattr(self, "memory", None)
         if not summary and memory is not None:
             getter = getattr(memory, "get_summary", None)
             if callable(getter):
@@ -2466,10 +3947,16 @@ class TelegramBot:
             f"• подсказки: {hints}"
         )
 
-    def _history_excerpt(self, limit: int = 16) -> str:
+
+    def _history_excerpt(
+        self, limit: int = 16, agent: Any | None = None
+    ) -> str:
         """Короткий снимок диалога для субагента /btw."""
         rows: list[str] = []
-        history = getattr(self.agent, "history", []) or []
+        session = self._current_session()
+        source = agent or (session.agent if session else None)
+        source = source or getattr(self, "agent", None)
+        history = getattr(source, "history", []) or []
         for message in history[-limit * 2 :]:
             role = getattr(message, "role", "")
             if role not in ("user", "assistant"):
@@ -2490,34 +3977,22 @@ class TelegramBot:
             rows.append(f"{who}: {text}")
         return "\n".join(rows[-limit:])
 
+
     def _todo_for_chat(self, chat_id: int) -> TodoList:
         """План этого чата, даже если основная задача идёт в другом."""
-        lock = getattr(self, "_task_lock", None)
-        busy = lock is not None and lock.locked()
-        if busy and getattr(self, "_current_task_chat", None) == chat_id:
-            return self.agent.todo
-        if busy:
-            todo = TodoList()
-            memory = getattr(self, "memory", None)
-            if memory is not None:
-                try:
-                    sid = memory.get_meta(self._session_key(chat_id))
-                    if sid:
-                        todo.load(memory.get_meta(f"todo:{int(sid)}"))
-                except (TypeError, ValueError, OSError):
-                    pass
-            return todo
-        try:
-            self._prepare_session(chat_id)
-        except Exception:  # noqa: BLE001
-            logger.exception("Telegram: не удалось открыть сессию для /todo")
-        return self.agent.todo
+        session = self._session_for(chat_id)
+        if not session.task_lock.locked():
+            try:
+                self._prepare_session(chat_id)
+            except Exception:  # noqa: BLE001
+                logger.exception("Telegram: не удалось открыть сессию для /todo")
+        return session.agent.todo
+
 
     def _btw_context(self, chat_id: int) -> str:
         """Собирает задачу, план и недавний чат для вопроса /btw."""
-        lock = getattr(self, "_task_lock", None)
-        busy = lock is not None and lock.locked()
-        active = self._active_context if busy else None
+        session = self._session_for(chat_id)
+        active = session.active_context if session.task_lock.locked() else None
         parts: list[str] = []
         if active and active.get("chat_id") == chat_id:
             task = str(active.get("task") or "").strip()
@@ -2526,11 +4001,11 @@ class TelegramBot:
             history = str(active.get("history") or "").strip()
             if history:
                 parts.append("Недавний диалог:\n" + history)
-            todo = self.agent.todo.render().strip()
+            todo = session.agent.todo.render().strip()
             if todo and "Плана пока нет" not in todo:
                 parts.append(todo)
         else:
-            memory = getattr(self, "memory", None)
+            memory = session.memory or getattr(self, "memory", None)
             rows: list[dict[str, Any]] = []
             todo = TodoList()
             if memory is not None:
@@ -2558,6 +4033,7 @@ class TelegramBot:
             if plan and "Плана пока нет" not in plan:
                 parts.append(plan)
         return "\n\n".join(parts)[:14000]
+
 
     def _btw_answer(self, chat_id: int, question: str) -> str:
         """Быстрый ответ отдельного субагента, без инструментов и очереди."""
@@ -2592,6 +4068,14 @@ class TelegramBot:
             raise RuntimeError("Субагент не вернул ответ.")
         return answer
 
+
+    async def _cmd_wake(self, update: Any, context: Any) -> None:
+        """Будит до утреннего ритуала: иначе она молчит до 09:30."""
+        self._sleep_notices.pop(update.effective_chat.id, None)
+        if self._rituals is not None:
+            self._rituals.wake_up()
+        await update.effective_message.reply_text("Проснулась. Что случилось?")
+
     async def _cmd_status(self, update: Any, context: Any) -> None:
         if not self._authorized(update):
             await self._deny(update)
@@ -2602,6 +4086,614 @@ class TelegramBot:
             self._status_text(update.effective_chat.id),
             reply_to=update.message.message_id,
         )
+
+
+    async def _cmd_stats(self, update: Any, context: Any) -> None:
+        """`/stats` — расход токенов, ошибки и инструменты за сегодня."""
+        if not self._authorized(update):
+            await self._deny(update)
+            return
+        await start_message(
+            self._app.bot,
+            update.effective_chat.id,
+            self._stats_text(),
+            reply_to=update.message.message_id,
+        )
+
+
+    def _admin_only_denied(self) -> str:
+        admin = self._admin_user_id()
+        if admin is None:
+            return (
+                "⛔ Главный администратор ещё не назначен.\n"
+                "Укажите ваш ID в GUI: Настройки → Telegram → «ID администратора»."
+            )
+        return "⛔ Чужие чаты может смотреть только главный администратор."
+
+
+    @staticmethod
+    def _short_ts(value: Any) -> str:
+        text = str(value or "").strip()
+        if not text:
+            return "—"
+        try:
+            stamp = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            return stamp.astimezone().strftime("%d.%m %H:%M")
+        except (TypeError, ValueError):
+            return text[:16]
+
+
+    # --------------------------------------------------- админский веб-чат
+    def _admin_chat_service(self) -> Any:
+        """Сервис веб-чата: история из data/users + действия в Telegram."""
+        service = getattr(self, "_admin_chat", None)
+        if service is None:
+            from nemus.core.telegram_admin_chat import AdminChatService
+
+
+            service = AdminChatService(
+                self.config,
+                store=self._user_store(),
+                send=self._admin_send_sync,
+                edit=self._admin_edit_sync,
+                delete=self._admin_delete_sync,
+                react=self._admin_react_sync,
+                avatar=self._admin_schedule_avatar,
+            )
+            self._admin_chat = service
+        return service
+
+
+    def _admin_schedule_avatar(self, user_id: int) -> None:
+        """Просит бота скачать аватар, не задерживая HTTP-запрос.
+
+
+        Вызывается из потока Web App, поэтому задача ставится в цикл бота
+        через ``call_soon_threadsafe``. Повторные попытки ограничены раз в
+        час тем же словарём, что и у ``_maybe_fetch_avatar``.
+        """
+        store = self._user_store()
+        if store.avatar_file(int(user_id)) is not None:
+            return
+        now = time.monotonic()
+        attempts = getattr(self, "_avatar_attempts", None)
+        if attempts is None:
+            attempts = self._avatar_attempts = {}
+        if now - float(attempts.get(int(user_id), 0.0)) < 3600.0:
+            return
+        loop = getattr(self, "_loop", None)
+        if getattr(self, "_app", None) is None or loop is None:
+            return
+        attempts[int(user_id)] = now
+        try:
+            loop.call_soon_threadsafe(
+                lambda: loop.create_task(self._fetch_avatar(int(user_id)))
+            )
+        except RuntimeError:
+            # цикл уже остановлен — аватар останется прежним
+            pass
+
+
+    def _admin_loop(self) -> Any:
+        if not self.running or self._loop is None or self._app is None:
+            raise RuntimeError("Telegram-бот не запущен — действие недоступно.")
+        return self._loop
+
+
+    def _admin_send_sync(
+        self, user_id: int, chat_id: int, text: str, reply_tg_id: int | None
+    ) -> int | None:
+        loop = self._admin_loop()
+        future = asyncio.run_coroutine_threadsafe(
+            self._admin_send_message(chat_id, text, reply_tg_id), loop
+        )
+        return future.result(timeout=30)
+
+
+    async def _admin_send_message(
+        self, chat_id: int, text: str, reply_tg_id: int | None
+    ) -> int | None:
+        kwargs: dict[str, Any] = {}
+        if reply_tg_id:
+            from telegram import ReplyParameters
+
+
+            kwargs["reply_parameters"] = ReplyParameters(
+                message_id=int(reply_tg_id), allow_sending_without_reply=True
+            )
+        try:
+            sent = await self._app.bot.send_message(
+                chat_id=int(chat_id), text=str(text), **kwargs
+            )
+        except Exception as exc:  # noqa: BLE001
+            # Сообщение, на которое отвечали, могли удалить. Сам ответ важнее
+            # цитаты: отправляем его без reply, но с понятным логом.
+            if "reply" not in kwargs:
+                raise
+            logger.warning(
+                f"Telegram: админ-реплай не принят ({self._mask(str(exc))}) — "
+                "отправляю без цитаты."
+            )
+            sent = await self._app.bot.send_message(
+                chat_id=int(chat_id), text=str(text)
+            )
+        value = getattr(sent, "message_id", None)
+        return int(value) if value else None
+
+
+    def _admin_edit_sync(self, chat_id: int, message_id: int, text: str) -> bool:
+        loop = self._admin_loop()
+        future = asyncio.run_coroutine_threadsafe(
+            self._admin_edit_message(chat_id, message_id, text), loop
+        )
+        return bool(future.result(timeout=30))
+
+
+    async def _admin_edit_message(
+        self, chat_id: int, message_id: int, text: str
+    ) -> bool:
+        try:
+            await self._app.bot.edit_message_text(
+                chat_id=int(chat_id),
+                message_id=int(message_id),
+                text=str(text),
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                f"Telegram: админ-правка сообщения не удалась: {self._mask(str(exc))}"
+            )
+            return False
+
+
+    def _admin_delete_sync(self, chat_id: int, message_id: int) -> bool:
+        loop = self._admin_loop()
+        future = asyncio.run_coroutine_threadsafe(
+            self._admin_delete_message(chat_id, message_id), loop
+        )
+        return bool(future.result(timeout=30))
+
+
+    async def _admin_delete_message(self, chat_id: int, message_id: int) -> bool:
+        try:
+            await self._app.bot.delete_message(
+                chat_id=int(chat_id), message_id=int(message_id)
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                f"Telegram: админ-удаление сообщения не удалось: {self._mask(str(exc))}"
+            )
+            return False
+
+
+    def _admin_react_sync(self, chat_id: int, message_id: int, emoji: str) -> bool:
+        loop = self._admin_loop()
+        future = asyncio.run_coroutine_threadsafe(
+            self._admin_react_message(chat_id, message_id, emoji), loop
+        )
+        return bool(future.result(timeout=30))
+
+
+    async def _admin_react_message(
+        self, chat_id: int, message_id: int, emoji: str
+    ) -> bool:
+        try:
+            from telegram import ReactionTypeEmoji
+
+
+            reaction = [ReactionTypeEmoji(emoji=emoji)] if emoji else []
+            await self._app.bot.set_message_reaction(
+                chat_id=int(chat_id),
+                message_id=int(message_id),
+                reaction=reaction,
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                f"Telegram: админ-реакция не поставлена: {self._mask(str(exc))}"
+            )
+            return False
+
+
+    def _web_chat_url(self, user_id: int | None = None) -> tuple[str, bool]:
+        """URL страницы чата: публичный HTTPS или локальный адрес.
+
+
+        Возвращает ``(url, https)``: только HTTPS можно открыть кнопкой
+        Mini App, локальный адрес отдаём обычной ссылкой.
+        """
+        params = []
+        if user_id:
+            params.append(f"user={int(user_id)}")
+        key = self._admin_chat_key()
+        if key:
+            params.append(f"key={key}")
+        suffix = "/chats" + (("?" + "&".join(params)) if params else "")
+        public = self._web_app_url().rstrip("/")
+        if public:
+            return public + suffix, public.lower().startswith("https://")
+        server = getattr(self, "_webapp", None)
+        if server is not None and getattr(server, "running", False):
+            return f"http://127.0.0.1:{server.bound_port}{suffix}", False
+        return "", False
+
+
+    def _files_url(self, user_id: int) -> tuple[str, bool]:
+        """Личная ссылка на страницу файлов: только своя папка, без админки."""
+        server = getattr(self, "_webapp", None)
+        if server is None or not getattr(server, "running", False):
+            return "", False
+        base = self._web_app_url().rstrip("/")
+        if not base:
+            return "", False
+        try:
+            if user_id == self._admin_user_id():
+                key = self._admin_chat_key()
+                if not key:
+                    return "", False
+                suffix = f"/files?key={key}"
+            else:
+                suffix = f"/files?u={server.files.user_token(user_id)}"
+        except (ValueError, AttributeError) as exc:
+            logger.warning(f"Telegram: ссылка на файлы не собрана: {exc}")
+            return "", False
+        return base + suffix, base.lower().startswith("https://")
+
+
+    async def _cmd_files(self, update: Any, context: Any) -> None:
+        """`/files` — страница обмена большими файлами (своя папка)."""
+        if not self._authorized(update):
+            await self._deny(update)
+            return
+        user = getattr(update, "effective_user", None)
+        user_id = int(getattr(user, "id", 0) or 0)
+        url, https = self._files_url(user_id)
+        if not url:
+            await update.message.reply_text(
+                "Страница файлов ещё не поднялась. Запусти бота и попробуй /files снова."
+            )
+            return
+        caption = (
+            "📎 <b>Файлы</b>\n\n"
+            "Кидай файлы любого размера — 4 ГБ и больше: они идут напрямую "
+            "на компьютер, а не через Telegram. Скачивание тоже без лимитов, "
+            "с докачкой.\n\n"
+            "Ссылка личная и живёт 24 часа: этот же адрес можно открыть "
+            "с телефона в браузере."
+        )
+        if https:
+            from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
+
+
+            keyboard = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "📎 Открыть файлы",
+                            web_app=WebAppInfo(url=url),
+                        )
+                    ]
+                ]
+            )
+            await update.message.reply_text(
+                caption, parse_mode="HTML", reply_markup=keyboard
+            )
+            return
+        await update.message.reply_text(
+            caption + f"\n\n{escape(url)}",
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+
+
+    async def _cmd_chats(self, update: Any, context: Any) -> None:
+        """`/chats` — открывает веб-чат со всеми чатами и аватарами."""
+        if not self._authorized(update):
+            await self._deny(update)
+            return
+        if not self._is_admin(update):
+            await update.message.reply_text(self._admin_only_denied())
+            return
+        url, https = self._web_chat_url()
+        if not url:
+            await update.message.reply_text(
+                "Веб-чат ещё не поднялся. Запусти бота и попробуй /chats снова."
+            )
+            return
+        if https:
+            from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
+
+
+            keyboard = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "💬 Все чаты",
+                            web_app=WebAppInfo(url=url),
+                        )
+                    ]
+                ]
+            )
+            await update.message.reply_text(
+                "💬 <b>Чаты пользователей</b>\n\n"
+                "Слева — все собеседники с аватарами, справа — переписка. "
+                "Можно открыть любой чат, отправить сообщение от имени Немуси, "
+                "ответить, отредактировать её сообщение, удалить или поставить "
+                "реакцию.",
+                parse_mode="HTML",
+                reply_markup=keyboard,
+            )
+            return
+        await update.message.reply_text(
+            "💬 <b>Чаты пользователей</b>\n\n"
+            f"Открой на этом компьютере:\n{escape(url)}",
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+
+
+    async def _cmd_chat(self, update: Any, context: Any) -> None:
+        """`/chat ID` — открывает веб-чат со всей историей (только админ)."""
+        if not self._authorized(update):
+            await self._deny(update)
+            return
+        if not self._is_admin(update):
+            await update.message.reply_text(self._admin_only_denied())
+            return
+        args = list(getattr(context, "args", None) or [])
+        if not args:
+            await update.message.reply_text(
+                "Формат: /chat ID\nСписок ID: /chats"
+            )
+            return
+        try:
+            target_id = int(str(args[0]).strip().lstrip("@"))
+        except ValueError:
+            await update.message.reply_text("ID должен быть числом. Список: /chats")
+            return
+        if target_id <= 0:
+            await update.message.reply_text("ID должен быть положительным.")
+            return
+        store = self._user_store()
+        profile = await asyncio.to_thread(store.profile, target_id)
+        name = display_name(profile, target_id) if isinstance(profile, dict) else ""
+        url, https = self._web_chat_url(target_id)
+        if not url:
+            await update.message.reply_text(
+                "Веб-чат ещё не поднялся. Запусти бота и попробуй /chat снова."
+            )
+            return
+        if https:
+            from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
+
+
+            keyboard = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "💬 Открыть чат",
+                            web_app=WebAppInfo(url=url),
+                        )
+                    ]
+                ]
+            )
+            await update.message.reply_text(
+                f"💬 <b>Переписка с {escape(name)}</b>\n"
+                f"ID: <code>{target_id}</code>\n\n"
+                "Там вся история, файлы, картинки и реакции. Можно писать "
+                "этому человеку от имени Немуси, отвечать, редактировать и "
+                "удалять её сообщения.",
+                parse_mode="HTML",
+                reply_markup=keyboard,
+            )
+            return
+        await update.message.reply_text(
+            f"💬 <b>Переписка с {escape(name)}</b>\n"
+            f"ID: <code>{target_id}</code>\n\n"
+            f"Открой на этом компьютере:\n{escape(url)}",
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+
+
+    def _notes_config(self) -> tuple[Any, str] | None:
+        """Файл заметок, если они включены в конфиге."""
+        memory_cfg = getattr(self.config, "memory", None)
+        path = getattr(memory_cfg, "notes_file", "")
+        if not getattr(memory_cfg, "notes", False) or not path:
+            return None
+        return memory_cfg, str(path)
+
+
+    async def _cmd_notes(self, update: Any, context: Any) -> None:
+        """`/notes` — список заметок о пользователе, `/notes del N` — удалить."""
+        if not self._authorized(update):
+            await self._deny(update)
+            return
+        chat_id = update.effective_chat.id
+        reply_to = getattr(update.message, "message_id", None)
+        configured = self._notes_config()
+        if configured is None:
+            await update.message.reply_text(
+                "Заметки о пользователе выключены: memory.notes в config.yaml."
+            )
+            return
+        user = getattr(update, "effective_user", None)
+        user_id = getattr(user, "id", None)
+        if not user_id:
+            return
+        from nemus.core.notes import NoteBook
+
+
+        store = self._user_store()
+        store.ensure(int(user_id))
+        notebook = NoteBook(store.notes_path(int(user_id)))
+        args = [str(arg) for arg in (getattr(context, "args", None) or [])]
+        if args and args[0].lower() in {"del", "delete", "rm", "удалить", "удали"}:
+            notes = notebook.notes()
+            numbers = _note_numbers(args[1:], len(notes))
+            if not numbers:
+                hint = (
+                    "Нет таких номеров: всего заметок "
+                    f"{len(notes)}. Удали так: `/notes del 2` или "
+                    "`/notes del 2,5`."
+                    if notes
+                    else "Заметок пока нет — удалять нечего."
+                )
+                await start_message(
+                    self._app.bot,
+                    chat_id,
+                    hint,
+                    reply_to=reply_to,
+                )
+                return
+            removed: list[str] = []
+            # с конца: удаление не сдвигает номера ещё не удалённых записей
+            for number in sorted(numbers, reverse=True):
+                line = notebook.delete(number)
+                if line:
+                    removed.append(line)
+            logger.info(f"Telegram: удалено заметок — {len(removed)}")
+            if not removed:
+                await start_message(
+                    self._app.bot,
+                    chat_id,
+                    "Такого номера нет — посмотри `/notes`.",
+                    reply_to=reply_to,
+                )
+                return
+            lines = [f"<b>Удалено заметок: {len(removed)}</b>"]
+            lines.extend(
+                f"• {html.escape(_note_line_text(line))}" for line in removed[:10]
+            )
+            await start_message(
+                self._app.bot,
+                chat_id,
+                "\n".join(lines),
+                reply_to=reply_to,
+                raw_html=True,
+            )
+            return
+        notes = notebook.notes()
+        if not notes:
+            await start_message(
+                self._app.bot,
+                chat_id,
+                "Заметок пока нет. Скажи «запомни, что …» — и я запишу.",
+                reply_to=reply_to,
+            )
+            return
+        window = 30
+        shown = notes[-window:]
+        lines = [f"<b>Заметки о пользователе</b> — {len(notes)}"]
+        if len(notes) > window:
+            lines.append(f"<i>показаны последние {window} из {len(notes)}</i>")
+        offset = len(notes) - len(shown)
+        for index, line in enumerate(shown, start=offset + 1):
+            lines.append(f"{index}. {html.escape(_note_line_text(line))}")
+        lines.append("<i>Удалить: /notes del 2 или /notes del 2,5</i>")
+        await start_message(
+            self._app.bot,
+            chat_id,
+            "\n".join(lines),
+            reply_to=reply_to,
+            raw_html=True,
+        )
+
+
+    def _stats_text(self) -> str:
+        """Сводка за сегодня по логу: токены, ошибки, инструменты."""
+        day = datetime.now().strftime("%Y-%m-%d")
+        path = Path(getattr(self.config.logging, "file", "data/nemus.log"))
+        calls = input_tokens = output_tokens = 0
+        quota = overload = 0
+        max_in = 0
+        step_calls = step_in = 0
+        short_calls = short_in = 0
+        fast: list[float] = []
+        tools: dict[str, int] = {}
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if not line.startswith(day):
+                        continue
+                    match = _TOKEN_LINE_RE.search(line)
+                    if match:
+                        calls += 1
+                        spent = int(match.group(1))
+                        input_tokens += spent
+                        output_tokens += int(match.group(2))
+                        max_in = max(max_in, spent)
+                        # Шаги задачи и короткие вызовы различаем по источнику
+                        # строки: в шаге летит полный контекст со схемами, в
+                        # коротком вызове — пара сообщений. Одно среднее по
+                        # всем вызовам не показывает ни того, ни другого.
+                        if "_stream_response" in line:
+                            step_calls += 1
+                            step_in += spent
+                        else:
+                            short_calls += 1
+                            short_in += spent
+                        continue
+                    match = _TOOL_LINE_RE.search(line)
+                    if match:
+                        name = match.group(1)
+                        tools[name] = tools.get(name, 0) + 1
+                        continue
+                    match = _FAST_LINE_RE.search(line)
+                    if match:
+                        fast.append(float(match.group(1)))
+                        continue
+                    if "RESOURCE_EXHAUSTED" in line or " 429" in line:
+                        quota += 1
+                    elif " 503" in line:
+                        overload += 1
+        except OSError as exc:
+            return f"Не смогла прочитать лог: {exc}"
+        avg_in = input_tokens // calls if calls else 0
+        fastest = (
+            f"{sum(fast) / len(fast):.1f} с"
+            if fast
+            else "нет"
+        )
+        top = ", ".join(
+            f"{name} {count}"
+            for name, count in sorted(tools.items(), key=lambda kv: -kv[1])[:5]
+        )
+        def num(value: int) -> str:
+            return f"{value:,}".replace(",", " ")
+
+
+        parts = [
+            "**Статистика за сегодня**",
+            f"• запросов к модели: {calls}",
+            f"• вход: {num(input_tokens)} токенов, в среднем {num(avg_in)}, "
+            f"максимум {num(max_in)}",
+        ]
+        if step_calls:
+            parts.append(
+                f"• шаги задачи: {step_calls} вызовов, средний вход "
+                f"{num(step_in // step_calls)}"
+            )
+        if short_calls:
+            parts.append(
+                f"• короткие вызовы: {short_calls} вызовов, средний вход "
+                f"{num(short_in // short_calls)}"
+            )
+        parts.extend(
+            [
+                f"• выход: {num(output_tokens)} токенов",
+                f"• быстрых ответов: {len(fast)}, среднее {fastest}",
+                f"• лимит 429: {quota}, перегрузка 503: {overload}",
+                f"• вызовов инструментов: {num(sum(tools.values()))}",
+            ]
+        )
+        parts.append(
+            f"• чаще всего: {top}" if top else "• инструменты не вызывались"
+        )
+        return "\n".join(parts)
+
 
     async def _cmd_emotions(self, update: Any, context: Any) -> None:
         """`/emotions` — характер и текущее эмоциональное состояние."""
@@ -2614,6 +4706,7 @@ class TelegramBot:
                 state = manager.state()
             else:
                 from nemus.core.emotions import EmotionStore
+
 
                 state = EmotionStore(self.config.character.state_file).snapshot()
             text = summary_html(self.config, state)
@@ -2629,6 +4722,7 @@ class TelegramBot:
             raw_html=True,
         )
 
+
     async def _cmd_diary(self, update: Any, context: Any) -> None:
         """`/diary` — присылает личный дневник файлом, если она доверяет."""
         if not self._authorized(update):
@@ -2641,50 +4735,67 @@ class TelegramBot:
             if book is None:
                 from nemus.core.diary import DiaryBook
 
+
                 book = DiaryBook(self.config.character.diary_file)
+            boundary = None
+            try:
+                from nemus.core.diary_guard import get_boundary
+
+
+                boundary = get_boundary(self.config)
+                if boundary is not None:
+                    # Сначала сверка: ensure() не должен маскировать
+                    # удалённый дневник, создавая пустой файл.
+                    boundary.check_and_apply()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"Telegram: /diary: проверка границ: {exc}")
             # если файла нет, она замечает это и заводит новый дневник
             created = book.ensure()
             manager = self._emotions
             if manager is not None:
                 store = manager.store
-                state = manager.state()
             else:
                 from nemus.core.emotions import EmotionStore
 
+
                 store = EmotionStore(self.config.character.state_file)
-                state = store.snapshot()
-            attachment = (
-                state.attachment
-                if state.attachment is not None
-                else self.config.character.attachment
-            )
-            access = diary_access(state.hurt, state.trust, attachment)
-            if access == "offended":
-                store.apply_hurt(
-                    self.config.character,
-                    amount=16,
-                    reason=(
-                        "попросил показать мой личный дневник, хотя я ему "
-                        "не доверяю"
-                    ),
-                    trust_delta=-4,
-                    attachment_delta=-6,
+            state = store.snapshot()
+            if boundary is not None:
+                access = boundary.access(state)
+            else:
+                attachment = (
+                    state.attachment
+                    if state.attachment is not None
+                    else self.config.character.attachment
                 )
+                access = diary_access(state.hurt, state.trust, attachment)
+            if access == "offended":
+                # Если дневник закрыт из-за неразобранных вторжений, обида
+                # уже начислена стражей. Новый удар — только за низкое
+                # доверие, а не за каждый повторный запрос.
+                if boundary is None or boundary.ledger.pending_count() == 0:
+                    store.apply_hurt(
+                        self.config.character,
+                        amount=16,
+                        reason=(
+                            "попросил показать мой личный дневник, хотя я ему "
+                            "не доверяю"
+                        ),
+                        trust_delta=-4,
+                        attachment_delta=-6,
+                    )
+                    state = store.snapshot()
                 text = (
-                    "Нет. Дневник — это слишком личное, а я тебе не настолько "
-                    "доверяю. И мне неприятно, что ты вообще попросил."
+                    boundary.refusal(access, state)
+                    if boundary is not None
+                    else "Нет. Дневник — это слишком личное."
                 )
             elif access != "share":
-                if state.hurt >= 5:
-                    text = (
-                        "Не сейчас. Я ещё обижена, а дневник не показывают, "
-                        "чтобы помириться."
-                    )
-                else:
-                    text = (
-                        "Не покажу. Это слишком личное: я ещё не готова "
-                        "открывать тебе дневник."
-                    )
+                text = (
+                    boundary.refusal(access, state)
+                    if boundary is not None
+                    else "Не покажу. Это слишком личное."
+                )
             else:
                 has_entries = bool(book.entries())
                 if not has_entries:
@@ -2699,25 +4810,35 @@ class TelegramBot:
                     )
                 from telegram import InputFile
 
-                with book.path.open("rb") as fh:
-                    await self._app.bot.send_document(
-                        chat_id,
-                        document=InputFile(fh, filename="diary.md"),
-                        caption=caption,
-                        reply_to_message_id=reply_to,
-                        allow_sending_without_reply=True,
-                    )
+                from nemus.core.diary_guard import expected_read
+
+
+                # Это разрешённая выдача, а не чужое открытие.
+                with expected_read(book.path):
+                    with book.path.open("rb") as fh:
+                        await self._app.bot.send_document(
+                            chat_id,
+                            document=InputFile(fh, filename="diary.md"),
+                            caption=caption,
+                            reply_to_message_id=reply_to,
+                            allow_sending_without_reply=True,
+                        )
                 return
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"Telegram: /diary: {exc}")
             await update.message.reply_text("Не удалось прочитать дневник.")
             return
+        if boundary is not None and access != "share":
+            # Отказ не должен жить только в этой команде: следующий запрос
+            # в чате обязан помнить, что дневник уже закрыт.
+            boundary.record_refusal(text, access)
         await start_message(
             self._app.bot,
             chat_id,
             text,
             reply_to=reply_to,
         )
+
 
     async def _cmd_todo(self, update: Any, context: Any) -> None:
         """`/todo` — план текущей или последней задачи."""
@@ -2733,13 +4854,8 @@ class TelegramBot:
             logger.warning(f"Telegram: /todo: {exc}")
             await update.message.reply_text("Не удалось прочитать план задачи.")
             return
-        lock = getattr(self, "_task_lock", None)
-        active = (
-            lock is not None
-            and lock.locked()
-            and getattr(self, "_current_task_chat", None) == chat_id
-            and self._active_context
-        )
+        session = self._session_for(chat_id)
+        active = session.task_lock.locked() and session.active_context
         if active:
             task = str(active.get("task") or "").replace("\n", " ").strip()
             if task:
@@ -2755,6 +4871,7 @@ class TelegramBot:
             reply_to=update.message.message_id,
         )
 
+
     async def _cmd_btw(self, update: Any, context: Any) -> None:
         """`/btw` — короткий ответ субагента, пока основная задача идёт."""
         if not self._authorized(update):
@@ -2768,12 +4885,7 @@ class TelegramBot:
             )
             return
         chat_id = update.effective_chat.id
-        lock = getattr(self, "_task_lock", None)
-        active = (
-            lock is not None
-            and lock.locked()
-            and getattr(self, "_current_task_chat", None) == chat_id
-        )
+        active = self._session_for(chat_id).task_lock.locked()
         try:
             answer = await asyncio.to_thread(self._btw_answer, chat_id, question)
         except Exception as exc:  # noqa: BLE001
@@ -2790,6 +4902,7 @@ class TelegramBot:
             reply_to=update.message.message_id,
         )
 
+
     async def _cmd_stop(self, update: Any, context: Any) -> None:
         if not self._authorized(update):
             await self._deny(update)
@@ -2797,7 +4910,15 @@ class TelegramBot:
         await update.message.reply_text(
             "Останавливаю бота. Включить снова можно галочкой в настройках Немуси."
         )
+        # Очередь в других чатах не должна молча исчезнуть при остановке.
+        for session in getattr(self, "_sessions", {}).values():
+            if session.waiting > 0:
+                self.send_text(
+                    "⏹ Задача отменена: бот останавливается.",
+                    chat_id=session.chat_id,
+                )
         threading.Thread(target=self.stop, name="telegram-stop", daemon=True).start()
+
 
     # ---------------------------------------------------- autopilot / healing
     def _start_services(self) -> None:
@@ -2817,6 +4938,7 @@ class TelegramBot:
             try:
                 from nemus.core.self_healing import HealingManager
 
+
                 self._healing = HealingManager(
                     self.config,
                     self.core.llm,
@@ -2826,6 +4948,36 @@ class TelegramBot:
             except Exception:  # noqa: BLE001
                 logger.exception("Telegram: self-healing не запущен")
                 self._healing = None
+        if self._scheduler is None:
+            try:
+                from nemus.core.scheduler import Scheduler
+
+                self._scheduler = Scheduler(
+                    self.config,
+                    runner=self._run_scheduled,
+                )
+                if not self._scheduler.start():
+                    self._scheduler = None
+            except Exception:  # noqa: BLE001
+                logger.exception("Telegram: планировщик не запущен")
+                self._scheduler = None
+        if self._rituals is None:
+            try:
+                from nemus.core.rituals import RitualScheduler
+
+
+                self._rituals = RitualScheduler(
+                    self.config,
+                    llm=self.core.llm,
+                    send=lambda text: self.send_text(text, owner=True),
+                    history=lambda: self._history_excerpt(12),
+                    state=self._emotion_state,
+                    diary=self.core.diary,
+                )
+                self._rituals.start()
+            except Exception:  # noqa: BLE001
+                logger.exception("Telegram: ритуалы не запущены")
+                self._rituals = None
         if self._emotions is None:
             try:
                 self._emotions = EmotionManager(
@@ -2840,7 +4992,31 @@ class TelegramBot:
                 logger.exception("Telegram: эмоции не запущены")
                 self._emotions = None
 
+
+    def _emotion_state(self) -> EmotionState | None:
+        """Текущее состояние для ритуалов; без эмоций — None, а не исключение."""
+        try:
+            from nemus.core.emotions import EmotionStore
+
+
+            return EmotionStore(self.config.character.state_file).snapshot()
+        except Exception:  # noqa: BLE001
+            return None
+
+
     def _stop_services(self) -> None:
+        scheduler, self._scheduler = self._scheduler, None
+        if scheduler is not None:
+            try:
+                scheduler.stop()
+            except Exception:  # noqa: BLE001
+                logger.exception("Telegram: ошибка остановки планировщика")
+        rituals, self._rituals = self._rituals, None
+        if rituals is not None:
+            try:
+                rituals.stop()
+            except Exception:  # noqa: BLE001
+                logger.exception("Telegram: ошибка остановки ритуалов")
         emotions, self._emotions = self._emotions, None
         if emotions is not None:
             try:
@@ -2860,11 +5036,14 @@ class TelegramBot:
             except Exception:  # noqa: BLE001
                 logger.exception("Telegram: ошибка остановки автопилота")
 
+
     def _autonomy_message(self, context: dict[str, Any]) -> str:
         """Живая самостоятельная реплика; вызывается из потока автопилота."""
         from nemus.core.autonomy import compose_autonomy_message
 
+
         return compose_autonomy_message(self.config, self.core.llm, context)
+
 
     def _on_autopilot_event(self, event: AutopilotEvent) -> None:
         """Событие автопилота: сообщение в Telegram и, если нужно, задача."""
@@ -2874,13 +5053,21 @@ class TelegramBot:
             try:
                 from nemus.core.emotions import EmotionStore
 
+
                 EmotionStore(self.config.character.state_file).mark_proactive(
                     text=text
                 )
             except Exception:  # noqa: BLE001
                 logger.debug("Автономность: не удалось обновить чувства", exc_info=True)
             try:
-                self.agent.record_proactive(text)
+                chat_id = self._notify_chat_id
+                agent = (
+                    self._session_for(chat_id).agent
+                    if chat_id is not None
+                    else getattr(self, "agent", None)
+                )
+                if agent is not None:
+                    agent.record_proactive(text)
             except Exception:  # noqa: BLE001
                 logger.debug("Автономность: не удалось записать реплику", exc_info=True)
             return
@@ -2906,13 +5093,16 @@ class TelegramBot:
             loop,
         )
 
+
         def _done(result: Any) -> None:
             try:
                 result.result()
             except Exception:  # noqa: BLE001
                 logger.exception("Автопилот: задача агента упала")
 
+
         future.add_done_callback(_done)
+
 
     def _on_emotion_reach_out(
         self, prompt: str, state: EmotionState
@@ -2936,6 +5126,7 @@ class TelegramBot:
         self.agent.record_proactive(text)
         return text
 
+
     def _on_healing_incident(self, incident: Any) -> None:
         """Новый инцидент или готовый патч — уведомляем владельца."""
         try:
@@ -2953,6 +5144,111 @@ class TelegramBot:
         except Exception:  # noqa: BLE001
             logger.exception("Self-healing: не удалось отправить инцидент")
 
+
+    async def _cmd_modules(self, update: Any, context: Any) -> None:
+        """Список модулей без запуска тяжёлых процессов."""
+        if not self._authorized(update):
+            await self._deny(update)
+            return
+        manager = getattr(getattr(self, "core", None), "modules", None)
+        if manager is None:
+            await update.message.reply_text("Менеджер модулей не подключён.")
+            return
+        rows = manager.status()
+        if not rows:
+            await update.message.reply_text(
+                "Модулей нет. Положи модуль в modules/<id>/module.yaml."
+            )
+            return
+        lines = ["Модули:"]
+        for row in rows:
+            mark = "✅" if row["enabled"] else "⚪"
+            lines.append(
+                f"{mark} {row['id']} — {row['name']} {row['version']}: "
+                f"{row['state']}, инструментов {len(row['tools'])}"
+            )
+        lines += [
+            "",
+            "Управление: `/module <id> on|off|start|stop|restart`",
+            "После `/module <id> start` модуль сам шлёт события и инструменты.",
+        ]
+        await update.message.reply_text("\n".join(lines))
+
+
+    async def _cmd_module(self, update: Any, context: Any) -> None:
+        """Включение, выключение и lifecycle одного модуля."""
+        if not self._authorized(update):
+            await self._deny(update)
+            return
+        manager = getattr(getattr(self, "core", None), "modules", None)
+        if manager is None:
+            await update.message.reply_text("Менеджер модулей не подключён.")
+            return
+        args = list(getattr(context, "args", None) or [])
+        if not args:
+            await update.message.reply_text(
+                "Формат: `/module <id> on|off|start|stop|restart`"
+            )
+            return
+        module_id = str(args[0]).strip()
+        action = str(args[1]).strip().lower() if len(args) > 1 else "status"
+        row = next(
+            (item for item in manager.status() if item["id"] == module_id),
+            None,
+        )
+        if row is None:
+            await update.message.reply_text(
+                f"Модуль {module_id!r} не найден. Открой /modules."
+            )
+            return
+        if action in {"on", "off"}:
+            from nemus.config import ModuleItemConfig, save_config
+            from nemus.core.factory import _sync_modules
+
+
+            item = self.config.modules.items.get(module_id)
+            if item is None:
+                item = ModuleItemConfig()
+                self.config.modules.items[module_id] = item
+            item.enabled = action == "on"
+            save_config(self.config.model_copy(deep=True))
+            _sync_modules(self.core.registry, self.config, manager)
+            await update.message.reply_text(
+                f"Модуль {module_id}: {'включён' if item.enabled else 'выключен'}."
+            )
+            return
+        if action == "start":
+            ok = await asyncio.to_thread(manager.start, module_id)
+            await update.message.reply_text(
+                f"Модуль {module_id}: "
+                + ("запущен." if ok else "не запустился, смотри /modules.")
+            )
+            return
+        if action == "stop":
+            ok = await asyncio.to_thread(manager.stop, module_id)
+            await update.message.reply_text(
+                f"Модуль {module_id}: "
+                + ("остановлен." if ok else "не найден.")
+            )
+            return
+        if action == "restart":
+            await asyncio.to_thread(manager.stop, module_id)
+            ok = await asyncio.to_thread(manager.start, module_id)
+            await update.message.reply_text(
+                f"Модуль {module_id}: "
+                + ("перезапущен." if ok else "не перезапустился.")
+            )
+            return
+        tools = ", ".join(row["tools"]) or "—"
+        await update.message.reply_text(
+            f"{row['id']} — {row['name']} {row['version']}\n"
+            f"enabled: {row['enabled']}\n"
+            f"state: {row['state']}\n"
+            f"error: {row['error'] or '—'}\n"
+            f"tools: {tools}"
+        )
+
+
     async def _cmd_auto(self, update: Any, context: Any) -> None:
         """Управление проактивным автопилотом."""
         if not self._authorized(update):
@@ -2968,6 +5264,31 @@ class TelegramBot:
                 self._autopilot.set_enabled(value)
                 await update.message.reply_text(
                     "Автопилот включён." if value else "Автопилот выключен."
+                )
+                return
+            if args and args[0] in (
+                "idle",
+                "boredom",
+                "autonomy",
+                "скука",
+                "самостоятельность",
+            ):
+                # «Сообщения от скуки» — самостоятельные реплики по активности
+                # за ПК. Их можно гасить отдельно, не выключая правила
+                # автопилота (лог, диск, батарея).
+                autonomy = self.config.autopilot.autonomy
+                if len(args) > 1 and args[1] in ("on", "off", "вкл", "выкл"):
+                    value = args[1] in ("on", "вкл")
+                else:
+                    value = not autonomy.enabled
+                autonomy.enabled = value
+                from nemus.config import save_config
+
+                save_config(self.config.model_copy(deep=True))
+                await update.message.reply_text(
+                    "Сообщения от скуки включены."
+                    if value
+                    else "Сообщения от скуки выключены — писать первой не буду."
                 )
                 return
             if args and args[0] in ("check", "проверить"):
@@ -2991,6 +5312,7 @@ class TelegramBot:
             text,
             reply_to=update.message.message_id,
         )
+
 
     async def _cmd_heal(self, update: Any, context: Any) -> None:
         """Список инцидентов, диагноз, применение и откат патча."""
@@ -3046,13 +5368,14 @@ class TelegramBot:
             reply_to=update.message.message_id,
         )
 
+
     async def _cmd_pc(self, update: Any, context: Any) -> None:
         """Ресурсы компьютера: CPU, RAM, диски, батарея, процессы."""
         if not self._authorized(update):
             await self._deny(update)
             return
         chat_id = update.effective_chat.id
-        await self._app.bot.send_chat_action(chat_id, "typing")
+        await self._chat_action(chat_id)
         report = await asyncio.to_thread(pc_report, self.config.tools.workspace)
         await start_message(
             self._app.bot,
@@ -3061,13 +5384,14 @@ class TelegramBot:
             reply_to=update.message.message_id,
         )
 
+
     async def _cmd_doctor(self, update: Any, context: Any) -> None:
         """Самодиагностика: Telegram, Web App, туннель, LLM, MCP, лог."""
         if not self._authorized(update):
             await self._deny(update)
             return
         chat_id = update.effective_chat.id
-        await self._app.bot.send_chat_action(chat_id, "typing")
+        await self._chat_action(chat_id)
         report = await asyncio.to_thread(doctor_report, self)
         await start_message(
             self._app.bot,
@@ -3075,6 +5399,7 @@ class TelegramBot:
             report,
             reply_to=update.message.message_id,
         )
+
 
     async def _cmd_read(self, update: Any, context: Any) -> None:
         """`/read URL [вопрос]` — прочитать и разобрать страницу."""
@@ -3115,14 +5440,17 @@ class TelegramBot:
             reply_to=update.message.message_id,
         )
 
+
     @staticmethod
     def _fetch_site(url: str, include_links: bool = False) -> Any:
         """Синхронно читает сайт инструментом с SSRF-защитой."""
         from nemus.core.tools.web import FetchUrlTool
 
+
         return FetchUrlTool().execute(
             url=url, max_chars=14_000, include_links=include_links
         )
+
 
     async def _cmd_run(self, update: Any, context: Any) -> None:
         """Запускает долгую команду в фоне и присылает уведомление."""
@@ -3152,6 +5480,96 @@ class TelegramBot:
             f"Узнать вывод: /log {job.job_id}\n"
             f"Остановить: /kill {job.job_id}"
         )
+
+
+    def _run_scheduled(self, task: Any) -> str:
+        """Выполняет задачу по расписанию тем же путём, что и сообщение в чате.
+
+        Так задача идёт через обычную очередь задач: получает прогресс,
+        стриминг и финальный ответ в том же диалоге, а не пишет в чат из
+        обходных путей.
+        """
+        if self._loop is None or self._app is None:
+            raise RuntimeError("Telegram-бот не запущен")
+        chat_id = int(task.chat_id or self._notify_chat_id or 0)
+        if not chat_id:
+            raise RuntimeError("не известен чат для задачи расписания")
+        cfg = getattr(self.config, "scheduler", None)
+        minutes = int(getattr(cfg, "max_minutes", 30) or 0)
+        future = asyncio.run_coroutine_threadsafe(
+            self._run_task_for(
+                chat_id=chat_id,
+                user_id=None,
+                message_id=None,
+                text=task.prompt,
+                observe=False,
+                source_text=task.prompt,
+            ),
+            self._loop,
+        )
+        # Ждём завершения, чтобы планировщик знал результат и мог повторить.
+        future.result(timeout=minutes * 60 if minutes else None)
+        return ""
+
+
+    async def _cmd_schedule(self, update: Any, context: Any) -> None:
+        """`/schedule` — фоновые задачи по расписанию."""
+        if not self._authorized(update):
+            await self._deny(update)
+            return
+        if self._scheduler is None:
+            await update.message.reply_text(
+                "Планировщик выключен или не запустился (scheduler.enabled)."
+            )
+            return
+        raw = (update.message.text or "").strip()
+        args = raw.split(maxsplit=1)
+        rest = args[1].strip() if len(args) > 1 else ""
+        chat_id = update.effective_chat.id
+        reply = ""
+        parts = rest.split(maxsplit=2)
+        try:
+            if not rest:
+                reply = self._scheduler.describe()
+            elif parts[0] == "del" and len(parts) > 1:
+                ok = self._scheduler.cancel(parts[1])
+                reply = "Задача удалена." if ok else "Такой задачи нет."
+            elif parts[0] == "run" and len(parts) > 1:
+                ok = self._scheduler.run_now(parts[1])
+                reply = "Запускаю." if ok else "Такой задачи нет."
+            elif parts[0] in ("daily", "at") and len(parts) > 2:
+                task = self._scheduler.add(
+                    parts[2], at=parts[1], chat_id=chat_id
+                )
+                reply = f"Добавлено: {task.id} — ежедневно в {parts[1]}."
+            elif parts[0] == "every" and len(parts) > 2:
+                task = self._scheduler.add(
+                    parts[2], interval_minutes=int(parts[1]), chat_id=chat_id
+                )
+                reply = f"Добавлено: {task.id} — каждые {parts[1]} мин."
+            elif parts[0] == "once" and len(parts) > 1:
+                task = self._scheduler.add(parts[1], chat_id=chat_id)
+                reply = f"Добавлено: {task.id} — один раз, скоро."
+            elif parts[0].isdigit() and len(parts) > 1:
+                task = self._scheduler.add(
+                    parts[1], interval_minutes=int(parts[0]), chat_id=chat_id
+                )
+                reply = f"Добавлено: {task.id} — каждые {parts[0]} мин."
+            else:
+                reply = (
+                    "Формат:\n"
+                    "`/schedule` — список\n"
+                    "`/schedule 30 проверь сайт` — каждые 30 минут\n"
+                    "`/schedule daily 09:30 сводка дня` — каждый день\n"
+                    "`/schedule once напомни о встрече` — один раз\n"
+                    "`/schedule run ID` и `/schedule del ID`"
+                )
+        except (ValueError, TypeError) as exc:
+            reply = f"Не получилось: {exc}"
+        await start_message(
+            self._app.bot, chat_id, reply, reply_to=update.message.message_id
+        )
+
 
     async def _cmd_jobs(self, update: Any, context: Any) -> None:
         """Список фоновых команд."""
@@ -3187,6 +5605,7 @@ class TelegramBot:
             reply_to=update.message.message_id,
         )
 
+
     async def _cmd_log(self, update: Any, context: Any) -> None:
         """Хвост вывода фоновой команды."""
         if not self._authorized(update):
@@ -3213,6 +5632,7 @@ class TelegramBot:
             reply_to=update.message.message_id,
         )
 
+
     async def _cmd_kill(self, update: Any, context: Any) -> None:
         """Останавливает фоновую команду."""
         if not self._authorized(update):
@@ -3232,6 +5652,7 @@ class TelegramBot:
                 "Не нашла такую команду или она уже завершилась. Список: /jobs"
             )
 
+
     def _on_job_done(self, job: ProcessJob) -> None:
         """Уведомляет чат из потока процесса о завершении команды."""
         if job.exit_code == 0:
@@ -3249,11 +5670,13 @@ class TelegramBot:
             chat_id=job.chat_id,
         )
 
+
     async def _cmd_unknown(self, update: Any, context: Any) -> None:
         """Неизвестная команда: команды скиллов уходят агенту, остальные — отказ.
 
+
         Telegram считает командой любое сообщение с ``/``, поэтому раньше
-        ``/i-have-adhd`` и ``/pptx-design-styles`` до агента не доходили и
+        ``/i-have-adhd`` и ``/frontend-slides`` до агента не доходили и
         отвечали «не знаю такой команды». Теперь известные имена скиллов
         передаются в обычную задачу: агент подгрузит инструкцию и выполнит её.
         """
@@ -3283,6 +5706,7 @@ class TelegramBot:
             "/skills, /panel, /status."
         )
 
+
     def _is_skill_command(self, text: str) -> bool:
         """Первый токен — имя установленного скилла (``/имя``)?"""
         token = text.lstrip().split(maxsplit=1)[0].lstrip("/").strip().lower()
@@ -3291,6 +5715,7 @@ class TelegramBot:
         if self._skill_names is None:
             try:
                 from nemus.core.skills import load_skills
+
 
                 cfg = getattr(self.config, "skills", None)
                 skills = load_skills(
@@ -3303,11 +5728,13 @@ class TelegramBot:
                 self._skill_names = set()
         return token in self._skill_names
 
+
     def _skills(self) -> list[Any]:
         """Установленные скиллы; битая папка не должна ломать /skills."""
         cfg = getattr(self.config, "skills", None)
         try:
             from nemus.core.skills import load_skills
+
 
             return load_skills(
                 getattr(cfg, "dir", None) if cfg else None,
@@ -3317,11 +5744,13 @@ class TelegramBot:
             logger.warning(f"Telegram: не удалось прочитать скиллы: {exc}")
             return []
 
+
     def _skill_plugin_name(self, skill: Any) -> str:
         """Имя плагина скилла или пустая строка."""
         cfg = getattr(self.config, "skills", None)
         try:
             from nemus.core.skills import skill_plugin
+
 
             return skill_plugin(
                 getattr(skill, "path", Path()),
@@ -3329,6 +5758,7 @@ class TelegramBot:
             )
         except OSError:
             return ""
+
 
     def _mcp_names(self) -> list[str]:
         """Только включённые MCP-серверы из конфига, без сети."""
@@ -3347,6 +5777,7 @@ class TelegramBot:
                 names.append(name)
         return names
 
+
     def _find_skill(self, name: str) -> Any | None:
         """Точное имя скилла без учёта регистра; ведущий / не мешает."""
         wanted = (name or "").strip().lstrip("/").lower()
@@ -3354,6 +5785,7 @@ class TelegramBot:
             if str(getattr(skill, "name", "")).lower() == wanted:
                 return skill
         return None
+
 
     def _skills_text(self) -> str:
         """Текст списка скиллов — один и тот же для чата и ephemeral."""
@@ -3366,6 +5798,7 @@ class TelegramBot:
             for skill in self._skills()
         ]
         return skills_list_text(entries, self._mcp_names())
+
 
     async def _send_skills(
         self,
@@ -3382,14 +5815,101 @@ class TelegramBot:
             reply_markup=reply_markup,
         )
 
+
+    def _macros_text(self, args: list[str]) -> str:
+        """Текст `/macros`: список сохранённых макросов или шаги одного."""
+        tool = None
+        registry = getattr(self.agent, "registry", None)
+        getter = getattr(registry, "get", None)
+        if callable(getter):
+            try:
+                tool = getter("run_macro")
+            except Exception:  # noqa: BLE001
+                tool = None
+        if tool is None:
+            return "⚠️ Инструмент макросов в этой сборке недоступен."
+        name = " ".join(part for part in args if part).strip()
+        try:
+            if name:
+                result = tool.execute(action="show", name=name)
+            else:
+                result = tool.execute(action="list")
+        except Exception as exc:  # noqa: BLE001 — команда не должна падать
+            logger.warning(f"Telegram: /macros: {exc}")
+            return "⚠️ Не удалось прочитать макросы."
+        if not result.ok:
+            return f"⚠️ {result.content}"
+        text = result.content
+        if not name:
+            text += (
+                "\n\nПоказать шаги: /macros имя. Удалить или изменить — попроси "
+                "словами: «удали макрос трасса» / «поменяй в трассе второй шаг»."
+            )
+        return text
+
+
+    async def _cmd_macros(self, update: Any, context: Any) -> None:
+        """`/macros` — сохранённые макросы; `/macros имя` — их шаги."""
+        if not self._authorized(update):
+            await self._deny(update)
+            return
+        args = [str(arg) for arg in (getattr(context, "args", None) or ())]
+        await start_message(
+            self._app.bot,
+            update.effective_chat.id,
+            self._macros_text(args),
+            reply_to=update.message.message_id,
+        )
+
+
+    def _install_skill_text(self, spec: str) -> str:
+        """Ставит скилл/плагин командой Claude и возвращает отчёт."""
+        from nemus.core.skill_install import (
+            format_install_result,
+            install_from_command,
+        )
+        from nemus.core.skill_store import StoreError
+
+        if not spec.strip():
+            return (
+                "Напиши команду установки. Пример:\n"
+                "`/skills add npx -y skills add owner/repo --skill имя`\n"
+                "Можно прислать и саму команду Claude: «npx -y skills add …»."
+            )
+        cfg = getattr(self.config, "skills", None)
+        directory = getattr(cfg, "dir", None) if cfg else None
+        try:
+            result = install_from_command(spec, directory)
+        except (StoreError, ValueError) as exc:
+            return f"⚠️ Не удалось установить: {exc}"
+        # состав скиллов изменился — перечитаем при следующем «/имя»
+        self._skill_names = None
+        return format_install_result(result)
+
     async def _cmd_skills(self, update: Any, context: Any) -> None:
-        """`/skills` — список; `/skills имя` — короткая справка."""
+        """`/skills` — список; `/skills имя` — справка; `/skills add` — установка."""
         if not self._authorized(update):
             await self._deny(update)
             return
         chat_id = update.effective_chat.id
         args = list(getattr(context, "args", None) or ())
         keyboard = self._keyboard(main_menu_rows(self._hints_active(chat_id)))
+        if args and str(args[0]).strip().lower() in {
+            "add",
+            "install",
+            "установи",
+            "установить",
+        }:
+            spec = " ".join(str(arg) for arg in args[1:]).strip()
+            reply = await asyncio.to_thread(self._install_skill_text, spec)
+            await start_message(
+                self._app.bot,
+                chat_id,
+                reply,
+                reply_to=update.message.message_id,
+                reply_markup=keyboard,
+            )
+            return
         if not args:
             await self._send_skills(
                 chat_id,
@@ -3415,6 +5935,7 @@ class TelegramBot:
             reply_markup=keyboard,
         )
 
+
     # ------------------------------------------------------------- приём
     async def _on_text(self, update: Any, context: Any) -> None:
         if not self._authorized(update):
@@ -3422,19 +5943,149 @@ class TelegramBot:
             return
         if not self._addressed_to_bot(update):
             return
+        self._touch_user(update)
+        # «Стой» проверяем до очереди чата: иначе пока одна задача держит
+        # замок, команда ждала её окончания и звучала через минуты.
+        if await self._maybe_stop_command(update):
+            return
+        text = await self._join_split_parts(update)
+        if text is None:
+            return  # продолжение длинного сообщения заберёт первая часть
+        if text != (getattr(update.message, "text", None) or ""):
+            # склеенный текст передаём через буфер: сигнатура _handle_text
+            # остаётся простой, её подменяют в тестах
+            joined = getattr(self, "_joined_texts", None)
+            if joined is None:
+                joined = self._joined_texts = {}
+            joined[int(update.effective_chat.id)] = text
         if self._inbox_lock is None:
             await self._handle_text(update)
             return
         async with self._inbox_lock:
             await self._handle_text(update)
 
-    async def _handle_text(self, update: Any) -> None:
-        text = (update.message.text or "").strip()
+    #: Telegram делит сообщения длиннее 4096 символов на части; первая часть
+    #: почти всегда длиннее 3.5k символов — именно она ждёт продолжение.
+    SPLIT_PART_HINT = 3500
+    #: сколько тишины ждать после последней части, сек
+    SPLIT_QUIET = 0.5
+    #: максимальное ожидание частей одного сообщения, сек
+    SPLIT_MAX_WAIT = 3.0
+
+    async def _join_split_parts(self, update: Any) -> str | None:
+        """Собирает части одного длинного сообщения в один текст.
+
+        Клиент режет текст на сообщения по 4096 символов, каждая часть —
+        отдельный update. Без склейки бот брал первую часть как всю задачу,
+        а остальные уходили в очередь отдельными задачами.
+        ``None`` — это продолжение, ждать нечего: задачу запустит первая часть.
+        """
+        message = getattr(update, "message", None)
+        text = (getattr(message, "text", None) or "").strip()
+        if message is None or not text:
+            return text
+        chat_id = int(update.effective_chat.id)
+        buffer = getattr(self, "_text_parts", None)
+        if buffer is None:
+            buffer = self._text_parts = {}
+        entry = buffer.get(chat_id)
+        if entry is not None and not entry["closed"]:
+            entry["parts"].append(text)
+            entry["touched"] = time.monotonic()
+            return None
+        if len(text) < self.SPLIT_PART_HINT:
+            return text
+        entry = {"parts": [text], "touched": time.monotonic(), "closed": False}
+        buffer[chat_id] = entry
+        limit = time.monotonic() + self.SPLIT_MAX_WAIT
+        while time.monotonic() < limit:
+            await asyncio.sleep(0.1)
+            if time.monotonic() - entry["touched"] >= self.SPLIT_QUIET:
+                break
+        entry["closed"] = True
+        buffer.pop(chat_id, None)
+        return "\n".join(part for part in entry["parts"] if part)
+
+    def _stop_game_task(self) -> str:
+        """Останавливает задачи игровых модулей напрямую, без модели.
+
+        У каждого модуля свой инструмент остановки (``<id>_stop``); ядро не
+        знает ни одного конкретного имени, а просто обходит объявленные
+        инструменты запущенных модулей.
+        """
+        manager = getattr(getattr(self, "core", None), "modules", None)
+        if manager is None:
+            return ""
+        contents: list[str] = []
+        try:
+            items = manager.status()
+        except Exception:  # noqa: BLE001
+            return ""
+        for item in items:
+            module_id = str(item.get("id") or "")
+            if not module_id:
+                continue
+            try:
+                manifest = manager.manifest(module_id)
+            except Exception:  # noqa: BLE001
+                continue
+            stop_name = f"{module_id}_stop"
+            if not any(tool.name == stop_name for tool in manifest.tools):
+                continue
+            try:
+                result = manager.invoke(module_id, stop_name, {})
+            except Exception:  # noqa: BLE001
+                logger.debug("Telegram: быстрая остановка не сработала", exc_info=True)
+                continue
+            content = str(getattr(result, "content", "") or "")
+            if content:
+                contents.append(content)
+        return " ".join(contents)
+
+    async def _maybe_stop_command(self, update: Any) -> bool:
+        """Мгновенная остановка по «стой/стоп/хватит».
+
+        Модель не ждём: если она сейчас роет шахту или строит дом, задача
+        продолжается в отдельном потоке, а сообщение стояло в очереди.
+        """
+        text = (getattr(update.message, "text", None) or "").strip()
+        if not STOP_COMMAND_RE.match(text):
+            return False
+        chat_id = int(update.effective_chat.id)
+        # Ждём конкретный ответ в настройках/брейншторме — «стой» может быть
+        # значением поля, а не командой.
+        if chat_id in getattr(self, "_settings_pending", {}):
+            return False
+        if chat_id in getattr(self, "_brainstorm", {}):
+            return False
+        agent_stopped = self._request_stop(chat_id)
+        content = await asyncio.to_thread(self._stop_game_task)
+        if content and "Остановилась" in content:
+            reply = f"⏹ {content}"
+        elif agent_stopped:
+            reply = "⏹ Остановилась, задачу бросила."
+        else:
+            reply = "⏹ Стою, ничего не делаю."
+        await update.effective_message.reply_text(reply)
+        return True
+
+
+    async def _handle_text(self, update: Any, text: str | None = None) -> None:
+        if text is None:
+            joined = getattr(self, "_joined_texts", None) or {}
+            text = joined.pop(int(update.effective_chat.id), None)
+        if text is None:
+            text = update.message.text or ""
+        text = text.strip()
         if not text:
             return
         if await self._handle_brainstorm_text(update, text):
             return
         if await self._apply_settings_text(update, text):
+            return
+        if await self._apply_ask_text(update, text):
+            return
+        if await self._apply_remember_text(update, text):
             return
         chat_id = update.effective_chat.id
         user = getattr(update, "effective_user", None)
@@ -3442,6 +6093,35 @@ class TelegramBot:
         pending, pending_images = self._take_pending_attachment(chat_id, user_id)
         if pending:
             text = f"{pending}\n\nЗадача пользователя: {text}"
+        if WAKE_RE.search(text) and self._rituals_asleep() and self._rituals is not None:
+            self._sleep_notices.pop(chat_id, None)
+            self._rituals.wake_up()
+            await update.effective_message.reply_text("Проснулась. Что случилось?")
+            return
+        if GOODNIGHT_RE.search(text) and self._rituals is not None:
+            hour = time.localtime().tm_hour
+            if hour >= 20 or hour < 5:
+                # Отвечает и уходит спать: без этого она говорила
+                # «спокойной ночи» и продолжала болтать до утра.
+                await self._run_task(update, text, images=pending_images)
+                self._rituals.go_to_sleep()
+                return
+
+
+        if not pending and not pending_images:
+            # команды Claude/npx ставим сразу, без участия модели: пользователь
+            # может просто прислать «npx -y skills add owner/repo --skill имя»
+            from nemus.core.skill_install import looks_like_install_command
+
+            if looks_like_install_command(text):
+                reply = await asyncio.to_thread(self._install_skill_text, text)
+                await start_message(
+                    self._app.bot,
+                    chat_id,
+                    reply,
+                    reply_to=update.message.message_id,
+                )
+                return
         if not pending and not pending_images and looks_like_skills_question(text):
             await self._send_skills(
                 chat_id,
@@ -3453,17 +6133,95 @@ class TelegramBot:
             return
         await self._run_task(update, text, images=pending_images)
 
+
+    async def _apply_remember_text(self, update: Any, text: str) -> bool:
+        """«запомни, что …» — пишет факт в журнал заметок без модели.
+
+
+        Фоновая выжимка решает сама, что запомнить, и иногда пропускает
+        важное. Прямой приказ человека должен исполняться сразу и без
+        трактовок: строка в файл и честное подтверждение.
+        """
+        match = REMEMBER_RE.match(text)
+        if not match:
+            return False
+        memory_cfg = getattr(self.config, "memory", None)
+        if not getattr(memory_cfg, "notes", False):
+            return False
+        user = getattr(update, "effective_user", None)
+        user_id = getattr(user, "id", None)
+        if not user_id:
+            return False
+        fact = " ".join(match.group(1).split()).strip(" .,!;:-—")
+        if len(fact) < 3:
+            return False
+        from nemus.core.notes import NoteBook
+
+
+        chat_id = update.effective_chat.id
+        try:
+            store = self._user_store()
+            store.ensure(int(user_id))
+            NoteBook(store.notes_path(int(user_id))).add(fact[:500])
+        except (OSError, ValueError) as exc:
+            logger.warning(f"Telegram: не удалось записать заметку: {exc}")
+            await self._app.bot.send_message(
+                chat_id, "Не смогла записать — файл заметок недоступен."
+            )
+            return True
+        logger.info(f"Telegram: заметка от пользователя: {fact[:80]}")
+        await self._app.bot.send_message(
+            chat_id,
+            f"Запомнила: {fact[:400]}",
+            reply_to_message_id=getattr(update.message, "message_id", None),
+        )
+        return True
+
+
+    async def _apply_ask_text(self, update: Any, text: str) -> bool:
+        """Принимает текстовый ответ на вопрос посреди задачи.
+
+
+        Кнопки — основной путь, но человек может просто написать ответ.
+        Тогда он не должен запускать новую задачу: тот же future получает
+        текст, а агент продолжает с места вопроса.
+        """
+        chat_id = getattr(getattr(update, "effective_chat", None), "id", None)
+        user = getattr(update, "effective_user", None)
+        user_id = getattr(user, "id", None)
+        if chat_id is None or user_id is None:
+            return False
+        asks = getattr(self, "_pending_asks", {})
+        prefix = f"{chat_id}:{user_id}:"
+        for key, (future, _original, _options) in list(asks.items()):
+            if not key.startswith(prefix) or future.done():
+                continue
+            asks.pop(key, None)
+            future.set_result(text)
+            try:
+                await self._app.bot.send_message(
+                    chat_id, f"✅ Принято: {text}"[:3900]
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            logger.info("Telegram: получен текстовый ответ на ask_user")
+            return True
+        return False
+
+
     async def _on_media(self, update: Any, context: Any) -> None:
         if not self._authorized(update):
             await self._deny(update)
             return
         if not self._addressed_to_bot(update):
             return
+        self._touch_user(update)
         if self._inbox_lock is None:
             await self._handle_media(update)
             return
         async with self._inbox_lock:
             await self._handle_media(update)
+
 
     async def _document_text(self, paths: list[Path]) -> str:
         """Текст документов для промпта, без блокировки loop."""
@@ -3478,48 +6236,92 @@ class TelegramBot:
             logger.warning(f"Telegram: не удалось извлечь текст документа: {exc}")
             return ""
 
+
     async def _handle_media(self, update: Any) -> None:
         message = update.message
         chat_id = update.effective_chat.id
         user = getattr(update, "effective_user", None)
         user_id = getattr(user, "id", None)
-        await self._app.bot.send_chat_action(chat_id, "typing")
+        await self._chat_action(chat_id)
         saved: list[Path] = []
         voice_text = ""
+        transcribed_audio = False
         try:
+            # Голосовое или аудиофайл: речь распознаётся в любом случае, иначе
+            # модель видит только имя файла и отвечает наугад.
+            speech = None
             if message.voice is not None:
-                path = await self._download(chat_id, message.voice, "voice.ogg")
+                speech = (message.voice, "voice.ogg", "голосовое", True)
+            elif message.audio is not None and _looks_like_speech_audio(message.audio):
+                speech = (message.audio, "audio.mp3", "аудио", False)
+            if speech is not None:
+                attachment, default, label, required = speech
+                path = await self._download_user(
+                    chat_id, attachment, default, user_id
+                )
                 saved.append(path)
+                transcribed_audio = attachment is message.audio
                 if self.cfg.transcribe_voice:
-                    notice = await message.reply_text("🎧 Распознаю голосовое…")
+                    notice = await message.reply_text(f"🎧 Распознаю {label}…")
                     try:
-                        voice_text = await asyncio.to_thread(
-                            self._transcribe, path
-                        )
+                        voice_text = await asyncio.to_thread(self._transcribe, path)
                     except Exception as exc:  # noqa: BLE001
-                        logger.warning(f"Telegram: голосовое не распознано: {exc}")
+                        logger.warning(f"Telegram: {label} не распознано: {exc}")
+                        if required:
+                            await notice.edit_text(
+                                "🎧 Не удалось распознать голосовое. "
+                                "Проверьте интернет и ключи Gemini/OpenAI или "
+                                "пришлите текстом."
+                            )
+                            # Не проваливаемся в «вложение без подписи»: иначе
+                            # после ошибки STT бот спросит, что делать с аудио.
+                            self._record_user_message(
+                                user_id,
+                                chat_id,
+                                _media_placeholder(saved),
+                                files=[item.name for item in saved],
+                                tg_id=getattr(message, "message_id", None),
+                            )
+                            return
+                        # аудиофайл остаётся обычным вложением: задача не теряется
                         await notice.edit_text(
-                            "🎧 Не удалось распознать голосовое. "
-                            "Проверьте интернет и ключи Gemini/OpenAI или "
-                            "пришлите текстом."
+                            "🎧 Не удалось распознать аудио — приложил файл к задаче."
                         )
-                        # Не проваливаемся в «вложение без подписи»: иначе
-                        # после ошибки STT бот спросит, что делать с аудио.
-                        return
+                        voice_text = ""
                     else:
                         if voice_text:
-                            await notice.edit_text(f"🗣 «{voice_text}»")
+                            logger.info(
+                                f"Telegram: {label} распознано — {len(voice_text)} символов"
+                            )
+                            await notice.edit_text(
+                                f"🗣 «{_transcript_preview(voice_text)}»"
+                            )
                         else:
                             await notice.edit_text(
                                 "🎧 Речь не разобрана — пришлите задачу текстом."
                             )
-                            return
+                            if required:
+                                self._record_user_message(
+                                    user_id,
+                                    chat_id,
+                                    _media_placeholder(saved),
+                                    files=[item.name for item in saved],
+                                    tg_id=getattr(message, "message_id", None),
+                                )
+                                return
             for attachment, default in self._attachments(message):
-                saved.append(await self._download(chat_id, attachment, default))
+                if transcribed_audio and attachment is message.audio:
+                    continue  # файл уже скачан для распознавания
+                saved.append(
+                    await self._download_user(
+                        chat_id, attachment, default, user_id
+                    )
+                )
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"Telegram: вложение не скачано: {exc}")
             await message.reply_text(f"Не удалось скачать файл: {exc}")
             return
+
 
         image_urls = [url for path in saved if (url := _image_data_url(path))]
         document_text = await self._document_text(saved)
@@ -3536,6 +6338,15 @@ class TelegramBot:
                 attachment_action_rows(guess_kind(saved[0]))
                 if len(saved) == 1 and self._hints_active(chat_id)
                 else []
+            )
+            # Вложение без подписи всё равно должно появиться в веб-чате.
+            # Раньше мы возвращались после вопроса и не писали его в историю.
+            self._record_user_message(
+                user_id,
+                chat_id,
+                _media_placeholder(saved),
+                files=[path.name for path in saved],
+                tg_id=getattr(message, "message_id", None),
             )
             question = await message.reply_text(
                 _attachment_question(saved, short=bool(rows)),
@@ -3568,7 +6379,14 @@ class TelegramBot:
                 "В этом сообщении нет текста или файла, который я умею принять."
             )
             return
-        await self._run_task(update, text, images=images)
+        await self._run_task(
+            update,
+            text,
+            images=images,
+            voice_input=message.voice is not None,
+            files=[path.name for path in saved],
+        )
+
 
     def _attachments(self, message: Any) -> list[tuple[Any, str]]:
         """Пары «вложение → имя по умолчанию» для всех типов сообщений."""
@@ -3588,6 +6406,7 @@ class TelegramBot:
         if message.photo:
             items.append((message.photo[-1], "photo.jpg"))
         return items
+
 
     def _prune_downloads(self, folder: Path, keep: Path | None = None) -> None:
         """Удаляет старые скачанные файлы, чтобы папка чата не росла вечно."""
@@ -3613,8 +6432,31 @@ class TelegramBot:
             except OSError:
                 pass
 
+
+    async def _download_user(
+        self,
+        chat_id: int,
+        attachment: Any,
+        default: str,
+        user_id: int | None,
+    ) -> Path:
+        """Скачивает вложение, временно запоминая автора для `_download`.
+
+
+        Тесты и старые вызовы подменяют `_download` с тремя аргументами;
+        поэтому автор передаётся через атрибут, а не меняет сигнатуру.
+        """
+        previous = getattr(self, "_download_user_id", None)
+        self._download_user_id = user_id
+        try:
+            return await self._download(chat_id, attachment, default)
+        finally:
+            self._download_user_id = previous
+
+
     async def _download(self, chat_id: int, attachment: Any, default: str) -> Path:
-        """Скачивает вложение в рабочую папку и возвращает путь."""
+        """Скачивает вложение в личную папку пользователя и возвращает путь."""
+        user_id = getattr(self, "_download_user_id", None)
         size = int(getattr(attachment, "file_size", 0) or 0)
         limit_mb = min(int(self.cfg.max_download_mb or MAX_DOWNLOAD_MB), MAX_DOWNLOAD_MB)
         if size and size > limit_mb * 1024 * 1024:
@@ -3625,7 +6467,11 @@ class TelegramBot:
         name = safe_filename(
             getattr(attachment, "file_name", "") or default, fallback=default
         )
-        folder = Path(self.config.tools.workspace) / "telegram" / str(chat_id)
+        if user_id:
+            folder = self._user_store().ensure(int(user_id), chat_id=chat_id) / "files"
+        else:
+            # Старый путь нужен только вызовам без автора (тесты/служебные).
+            folder = Path(self.config.tools.workspace) / "telegram" / str(chat_id)
         folder.mkdir(parents=True, exist_ok=True)
         # Наносекунды не дают двум photo.jpg из альбома перезаписать друг друга.
         path = folder / f"{time.time_ns()}_{name}"
@@ -3635,8 +6481,10 @@ class TelegramBot:
         logger.info(f"Telegram: файл сохранён {path} ({human_size(size)})")
         return path
 
+
     def _transcribe(self, path: Path) -> str:
         """Распознаёт голосовое: облако OpenAI, при сбое — локальный Whisper.
+
 
         Облако включено в ``engine: auto`` и не требует ffmpeg/скачивания
         модели. Если ключа нет или запрос не удался, локальный движок остаётся
@@ -3649,12 +6497,14 @@ class TelegramBot:
             build_hotwords,
         )
 
+
         stt_cfg = self.config.voice.stt
         engine = str(getattr(stt_cfg, "engine", "auto") or "auto").lower()
         hotwords = build_hotwords(self.config)
         providers = self.config.llm.providers
         gemini = providers.get("gemini")
         openai = providers.get("openai")
+
 
         if engine in ("auto", "gemini"):
             if gemini is not None and gemini.api_key:
@@ -3679,6 +6529,7 @@ class TelegramBot:
                     "не задан."
                 )
 
+
         if engine in ("auto", "openai"):
             if openai is not None and openai.api_key:
                 try:
@@ -3702,6 +6553,7 @@ class TelegramBot:
                     "не задан."
                 )
 
+
         with self._stt_lock:
             if self._stt is None:
                 self._stt = STTEngine(
@@ -3722,6 +6574,7 @@ class TelegramBot:
         audio = np.frombuffer(pcm, dtype=np.int16)
         return self._stt.transcribe(audio)
 
+
     # ------------------------------------------------------------ задача
     async def _react(
         self, chat_id: int, message_id: int | None, emoji: str
@@ -3732,40 +6585,176 @@ class TelegramBot:
         try:
             from telegram import ReactionTypeEmoji
 
+
             await self._app.bot.set_message_reaction(
                 chat_id=chat_id,
                 message_id=message_id,
                 reaction=[ReactionTypeEmoji(emoji=emoji)],
             )
+            session = self._ensure_sessions().get(int(chat_id)) or _current_session.get()
+            author = (
+                session.current_user_id if session is not None else None
+            ) or getattr(self, "_user_id", None)
+            if author:
+                try:
+                    self._user_store().add_reaction_by_telegram(
+                        int(author), int(message_id), emoji
+                    )
+                except (OSError, ValueError):
+                    pass
             return True
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"Telegram: реакция {emoji} не поставлена: {exc}")
             return False
 
-    async def _keep_typing(self, chat_id: int) -> None:
+
+    async def _on_message_reaction(self, update: Any, context: Any) -> None:
+        """Реакция пользователя на ответ бота — обратная связь без лишних слов."""
+        reaction = getattr(update, "message_reaction", None)
+        if reaction is None:
+            return
+        user = getattr(reaction, "user", None)
+        chat = getattr(reaction, "chat", None)
+        user_id = getattr(user, "id", None)
+        if not user_id:
+            return
+        if chat is not None and getattr(chat, "type", "") != "private":
+            return
+        if int(user_id) not in self.cfg.allowed_users and int(user_id) != self._admin_user_id():
+            return
+        emojis = [
+            str(getattr(item, "emoji", "") or "")
+            for item in (getattr(reaction, "new_reaction", None) or [])
+        ]
+        emoji = next((item for item in emojis if item), "")
+        message_id = int(getattr(reaction, "message_id", 0) or 0)
+        if not message_id:
+            return
+        try:
+            store = self._user_store()
+            row = next(
+                (
+                    item
+                    for item in store.messages(int(user_id))
+                    if int(item.get("tg_id") or 0) == message_id
+                    and str(item.get("role") or "") == "assistant"
+                ),
+                None,
+            )
+            if row is None:
+                return
+            store.set_feedback_by_telegram(int(user_id), message_id, emoji)
+            base = emoji.rstrip("\ufe0f")
+            positive = {"👍", "❤", "🔥", "🎉", "👏", "🤗", "😍", "💯", "🙏", "🥰", "😊"}
+            negative = {"👎", "💔", "😢", "😡", "🤬", "🥱", "🤮", "😞"}
+            if base in positive and self._emotions is not None:
+                self._emotions.observe("спасибо, мне очень нравится")
+            elif base in negative and self._emotions is not None:
+                self._emotions.observe("мне не нравится, это плохо")
+            if base in {"❤", "💯", "🙏"}:
+                text = str(row.get("text") or "").strip()
+                if text:
+                    from nemus.core.notes import NoteBook
+
+
+                    note = f"Пользователь отметил как важное: {text[:140]}"
+                    notebook = NoteBook(store.notes_path(int(user_id)))
+                    if not any(note[:80] in item for item in notebook.notes()):
+                        notebook.add(note)
+            logger.info(
+                f"Telegram: обратная связь от {user_id} — {emoji or 'снята'} "
+                f"на сообщение {message_id}"
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Telegram: обратная связь не обработана: {exc}")
+
+
+    async def _chat_action(self, chat_id: int, action: str = "typing") -> None:
+        """Служебное действие чата: сетевой сбой не должен срывать команду."""
+        try:
+            await self._app.bot.send_chat_action(chat_id, action)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+    async def _keep_typing(
+        self, chat_id: int, stop: asyncio.Event | None = None
+    ) -> None:
         """Держит статус «печатает…», пока агент думает и работает.
 
+
         Telegram сбрасывает действие через ~5 секунд, поэтому обновляем его
-        каждые 4 секунды. Задача отменяется, когда ответ отправлен.
+        каждые 4 секунды. ``stop`` позволяет завершить цикл до следующего
+        запроса: иначе действие, ушедшее уже после ответа, оставляло
+        «печатает…» на экране ещё несколько секунд.
         """
         while True:
+            if stop is not None and stop.is_set():
+                return
             try:
                 await self._app.bot.send_chat_action(chat_id, "typing")
             except Exception:  # noqa: BLE001
                 pass
+            if stop is not None:
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=4.0)
+                except asyncio.TimeoutError:
+                    continue
+                return
             await asyncio.sleep(4.0)
 
-    async def _run_task(
-        self, update: Any, text: str, images: list[str] | None = None
+
+    @staticmethod
+    async def _stop_typing(
+        typing: asyncio.Task | None, stop: asyncio.Event | None = None
     ) -> None:
+        """Гасит «печатает…»: задача завершается до отправки ответа."""
+        if typing is None:
+            return
+        if stop is not None:
+            stop.set()
+        typing.cancel()
+        try:
+            await typing
+        except asyncio.CancelledError:
+            pass
+
+
+    async def _run_task(
+        self,
+        update: Any,
+        text: str,
+        images: list[str] | None = None,
+        *,
+        voice_input: bool = False,
+        files: list[str] | None = None,
+    ) -> None:
+        message = getattr(update, "message", None)
         await self._run_task_for(
             chat_id=update.effective_chat.id,
             user_id=getattr(update.effective_user, "id", None),
-            message_id=getattr(update.message, "message_id", None),
+            message_id=getattr(message, "message_id", None),
             text=text,
             images=images,
+            voice_input=voice_input,
+            files=files,
             chat_type=getattr(update.effective_chat, "type", None),
+            # text уже включает склеенные части длинного сообщения,
+            # а message.text — только первую
+            source_text=text.strip()
+            or getattr(message, "text", None)
+            or getattr(message, "caption", None)
+            or "",
         )
+
+
+    def _reply_quote(self, chat_id: int, message_id: int | None) -> str:
+        """Короткая цитата исходного запроса вместо «Длинный запрос»."""
+        entry = getattr(self, "_task_sources", {}).get(chat_id)
+        if entry is None or entry[0] != message_id:
+            return ""
+        return quote_excerpt(entry[1])
+
 
     async def _send_final(
         self,
@@ -3775,15 +6764,17 @@ class TelegramBot:
         *,
         stopped: bool = False,
         rich: bool = True,
-    ) -> None:
+    ) -> int | None:
         """Финальный ответ: rich-сообщение, иначе текущий HTML-путь.
 
-        Rich-кнопки повторяют обычные «Повторить / Новый / Помощь», поэтому
-        привычное восстановление после ошибки не меняется.
+
+        Возвращает id последнего сообщения Telegram, чтобы админский веб-чат
+        мог править и удалять именно его.
         """
         rows = error_rows(True)
         api = self._api
         advanced = bool(getattr(self.cfg, "advanced_ui", True))
+        quote = self._reply_quote(chat_id, message_id)
         if rich and advanced and api is not None and api.available("sendRichMessage"):
             try:
                 markdown = build_rich_markdown(text, rows)
@@ -3793,30 +6784,183 @@ class TelegramBot:
                         "message_id": message_id,
                         "allow_sending_without_reply": True,
                     }
+                    if quote:
+                        reply_parameters["quote"] = quote
                 sent = await api.send_rich_message(
                     chat_id=chat_id,
                     rich_message={"markdown": markdown},
                     reply_parameters=reply_parameters,
                 )
                 if sent is not None:
-                    return
+                    return int(sent)
                 logger.info(
                     "Telegram: rich-ответ не принят — отправляю HTML-чанками"
                 )
             except RichTextTooLong as exc:
-                logger.info("Telegram: %s — отправляю HTML-чанками", exc)
+                logger.info(f"Telegram: {exc} — отправляю HTML-чанками")
             except Exception as exc:  # noqa: BLE001
                 logger.info(
-                    "Telegram: rich-ответ не отправлен (%s) — HTML-чанками",
-                    self._mask(str(exc)),
+                    "Telegram: rich-ответ не отправлен "
+                    f"({self._mask(str(exc))}) — HTML-чанками"
                 )
-        await start_message(
+        return await start_message(
             self._app.bot,
             chat_id,
             text,
             reply_to=message_id,
             reply_markup=self._keyboard(rows),
+            reply_quote=quote,
+            return_message_id=True,
         )
+
+
+    def _warm_voice(self) -> None:
+        """Греет Silero в фоне при старте: иначе первое ГС ждёт загрузку модели."""
+        if not getattr(self.cfg, "voice_replies", False):
+            return
+        try:
+            engine = str(getattr(self.config.voice.tts, "engine", ""))
+        except Exception:  # noqa: BLE001
+            return
+        if engine != "silero":
+            return
+
+
+        def run() -> None:
+            try:
+                from nemus.voice import silero
+
+
+                silero.ensure_model()
+                silero._load_model()
+                logger.info("Telegram: голос прогрет — первое ГС без загрузки модели")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Telegram: прогрев голоса не удался: {exc}")
+
+
+        threading.Thread(target=run, name="tts-warmup", daemon=True).start()
+
+
+    async def _send_voice_reply(self, chat_id: int, text: str) -> bool:
+        """Синтезирует и отправляет короткое голосовое с интонацией.
+
+
+        Текст чистится от кода, ссылок и разметки; слишком длинный ответ или
+        ответ без нормальной речи просто не озвучивается. Настройки голоса —
+        те же, что в разделе «Озвучка», а тон считается от текущих эмоций.
+        """
+        limit = int(getattr(self.cfg, "voice_reply_max_chars", 2000) or 2000)
+        speech = clip_for_speech(text, limit)
+        if len(speech) < VOICE_MIN_CHARS:
+            logger.info(
+                f"Telegram: голосовой ответ пропущен — речи мало ({len(speech)} символов)"
+            )
+            return False
+        logger.info(f"Telegram: готовлю голосовой ответ ({len(speech)} символов)")
+        full_length = len(" ".join(strip_for_speech(text).split()))
+        if len(speech) < full_length:
+            # Не молчим об обрезании: иначе кажется, что озвучена четверть ответа
+            logger.info(
+                f"Telegram: голосовой ответ сокращён до {len(speech)} из "
+                f"{full_length} символов (telegram.voice_reply_max_chars={limit})"
+            )
+        try:
+            path = await asyncio.to_thread(self._synthesize_voice, speech)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                f"Telegram: голосовой ответ не синтезирован: {self._mask(str(exc))}"
+            )
+            return False
+        send_path = Path(path)
+        converted: Path | None = None
+        # system TTS отдаёт WAV, а sendVoice ждёт OGG/MP3/M4A. ffmpeg уже
+        # используется для видео-кружков, поэтому конвертация не новая зависимость.
+        if send_path.suffix.lower() == ".wav":
+            converted = await asyncio.to_thread(self._wav_to_mp3, send_path)
+            if converted is not None:
+                send_path = converted
+        try:
+            from telegram import InputFile
+
+
+            with send_path.open("rb") as handle:
+                await self._app.bot.send_voice(
+                    chat_id=chat_id,
+                    voice=InputFile(handle, filename=send_path.name),
+                )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                f"Telegram: голосовое не отправлено: {self._mask(str(exc))}"
+            )
+            return False
+        finally:
+            Path(path).unlink(missing_ok=True)
+            if converted is not None:
+                converted.unlink(missing_ok=True)
+
+
+    @staticmethod
+    def _wav_to_mp3(source: Path) -> Path | None:
+        """Конвертирует WAV в MP3 для голосового сообщения; None — не вышло."""
+        target = source.with_suffix(".mp3")
+        try:
+            subprocess.run(
+                [
+                    _ffmpeg(),
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    str(source),
+                    str(target),
+                ],
+                check=True,
+                capture_output=True,
+                timeout=60,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Telegram: WAV→MP3 не удался: {exc}")
+            return None
+        return target if target.is_file() and target.stat().st_size else None
+
+
+    def _synthesize_voice(self, speech: str) -> Path:
+        """Синтез в отдельном потоке: edge-tts ходит в сеть и не должен ждать."""
+        from nemus.voice.tts import synthesize_lively
+
+
+        tts = self.config.voice.tts
+        mood = energy = hurt = 0
+        try:
+            from nemus.core.emotions import EmotionStore
+
+
+            state = EmotionStore(self.config.character.state_file).snapshot()
+            mood, energy, hurt = state.mood, state.energy, state.hurt
+        except Exception:  # noqa: BLE001
+            logger.debug("Голос: состояние эмоций недоступно", exc_info=True)
+        rate, volume, pitch = speech_style(
+            mood,
+            energy,
+            hurt,
+            base_rate=getattr(tts, "rate", "+0%"),
+            base_volume=getattr(tts, "volume", "+0%"),
+        )
+        providers = self.config.llm.providers
+        openai = providers.get("openai")
+        return synthesize_lively(
+            getattr(tts, "engine", "edge-tts"),
+            speech,
+            getattr(tts, "voice", "ru-RU-DmitryNeural"),
+            rate,
+            volume,
+            model=getattr(tts, "openai_model", ""),
+            api_key=str(getattr(openai, "api_key", "") or "") if openai else "",
+            pitch=pitch,
+        )
+
 
     async def _send_final_or_plain(
         self,
@@ -3827,20 +6971,108 @@ class TelegramBot:
         *,
         stopped: bool = False,
         rich: bool = True,
-    ) -> None:
+    ) -> int | None:
         """Отправляет финал; если разметка не ушла — оставляет простой текст."""
         try:
-            await self._send_final(
+            sent = await self._send_final(
                 chat_id, message_id, text, stopped=stopped, rich=rich
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "Telegram: финальный ответ не отправлен (%s) — показываю текстом",
-                self._mask(str(exc)),
+                "Telegram: финальный ответ не отправлен "
+                f"({self._mask(str(exc))}) — показываю текстом"
             )
             await progress.plain(text)
+            return None
         else:
             await progress.close()
+            return sent
+
+
+    def _rituals_asleep(self) -> bool:
+        """Спит ли она сейчас (ритуалы не запущены — не спит)."""
+        rituals = self._rituals
+        if rituals is None:
+            return False
+        try:
+            return bool(rituals.is_asleep())
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"Ритуалы: состояние сна не прочитано: {exc}")
+            return False
+
+    async def _explain_sleep(self, chat_id: int) -> None:
+        """Один раз за ночь объясняет тишину и даёт команду пробуждения."""
+        if self._rituals is None or self._app is None:
+            return
+        try:
+            until = self._rituals.sleep_until()
+        except Exception:  # noqa: BLE001
+            until = None
+        stamp = until.isoformat(timespec="minutes") if until else "night"
+        if self._sleep_notices.get(chat_id) == stamp:
+            return
+        self._sleep_notices[chat_id] = stamp
+        when = f" до {until:%H:%M}" if until is not None else ""
+        try:
+            await self._app.bot.send_message(
+                chat_id=chat_id,
+                text=f"Я сплю{when}. Разбудить — /wake.",
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._sleep_notices.pop(chat_id, None)
+            logger.debug(f"Telegram: не удалось объяснить сон: {exc}")
+
+
+    @asynccontextmanager
+    async def _task_slot(
+        self,
+        chat_id: int,
+        session: ChatSession | None = None,
+        *,
+        task_text: str = "",
+    ) -> AsyncIterator[None]:
+        """Очередь одного чата: номер задачи и размер только своей очереди."""
+        session = session or self._session_for(chat_id)
+        session.waiting += 1
+        lock = self._task_lock_for(chat_id)
+        try:
+            if lock.locked():
+                waiting = session.waiting
+                number = session.task_seq + waiting
+
+
+                def tasks_word(count: int) -> str:
+                    if count % 10 == 1 and count % 100 != 11:
+                        return "задача"
+                    if 2 <= count % 10 <= 4 and not 12 <= count % 100 <= 14:
+                        return "задачи"
+                    return "задач"
+
+
+                word = tasks_word(waiting)
+                current = session.current_task_id or session.task_seq
+                # Без контекста модель читает это как реплику пользователя.
+                quoted = " ".join(str(task_text or "").split())
+                follow = (
+                    f" Продолжай без цитаты: «{quoted[:160]}»."
+                    if quoted
+                    else ""
+                )
+                notice = (
+                    f"⏳ В этом чате выполняется задача №{current}; "
+                    f"ваша задача №{number} в очереди "
+                    f"(в очереди: {waiting} {word}).{follow}"
+                )
+                try:
+                    await self._app.bot.send_message(chat_id, notice)
+                except Exception as exc:  # noqa: BLE001
+                    # уведомление о очереди — не повод потерять саму задачу
+                    logger.warning(f"Telegram: не удалось сообщить об очереди: {exc}")
+            async with lock:
+                yield
+        finally:
+            session.waiting = max(0, session.waiting - 1)
+
 
     async def _run_task_for(
         self,
@@ -3852,58 +7084,88 @@ class TelegramBot:
         chat_type: str | None = None,
         retry: bool = False,
         observe: bool = True,
+        source_text: str = "",
+        voice_input: bool = False,
+        files: list[str] | None = None,
     ) -> None:
-        if self._task_lock is None:
-            self._task_lock = asyncio.Lock()
-        if self._task_lock.locked():
-            await self._app.bot.send_message(
-                chat_id,
-                "⏳ Ещё выполняю предыдущую задачу — это сообщение в очереди.",
+        # Ночью она спит: на обычные сообщения не отвечает (срочные команды
+        # и прощание — исключение). Тишина, а не «спящий» ответ на каждый чих.
+        if (
+            not NIGHT_URGENT_RE.search(text)
+            and not GOODNIGHT_RE.search(text)
+            and self._rituals_asleep()
+        ):
+            logger.info(
+                "Telegram: ночь — сообщение оставлено без ответа: " f"{text[:80]}"
             )
-        async with self._task_lock:
+            await self._explain_sleep(chat_id)
+            return
+        self._record_user_message(
+            user_id, chat_id, text, files=files, tg_id=message_id
+        )
+        session = self._session_for(chat_id)
+        async with self._task_slot(chat_id, session, task_text=text):
             # новая задача делает старые кнопки брейншторма неактуальными
+            session.brainstorm.pop(chat_id, None)
             self._brainstorm.pop(chat_id, None)
             try:
                 self._prepare_session(chat_id)
             except Exception:  # noqa: BLE001
                 logger.exception(
-                    "Telegram: не удалось переключить сессию чата %s", chat_id
+                    f"Telegram: не удалось переключить сессию чата {chat_id}"
                 )
             # Номер задачи и «что повторять» обновляем только когда задача
             # реально вошла в lock: queued-сообщение не должно перетирать
             # кнопку «Повторить» у ещё работающей задачи.
-            task_id = self._task_seq.get(chat_id, 0) + 1
-            self._task_seq[chat_id] = task_id
-            self._last_tasks[chat_id] = (
+            task_id = session.task_seq + 1
+            session.task_seq = task_id
+            last_task = (
                 text,
                 list(images or []),
                 message_id,
                 user_id,
             )
+            session.last_task = last_task
+            self._task_seq[chat_id] = task_id
+            self._last_tasks[chat_id] = last_task
+            if source_text:
+                session.task_sources = (message_id, source_text)
+                sources = getattr(self, "_task_sources", None)
+                if sources is None:
+                    sources = self._task_sources = {}
+                sources[chat_id] = (message_id, source_text)
+            session.last_task_id = task_id
             self._last_task_ids[chat_id] = task_id
+            session.current_task_id = task_id
+            session.current_task_chat = chat_id
+            session.current_user_id = user_id
+            session.current_message_id = message_id
             self._current_task_id = task_id
             self._current_task_chat = chat_id
             stop_event = threading.Event()
+            session.stop_event = stop_event
             self._stop_event = stop_event
             self._chat_id = chat_id
             self._user_id = user_id
             self._message_id = message_id
+            session.reaction_set = False
             self._reaction_set = False
-            self._notify_chat_id = chat_id
             # завершённый план прошлой задачи не должен висеть над новой:
             # незавершённый оставляем, чтобы «продолжай» не терял контекст
+            agent = session.agent or self.agent
             try:
-                previous = self.agent.todo.items
+                previous = agent.todo.items
                 if previous and all(item.status == "completed" for item in previous):
-                    self.agent.todo.clear()
+                    agent.todo.clear()
             except Exception:  # noqa: BLE001
                 pass
             # снимок нужен /btw: агентский поток уже будет менять history
-            self._active_context = {
+            session.active_context = {
                 "chat_id": chat_id,
                 "task": text,
-                "history": self._history_excerpt(),
+                "history": self._history_excerpt(agent=agent),
             }
+            self._active_context = session.active_context
             advanced = bool(getattr(self.cfg, "advanced_ui", True))
             use_draft = (
                 chat_type == "private"
@@ -3915,21 +7177,28 @@ class TelegramBot:
             progress: Any
             if use_draft:
                 progress = _DraftProgress(self._api, self._app.bot, chat_id)
+                session.draft_id = progress.draft_id
+                session.draft_chat_id = chat_id
                 self._draft_id = progress.draft_id
                 self._draft_chat_id = chat_id
             else:
                 progress = _Progress(self._app.bot, chat_id)
+            session.active_progress = progress
             self._active_progress = progress
             typing: asyncio.Task | None = None
+            typing_stop = asyncio.Event()
             agent_thread: threading.Thread | None = None
             # Всё выполнение задачи — включая финальную отправку и ранние
             # return — живёт внутри outer finally: статус не должен залипать
             # ни при ошибке, ни при отмене, ни при падении форматирования.
             try:
                 await progress.start("⏳ Думаю…")
-                typing = asyncio.create_task(self._keep_typing(chat_id))
+                typing = asyncio.create_task(
+                    self._keep_typing(chat_id, typing_stop)
+                )
                 queue: asyncio.Queue = asyncio.Queue()
                 loop = asyncio.get_running_loop()
+
 
                 def push(event: Any) -> None:
                     try:
@@ -3937,28 +7206,121 @@ class TelegramBot:
                     except RuntimeError:
                         pass  # бота остановили посреди задачи
 
-                def work() -> None:
-                    try:
-                        for event in self.agent.run(
-                            text, images=images, stop=stop_event, observe=observe
-                        ):
-                            push(event)
-                    except Exception as exc:  # noqa: BLE001
-                        push(AgentEvent(kind="error", error=str(exc)))
-                    finally:
-                        push(None)
 
+                def work() -> None:
+                    # Инструменты агента видели свой чат, даже когда два
+                    # агента работают одновременно в разных потоках.
+                    token = _current_session.set(session)
+                    agent_lock = session.agent_lock
+                    try:
+                        # Зависшая задача не должна навсегда занимать агента:
+                        # без таймаута следующая молча ждала бы её вечно.
+                        if not agent_lock.acquire(timeout=AGENT_LOCK_WAIT):
+                            push(
+                                AgentEvent(
+                                    kind="error",
+                                    error=(
+                                        "Предыдущая задача всё ещё висит. "
+                                        "Отправь /stop или перезапусти бота."
+                                    ),
+                                )
+                            )
+                            push(None)
+                            return
+                        from contextlib import nullcontext
+
+                        from nemus.core.notes import NoteBook
+                        from nemus.core.tools.notes_tools import note_context
+
+
+                        base_suffix = getattr(agent, "system_suffix", "")
+                        base_notes_file = getattr(
+                            agent, "notes_file_override", ""
+                        )
+                        session.base_system_suffix = base_suffix
+                        session.base_notes_file = base_notes_file
+                        notes_suffix = self._user_notes_suffix(user_id)
+                        notes_path = ""
+                        if user_id:
+                            try:
+                                notes_path = str(
+                                    self._user_store().notes_path(int(user_id))
+                                )
+                            except (OSError, ValueError):
+                                notes_path = ""
+                        if notes_suffix:
+                            agent.system_suffix = base_suffix + notes_suffix
+                        if notes_path:
+                            agent.notes_file_override = notes_path
+                        notebook_ctx = (
+                            note_context(NoteBook(notes_path))
+                            if notes_path
+                            else nullcontext()
+                        )
+                        try:
+                            with notebook_ctx:
+                                for event in agent.run(
+                                    text,
+                                    images=images,
+                                    stop=stop_event,
+                                    observe=observe,
+                                ):
+                                    push(event)
+                        except Exception as exc:  # noqa: BLE001
+                            push(AgentEvent(kind="error", error=str(exc)))
+                        finally:
+                            if notes_suffix:
+                                agent.system_suffix = base_suffix
+                            agent.notes_file_override = base_notes_file
+                            agent_lock.release()
+                            push(None)
+                    finally:
+                        _current_session.reset(token)
+
+
+                ctx = copy_context()
+                ctx.run(_current_session.set, session)
                 agent_thread = threading.Thread(
-                    target=work, name="telegram-agent", daemon=True
+                    target=ctx.run, args=(work,), name="telegram-agent", daemon=True
                 )
+                session.agent_thread = agent_thread
                 self._agent_thread = agent_thread
                 agent_thread.start()
+
 
                 final_text = ""
                 error = ""
                 stopped = False
+                silent_since = time.monotonic()
+                warned = False
+                stalled = False
                 while True:
-                    event = await queue.get()
+                    try:
+                        event = await asyncio.wait_for(
+                            queue.get(), timeout=STALL_POLL_SECONDS
+                        )
+                    except asyncio.TimeoutError:
+                        silent = time.monotonic() - silent_since
+                        if silent >= STALL_LIMIT_SECONDS:
+                            stalled = True
+                            logger.warning(
+                                f"Telegram: задача в чате {chat_id} висит "
+                                f"{silent:.0f} с — останавливаю"
+                            )
+                            stop_event.set()
+                            break
+                        if not warned and silent >= STALL_WARN_SECONDS:
+                            warned = True
+                            logger.warning(
+                                f"Telegram: задача в чате {chat_id} молчит "
+                                f"{silent:.0f} с"
+                            )
+                            await progress.note(
+                                "⏳ Работаю дольше обычного — продолжаю"
+                            )
+                        continue
+                    silent_since = time.monotonic()
+                    warned = False
                     if event is None:
                         break
                     if event.kind == "assistant_delta":
@@ -3971,6 +7333,9 @@ class TelegramBot:
                         await progress.tail("", force=True)
                     elif event.kind == "assistant_text":
                         final_text = final_text or event.text
+                    elif event.kind == "notice":
+                        # например, переход на другую бесплатную модель
+                        await progress.note(event.text)
                     elif event.kind == "tool_call":
                         await progress.note(f"🔧 {event.tool_name}")
                     elif event.kind == "tool_result":
@@ -3985,6 +7350,21 @@ class TelegramBot:
                     elif event.kind == "error":
                         error = event.error or event.text
 
+
+                # Ответ уже готов: гасим «печатает…» ДО отправки, иначе
+                # действие в полёте возвращало индикатор после сообщения.
+                await self._stop_typing(typing, typing_stop)
+
+
+                if stalled:
+                    await progress.fail(
+                        error_text(
+                            "Задача зависла и была остановлена. "
+                            "Попробуй ещё раз или напиши короче."
+                        ),
+                        reply_markup=self._error_keyboard(chat_id),
+                    )
+                    return
                 if stopped:
                     final_text = (final_text or "").strip()
                     stopped_text = (
@@ -3992,14 +7372,18 @@ class TelegramBot:
                         if final_text
                         else "⏹ Остановила задачу."
                     )
-                    await self._send_final_or_plain(
+                    record_id = self._record_assistant_message(
+                        user_id, chat_id, stopped_text
+                    )
+                    sent_id = await self._send_final_or_plain(
                         progress,
                         chat_id,
                         message_id,
                         stopped_text,
                         stopped=True,
-                        rich=chat_type == "private",
+                        rich=chat_type == "private" and not use_draft,
                     )
+                    self._link_telegram_id(user_id, record_id, sent_id)
                     return
                 if error:
                     await progress.fail(
@@ -4019,6 +7403,9 @@ class TelegramBot:
                 groups = parse_choices(final_text) or parse_grilling_choices(
                     final_text
                 )
+                record_id = self._record_assistant_message(
+                    user_id, chat_id, final_text
+                )
                 if groups:
                     await self._send_brainstorm(
                         chat_id,
@@ -4028,43 +7415,77 @@ class TelegramBot:
                         chat_type=chat_type,
                     )
                     return
-                await self._send_final_or_plain(
+                wants_voice = voice_input or asks_for_voice(source_text)
+                if wants_voice:
+                    logger.info(
+                        "Telegram: голос запрошен — "
+                        f"чат {chat_type}, голосовые включены: "
+                        f"{bool(getattr(self.cfg, 'voice_replies', False))}"
+                    )
+                if (
+                    chat_type == "private"
+                    and wants_voice
+                    and getattr(self.cfg, "voice_replies", False)
+                ):
+                    # Синтез стартует до отправки текста: короткий финал уходит
+                    # первым, а голос не ждёт конца разметки и отправки.
+                    asyncio.create_task(
+                        self._send_voice_reply(chat_id, final_text)
+                    )
+                sent_id = await self._send_final_or_plain(
                     progress,
                     chat_id,
                     message_id,
                     final_text,
-                    rich=chat_type == "private",
+                    rich=chat_type == "private" and not use_draft,
                 )
+                self._link_telegram_id(user_id, record_id, sent_id)
                 await self._maybe_show_first_hint(chat_id)
                 # Агент в общем наборе инструментов часто отвечает эмодзи в тексте,
                 # а не вызывает react_telegram. Спрашиваем отдельно и ставим сами,
                 # только если агент уже не поставил реакцию.
-                if message_id and not self._reaction_set:
+                if message_id and not session.reaction_set:
                     asyncio.create_task(
                         self._auto_react(text, final_text, chat_id, message_id)
                     )
             finally:
-                if typing is not None:
-                    typing.cancel()
-                    try:
-                        await typing
-                    except asyncio.CancelledError:
-                        pass
-                await self._cancel_stop_note()
+                await self._stop_typing(typing, typing_stop)
+                await self._cancel_stop_note(session)
                 await progress.close()
                 self._clear_download_rows(chat_id)
-                self._chat_id = None
-                self._user_id = None
-                self._message_id = None
-                self._active_progress = None
-                self._active_context = None
-                self._draft_id = None
-                self._draft_chat_id = None
-                self._stop_event = None
-                self._current_task_id = None
-                self._current_task_chat = None
+                finished_context = session.active_context
+                session.active_progress = None
+                session.active_context = None
+                session.draft_id = None
+                session.draft_chat_id = None
+                session.stop_event = None
+                session.current_task_id = None
+                session.current_task_chat = None
+                session.current_user_id = None
+                session.current_message_id = None
+                session.reaction_set = False
+                if session.agent_thread is agent_thread:
+                    session.agent_thread = None
+                if self._active_progress is progress:
+                    self._active_progress = None
+                if self._active_context is finished_context:
+                    self._active_context = None
+                if self._draft_chat_id == chat_id:
+                    self._draft_id = None
+                    self._draft_chat_id = None
+                if self._stop_event is stop_event:
+                    self._stop_event = None
+                if self._current_task_id == task_id:
+                    self._current_task_id = None
+                    self._current_task_chat = None
+                if self._chat_id == chat_id:
+                    self._chat_id = None
+                    self._user_id = None
+                    self._message_id = None
+                    self._reaction_set = False
                 if agent_thread is not None and self._agent_thread is agent_thread:
                     self._agent_thread = None
+
 
     # ---------------------------------------------------------- настройки
     def _autostart_state(self, *, force: bool = False) -> bool | None:
@@ -4075,6 +7496,7 @@ class TelegramBot:
         try:
             from nemus import telegram_autostart
 
+
             if not telegram_autostart.supported():
                 value = None
             else:
@@ -4084,6 +7506,7 @@ class TelegramBot:
         self._autostart_cached = value
         self._autostart_cached_at = now
         return value
+
 
     def _settings_markup(
         self,
@@ -4113,6 +7536,7 @@ class TelegramBot:
             )
         )
 
+
     def _settings_text(
         self,
         section_id: str,
@@ -4134,6 +7558,7 @@ class TelegramBot:
                 self._autostart_state() if section_id == "telegram" else None
             ),
         )
+
 
     async def _show_settings(
         self,
@@ -4192,6 +7617,7 @@ class TelegramBot:
         if sent is not None and getattr(sent, "message_id", None) is not None:
             self._settings_message[chat_id] = int(sent.message_id)
 
+
     async def _show_edit_prompt(
         self,
         chat_id: int,
@@ -4204,6 +7630,8 @@ class TelegramBot:
         query: Any | None = None,
     ) -> None:
         """Переводит панель в режим ожидания текстового значения."""
+        # Живой опрос брейншторма не должен перехватить значение настройки.
+        self._brainstorm.pop(chat_id, None)
         self._settings_pending[chat_id] = (section_id, field_id, index, page)
         text = (
             f"<b>✏️ {label}</b>\n\n"
@@ -4226,14 +7654,24 @@ class TelegramBot:
             chat_id, text, parse_mode="HTML", reply_markup=markup
         )
 
+
     def _save_settings(self, mutate: Any) -> tuple[bool, str]:
         """Применяет изменение к живому конфигу и сразу пишет копию в YAML.
+
 
         Без ``get_config(reload=True)``: перечитывание файла, keyring и
         переменных окружения на каждое нажатие кнопки было заметно медленным.
         """
         before = self.config.model_copy(deep=True)
-        ok, message = mutate(self.config)
+        try:
+            ok, message = mutate(self.config)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Telegram: изменение настроек упало")
+            self.config = before
+            self.cfg = before.telegram
+            if hasattr(self, "agent"):
+                self.agent.config = before
+            return False, f"Не удалось изменить настройку: {exc}"
         if not ok:
             return False, message
         disk = self.config.model_copy(deep=True)
@@ -4252,13 +7690,20 @@ class TelegramBot:
         self._skill_names = None
         return True, message
 
+
     async def _cmd_cancel(self, update: Any, context: Any) -> None:
         if not self._authorized(update):
             await self._deny(update)
             return
         chat_id = update.effective_chat.id
+        brainstorm = self._brainstorm.pop(chat_id, None)
         pending = self._settings_pending.pop(chat_id, None)
         if pending is None:
+            if brainstorm is not None:
+                await update.message.reply_text(
+                    "⏹ Брейншторм отменён. Можете сразу написать новую задачу."
+                )
+                return
             await update.message.reply_text("Сейчас нечего отменять.")
             return
         section_id, _field_id, _index, page = pending
@@ -4269,6 +7714,7 @@ class TelegramBot:
             message_id=self._settings_message.get(chat_id),
             toast="Ввод отменён",
         )
+
 
     def _start_webapp_tunnel(self) -> None:
         """Поднимает публичный туннель выбранного провайдера."""
@@ -4295,11 +7741,13 @@ class TelegramBot:
         try:
             from nemus.core.webapp_tunnel import CloudflaredTunnel, NgrokTunnel
 
+
             local_url = f"http://127.0.0.1:{self._webapp.bound_port}"
             timeout = float(
                 getattr(self.cfg, "web_app_tunnel_timeout", 45) or 45
             )
             download = bool(getattr(self.cfg, "web_app_tunnel_download", True))
+
 
             def make_tunnel() -> Any:
                 if provider == "ngrok":
@@ -4324,8 +7772,10 @@ class TelegramBot:
                     timeout=timeout,
                 )
 
+
             tunnel = make_tunnel()
             self._tunnel = tunnel
+
 
             def _bring_up() -> None:
                 nonlocal tunnel
@@ -4383,12 +7833,14 @@ class TelegramBot:
                     tunnel = make_tunnel()
                     self._tunnel = tunnel
 
+
             self._tunnel_thread = threading.Thread(
                 target=_bring_up, name="webapp-tunnel", daemon=True
             )
             self._tunnel_thread.start()
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"Туннель: не удалось создать: {exc}")
+
 
     def _schedule_webapp_menu(self, url: str) -> None:
         """Обновляет кнопку меню из фонового потока туннеля."""
@@ -4400,8 +7852,10 @@ class TelegramBot:
         except RuntimeError:
             pass
 
+
     async def _sync_webapp_menu(self, url: str) -> None:
         """Ставит актуальный URL в Web App-кнопку меню Telegram.
+
 
         Quick Tunnel меняет адрес при каждом перезапуске. Старая кнопка
         остаётся в чате и даёт ERR_NAME_NOT_RESOLVED, поэтому обновляем её,
@@ -4411,6 +7865,7 @@ class TelegramBot:
         if not target or target == self._menu_url_synced:
             return
         from telegram import MenuButtonWebApp, WebAppInfo
+
 
         updated = 0
         # Кнопка может быть задана как общая, так и отдельно для владельца.
@@ -4439,6 +7894,7 @@ class TelegramBot:
             self._menu_url_synced = target
             logger.info(f"Telegram: кнопка Web App обновлена на {target}")
 
+
     def _web_app_url(self) -> str:
         """Публичный HTTPS-адрес Mini App: конфиг или авттуннель."""
         url = (getattr(self.cfg, "web_app_url", "") or "").strip()
@@ -4450,6 +7906,7 @@ class TelegramBot:
             if public:
                 return public
         return ""
+
 
     async def _cmd_panel(self, update: Any, context: Any) -> None:
         """`/panel` — настройки в Telegram Mini App."""
@@ -4480,6 +7937,7 @@ class TelegramBot:
         if url:
             from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
+
             keyboard = InlineKeyboardMarkup(
                 [
                     [
@@ -4502,6 +7960,7 @@ class TelegramBot:
                 logger.warning(f"Telegram: Web App не отправлен ({self._mask(str(exc))}) — inline fallback")
         await self._show_settings(chat_id, "root")
 
+
     async def _apply_settings_text(
         self, update: Any, text: str
     ) -> bool:
@@ -4515,6 +7974,7 @@ class TelegramBot:
             return False
         section_id, field_id, index, page = pending
         user_id = getattr(getattr(update, "effective_user", None), "id", None)
+
 
         def mutate(cfg: Config) -> tuple[bool, str]:
             if field_id == "__mcp_add__":
@@ -4533,10 +7993,12 @@ class TelegramBot:
                 return False, "Нельзя убрать свой ID — потеряешь доступ к боту."
             return True, message
 
+
         ok, message = self._save_settings(mutate)
         if not ok:
             await update.message.reply_text(f"❌ {message}")
             return True
+
 
         self._settings_pending.pop(chat_id, None)
         if field_id == "__mcp_add__":
@@ -4554,6 +8016,7 @@ class TelegramBot:
             )
         return True
 
+
     async def _on_settings_callback(self, query: Any) -> None:
         """Кнопки панели настроек: обычные callback-запросы, без виджетов."""
         message = getattr(query, "message", None)
@@ -4565,6 +8028,7 @@ class TelegramBot:
         chat_id = int(chat_id)
         parts = str(getattr(query, "data", "") or "").split(":")
         action = parts[1] if len(parts) > 1 else ""
+
 
         if action == "c":
             self._settings_pending.pop(chat_id, None)
@@ -4601,6 +8065,7 @@ class TelegramBot:
                 cfg.skills.enabled = not cfg.skills.enabled
                 return True, "Скиллы включены" if cfg.skills.enabled else "Скиллы выключены"
 
+
             ok, message = self._save_settings(mutate_skills)
             await self._show_settings(
                 chat_id, "skills", query=query, toast=message[:180]
@@ -4622,6 +8087,7 @@ class TelegramBot:
             try:
                 from nemus import telegram_autostart
 
+
                 ok, error = telegram_autostart.set_enabled(not state)
             except Exception as exc:  # noqa: BLE001
                 ok, error = False, str(exc)
@@ -4640,12 +8106,14 @@ class TelegramBot:
                 await query.answer("Поле не найдено", show_alert=True)
                 return
 
+
             def mutate(cfg: Config) -> tuple[bool, str]:
                 if action == "t":
                     return settings_ui.toggle_field(cfg, item)
                 if action == "y":
                     return settings_ui.cycle_field(cfg, item)
                 return settings_ui.step_field(cfg, item, 1 if action == "+" else -1)
+
 
             ok, message = self._save_settings(mutate)
             await self._show_settings(
@@ -4681,8 +8149,10 @@ class TelegramBot:
                 return
             name = entries[index][0]
 
+
             def mutate(cfg: Config) -> tuple[bool, str]:
                 return settings_ui.toggle_skill(cfg, name)
+
 
             ok, message = self._save_settings(mutate)
             await self._show_settings(
@@ -4726,11 +8196,13 @@ class TelegramBot:
                 await query.answer("Кнопка устарела", show_alert=True)
                 return
 
+
             def mutate(cfg: Config) -> tuple[bool, str]:
                 if not 0 <= index < len(cfg.mcp.servers):
                     return False, "Сервер исчез."
                 cfg.mcp.servers[index].enabled = not cfg.mcp.servers[index].enabled
                 return True, "Сохранено."
+
 
             ok, message = self._save_settings(mutate)
             await query.answer(message[:180])
@@ -4776,11 +8248,13 @@ class TelegramBot:
                 await query.answer("Кнопка устарела", show_alert=True)
                 return
 
+
             def mutate(cfg: Config) -> tuple[bool, str]:
                 if not 0 <= index < len(cfg.mcp.servers):
                     return False, "Сервер исчез."
                 cfg.mcp.servers.pop(index)
                 return True, "Сервер удалён."
+
 
             ok, message = self._save_settings(mutate)
             await self._show_settings(
@@ -4788,6 +8262,7 @@ class TelegramBot:
             )
             return
         await query.answer("Кнопка устарела")
+
 
     # -------------------------------------------------------------- отмена
     def _request_stop(
@@ -4798,35 +8273,60 @@ class TelegramBot:
         task_id: int | None = None,
     ) -> bool:
         """Ставит отмену текущей задачи, если сигнал относится именно к ней."""
-        event = self._stop_event
-        if (
-            event is None
-            or self._current_task_chat != chat_id
-            or self._current_task_id is None
-        ):
+        session = self._ensure_sessions().get(int(chat_id))
+        event = (
+            session.stop_event
+            if session and session.stop_event
+            else getattr(self, "_stop_event", None)
+        )
+        current_chat = (
+            session.current_task_chat
+            if session
+            else getattr(self, "_current_task_chat", None)
+        )
+        current_id = (
+            session.current_task_id
+            if session
+            else getattr(self, "_current_task_id", None)
+        )
+        draft = session.draft_id if session else getattr(self, "_draft_id", None)
+        if event is None or current_chat != chat_id or current_id is None:
             return False
-        if task_id is not None and task_id != self._current_task_id:
+        if task_id is not None and task_id != current_id:
             return False
-        if draft_id is not None and draft_id != self._draft_id:
+        if draft_id is not None and draft_id != draft:
             return False
         if event.is_set():
             return True
         event.set()
         self._deny_pending_confirmations(chat_id)
-        progress = self._active_progress
+        progress = (
+            session.active_progress if session else getattr(self, "_active_progress", None)
+        )
         if progress is not None:
             try:
-                self._stop_note_task = asyncio.get_running_loop().create_task(
+                note_task = asyncio.get_running_loop().create_task(
                     progress.note("⏹ Останавливаю…")
                 )
+                if session is not None:
+                    session.stop_note_task = note_task
+                else:
+                    self._stop_note_task = note_task
             except RuntimeError:
                 pass  # задача уже завершилась
         return True
 
-    async def _cancel_stop_note(self) -> None:
+
+    async def _cancel_stop_note(self, session: ChatSession | None = None) -> None:
         """Гасит заметку Stop до закрытия прогресса, чтобы не было гонки."""
-        task = getattr(self, "_stop_note_task", None)
-        self._stop_note_task = None
+        if session is None:
+            session = self._current_session()
+        if session is not None:
+            task = session.stop_note_task
+            session.stop_note_task = None
+        else:
+            task = getattr(self, "_stop_note_task", None)
+            self._stop_note_task = None
         if task is None or task.done():
             return
         task.cancel()
@@ -4837,15 +8337,25 @@ class TelegramBot:
         except Exception:  # noqa: BLE001
             pass
 
+
     def _deny_pending_confirmations(self, chat_id: int) -> None:
         """Отклоняет все ждущие подтверждения этого чата."""
         prefix = f"{chat_id}:"
         for key, (future, _text) in list(self._pending.items()):
             if key.startswith(prefix) and not future.done():
                 future.set_result(False)
+        asks = getattr(self, "_pending_asks", {})
+        for key, (future, _text, _options) in list(asks.items()):
+            if key.startswith(prefix) and not future.done():
+                future.set_result("")
+
 
     async def _on_raw_update(self, update: Any, context: Any) -> None:
         """Неизвестные PTB поля Update: остановка генерации."""
+        # Остановка генерации — тоже действие: чужой человек в группе не
+        # должен уметь прервать задачу владельца.
+        if not self._authorized(update):
+            return
         kwargs = getattr(update, "api_kwargs", None) or {}
         stopped = kwargs.get("stopped_message_generation")
         if isinstance(stopped, dict):
@@ -4863,9 +8373,11 @@ class TelegramBot:
                     draft_id = None
                 self._request_stop(int(chat_id), draft_id=draft_id)
 
+
     # -------------------------------------------------------- подтверждение
     def _wait_confirm_future(self, future: Any) -> bool:
         """Ждёт ответа на кнопку, не блокируя Stop дольше четверти секунды.
+
 
         ``td:``-согласие приходит как ``asyncio.Future`` из event loop бота,
         обычное подтверждение — как ``concurrent.futures.Future``. У обоих
@@ -4877,11 +8389,13 @@ class TelegramBot:
         if isinstance(future, asyncio.Future):
             loop = self._loop
 
+
             async def resolve() -> bool:
                 remaining = max(0.1, deadline - asyncio.get_running_loop().time())
                 return bool(
                     await asyncio.wait_for(asyncio.shield(future), timeout=remaining)
                 )
+
 
             try:
                 waiter = asyncio.run_coroutine_threadsafe(resolve(), loop)
@@ -4889,7 +8403,8 @@ class TelegramBot:
                 return False
         try:
             while True:
-                if self._stop_event is not None and self._stop_event.is_set():
+                stop_event = self._state("stop_event")
+                if stop_event is not None and stop_event.is_set():
                     return False
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -4904,10 +8419,179 @@ class TelegramBot:
             if waiter is not future and not waiter.done():
                 waiter.cancel()
 
+
+    def _ask_user(self, question: str, options: list[str]) -> str:
+        """Задаёт вопрос инлайн-кнопками, не завершая задачу.
+
+
+        Вызывается из потока агента через инструмент ``ask_user``. Ответ
+        приходит из ``_on_ask_callback`` и возвращается модели как результат
+        инструмента; после этого агент продолжает с того же места.
+        """
+        session = self._current_session()
+        chat_id = session.chat_id if session else self._chat_id
+        user_id = (
+            session.current_user_id if session else None
+        ) or self._user_id
+        if chat_id is None or user_id is None or self._loop is None:
+            return ""
+        try:
+            future = asyncio.run_coroutine_threadsafe(
+                self._ask_inline(chat_id, user_id, question, options),
+                self._loop,
+            )
+            return self._wait_answer_future(future)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Telegram: вопрос по ходу работы не отправлен: {exc}")
+            return ""
+
+
+    def _wait_answer_future(self, future: Any) -> str:
+        """Ждёт ответ, не блокируя Stop дольше четверти секунды."""
+        deadline = time.monotonic() + ASK_TIMEOUT + 30
+        try:
+            while True:
+                stop_event = self._state("stop_event")
+                if stop_event is not None and stop_event.is_set():
+                    return ""
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return ""
+                try:
+                    return str(future.result(timeout=min(0.25, remaining)) or "")
+                except TimeoutError:
+                    continue
+                except Exception:  # noqa: BLE001
+                    return ""
+        finally:
+            if not future.done():
+                future.cancel()
+
+
+    async def _ask_inline(
+        self,
+        chat_id: int,
+        user_id: int,
+        question: str,
+        options: list[str],
+    ) -> str:
+        """Показывает вопрос с кнопками и ждёт выбора одного варианта."""
+        key = f"{int(chat_id)}:{int(user_id)}:{time.time_ns()}"
+        future: asyncio.Future = self._loop.create_future()
+        original = (
+            f"❓ {str(question or '').strip()}\n\n"
+            "Выбери кнопку или просто напиши свой ответ."
+        )[:3500]
+        rows = [
+            [(str(option), f"ask:{key}:{index}")]
+            for index, option in enumerate(options[:6])
+        ]
+        rows.append([("✖ Отмена", f"ask:{key}:cancel")])
+        markup = self._keyboard(rows)
+        self._pending_asks[key] = (future, original, list(options[:6]))
+        message: Any = None
+        timed_out = False
+        try:
+            try:
+                message = await self._app.bot.send_message(
+                    chat_id, original[:3900], reply_markup=markup
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Telegram: не удалось задать вопрос: {exc}")
+                if not future.done():
+                    future.set_result("")
+                return ""
+
+
+            deadline = self._loop.time() + ASK_TIMEOUT
+            while True:
+                stop_event = self._stop_event_for(chat_id)
+                if stop_event is not None and stop_event.is_set():
+                    if not future.done():
+                        future.set_result("")
+                    return ""
+                remaining = deadline - self._loop.time()
+                if remaining <= 0:
+                    timed_out = True
+                    if not future.done():
+                        future.set_result("")
+                    return ""
+                try:
+                    answer = await asyncio.wait_for(
+                        asyncio.shield(future), timeout=min(0.25, remaining)
+                    )
+                    return str(answer or "")
+                except asyncio.TimeoutError:
+                    continue
+        finally:
+            self._pending_asks.pop(key, None)
+            if timed_out and message is not None:
+                try:
+                    await self._app.bot.send_message(
+                        chat_id,
+                        "⌛ Вопрос без ответа — продолжаю с безопасным "
+                        "умолчанием. Если нужно иначе, просто напиши.",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            if message is not None:
+                try:
+                    await message.edit_reply_markup(reply_markup=None)
+                except Exception:  # noqa: BLE001
+                    pass
+
+
+    async def _on_ask_callback(self, query: Any, data: str) -> None:
+        """Разбирает ``ask:<chat>:<user>:<ns>:<index>`` и отвечает агенту."""
+        parts = data.split(":")
+        if len(parts) != 5 or parts[0] != "ask":
+            await query.answer("Кнопка устарела")
+            return
+        key = ":".join(parts[1:4])
+        choice = parts[4]
+        chat_id = getattr(query.message, "chat_id", None)
+        if chat_id is None:
+            chat_id = getattr(getattr(query.message, "chat", None), "id", None)
+        user_id = getattr(query.from_user, "id", None)
+        if not key.startswith(f"{chat_id}:{user_id}:"):
+            await query.answer("Кнопка не для этого чата", show_alert=True)
+            return
+        entry = self._pending_asks.get(key)
+        if entry is None:
+            await query.answer("Кнопка устарела")
+            try:
+                await query.edit_message_reply_markup(reply_markup=None)
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        future, original, options = entry
+        if choice == "cancel":
+            answer = ""
+            # Отмена вопроса — это отмена задачи, а не «продолжай с
+            # умолчанием»: без этого агент ещё полминуты думает и работает
+            # после нажатия «Отмена».
+            self._request_stop(int(chat_id))
+        else:
+            try:
+                answer = options[int(choice)]
+            except (ValueError, IndexError):
+                await query.answer("Кнопка устарела")
+                return
+        if not future.done():
+            future.set_result(answer)
+        await query.answer((answer or "Отменено")[:190])
+        try:
+            suffix = f"\n\n👉 {answer}" if answer else "\n\n✖ Отменено"
+            await query.edit_message_text(original + suffix, reply_markup=None)
+        except Exception:  # noqa: BLE001
+            pass
+
+
     def _confirm(self, tool: Any, args: dict[str, Any]) -> bool:
         """Спрашивает разрешение кнопками (вызывается из потока агента)."""
-        chat_id = self._chat_id
-        user_id = self._user_id
+        session = self._current_session()
+        chat_id = session.chat_id if session else self._chat_id
+        user_id = (session.current_user_id if session else None) or self._user_id
         if chat_id is None or user_id is None or self._loop is None:
             return False
         try:
@@ -4920,6 +8604,7 @@ class TelegramBot:
                 if allowed:
                     from nemus.core.tools.torrents import grant_torrent_consent
 
+
                     args.update(grant_torrent_consent(tool, args, True))
                 return allowed
             future = asyncio.run_coroutine_threadsafe(
@@ -4930,10 +8615,12 @@ class TelegramBot:
             logger.warning(f"Telegram: подтверждение не получено: {exc}")
             return False
 
+
     async def _ask_confirm(
         self, chat_id: int, user_id: int, tool: Any, args: dict[str, Any]
     ) -> bool:
         from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
 
         # Ключ привязан к чату и автору: чужую кнопку нельзя нажать из
         # другого чата или под другой учёткой, даже если она ещё жива.
@@ -4965,7 +8652,8 @@ class TelegramBot:
         try:
             deadline = self._loop.time() + CONFIRM_TIMEOUT
             while True:
-                if self._stop_event is not None and self._stop_event.is_set():
+                stop_event = self._stop_event_for(chat_id)
+                if stop_event is not None and stop_event.is_set():
                     stopped = True
                     if not future.done():
                         future.set_result(False)
@@ -4982,9 +8670,8 @@ class TelegramBot:
                     )
                 except asyncio.TimeoutError:
                     continue
-                if not allowed and (
-                    self._stop_event is not None and self._stop_event.is_set()
-                ):
+                stop_event = self._stop_event_for(chat_id)
+                if not allowed and stop_event is not None and stop_event.is_set():
                     stopped = True
                 return allowed
         except asyncio.TimeoutError:
@@ -5004,10 +8691,12 @@ class TelegramBot:
                 except Exception:  # noqa: BLE001
                     pass
 
+
     def _ask_torrent(
         self, chat_id: int, user_id: int, text: str
     ) -> asyncio.Future[bool]:
         """Спрашивает согласие на торрент инлайн-кнопками ``td:``.
+
 
         Возвращает future сразу, чтобы вызывающий мог ждать её в своём потоке.
         Ключ в ``_pending`` привязан к чату и человеку; тот же ключ разбирает
@@ -5045,6 +8734,7 @@ class TelegramBot:
             raise
         return future
 
+
     async def _wait_torrent(
         self,
         chat_id: int,
@@ -5069,9 +8759,11 @@ class TelegramBot:
                     future.set_result(False)
                 return False
 
+
             deadline = loop.time() + CONFIRM_TIMEOUT
             while True:
-                if self._stop_event is not None and self._stop_event.is_set():
+                stop_event = self._stop_event_for(chat_id)
+                if stop_event is not None and stop_event.is_set():
                     stopped = True
                     if not future.done():
                         future.set_result(False)
@@ -5106,10 +8798,12 @@ class TelegramBot:
                 except Exception:  # noqa: BLE001
                     pass
 
+
     async def _callback_message(
         self, query: Any, text: str, reply_markup: Any | None = None
     ) -> None:
         """Ответ на кнопку: в группе — ephemeral, иначе обычное сообщение.
+
 
         Telegram требует отдельно ответить на callback query. В группе
         сначала отправляем ephemeral и только при успехе отвечаем на
@@ -5136,8 +8830,8 @@ class TelegramBot:
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.info(
-                    "Telegram: ephemeral не отправлен (%s) — отвечаю alert'ом",
-                    self._mask(str(exc)),
+                    "Telegram: ephemeral не отправлен "
+                    f"({self._mask(str(exc))}) — отвечаю alert'ом"
                 )
                 await query.answer(text[:200], show_alert=True)
                 return
@@ -5151,10 +8845,12 @@ class TelegramBot:
             self._app.bot, int(chat_id), text, reply_markup=reply_markup
         )
 
+
     async def _callback_edit(
         self, query: Any, text: str, reply_markup: Any | None = None
     ) -> None:
         """Показывает следующий экран справки в том же сообщении.
+
 
         В личке редактируем исходное сообщение, чтобы навигация не плодила
         новые сообщения. Если отредактировать нельзя (старое сообщение,
@@ -5189,6 +8885,7 @@ class TelegramBot:
             await start_message(
                 self._app.bot, int(chat_id), text, reply_markup=reply_markup
             )
+
 
     async def _cleanup_preview(
         self, query: Any, *, yes: str, back: str
@@ -5229,6 +8926,7 @@ class TelegramBot:
             ),
         )
 
+
     async def _cleanup_run(self, query: Any, *, back: str) -> None:
         """Удаляет старые файлы и показывает итог."""
         chat = getattr(getattr(query, "message", None), "chat", None)
@@ -5257,6 +8955,7 @@ class TelegramBot:
         await self._callback_edit(
             query, text, self._keyboard([[("⬅️ Назад", back)]])
         )
+
 
     async def _on_ux_callback(self, update: Any, query: Any) -> None:
         """Кнопки подсказок: действия вложений, помощь и примеры."""
@@ -5360,16 +9059,18 @@ class TelegramBot:
             return
         if action == "new":
             chat_id = query.message.chat_id
-            lock = getattr(self, "_task_lock", None)
-            if lock is not None and lock.locked():
+            lock = self._task_lock_for(chat_id)
+            if lock.locked():
                 await query.answer(
                     "Сначала дождись завершения текущей задачи",
                     show_alert=True,
                 )
                 return
+            self._brainstorm.pop(chat_id, None)
             self._clear_pending_attachments(chat_id)
             self._new_session_for_chat(chat_id)
             self._last_tasks.pop(chat_id, None)
+            getattr(self, "_task_sources", {}).pop(chat_id, None)
             self._last_task_ids.pop(chat_id, None)
             await self._callback_message(
                 query,
@@ -5425,6 +9126,32 @@ class TelegramBot:
             return
         await query.answer("Кнопка устарела")
 
+
+    async def _on_context_callback(self, query: Any, data: str) -> None:
+        """Кнопка контекста: ctx:use:<session_id>."""
+        parts = data.split(":")
+        if len(parts) != 3 or parts[1] != "use" or not parts[2].isdigit():
+            await query.answer("Кнопка устарела")
+            return
+        message = getattr(query, "message", None)
+        chat = getattr(message, "chat", None)
+        chat_id = getattr(chat, "id", None)
+        if chat_id is None:
+            await query.answer("Не поняла, из какого это чата", show_alert=True)
+            return
+        ok, text = self._switch_context(int(chat_id), int(parts[2]))
+        await query.answer(text, show_alert=not ok)
+        if not ok:
+            return
+        try:
+            await query.edit_message_text(
+                self._contexts_text(int(chat_id)),
+                reply_markup=self._contexts_markup(int(chat_id)),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"Telegram: список контекстов не обновлён: {exc}")
+
+
     async def _on_callback(self, update: Any, context: Any) -> None:
         query = update.callback_query
         if query is None:
@@ -5433,6 +9160,12 @@ class TelegramBot:
             await query.answer("Доступ запрещён", show_alert=True)
             return
         data = query.data or ""
+        if data.startswith("ctx:"):
+            await self._on_context_callback(query, data)
+            return
+        if data.startswith("ask:"):
+            await self._on_ask_callback(query, data)
+            return
         if data.startswith("bs:"):
             await self._on_brainstorm_callback(query)
             return
@@ -5480,6 +9213,7 @@ class TelegramBot:
         except Exception:  # noqa: BLE001
             pass
 
+
     async def _on_torrent_callback(self, query: Any, data: str) -> None:
         """Разбирает ``td:<chat>:<user>:<ns>:y|n`` и решает future согласия."""
         parts = data.split(":")
@@ -5521,17 +9255,20 @@ class TelegramBot:
         except Exception:  # noqa: BLE001
             pass
 
+
     # -------------------------------------------------------------- отправка
     async def _send_file(
         self, chat_id: int, path: Path, kind: str, caption: str
     ) -> tuple[bool, str]:
         """Отправляет файл, повторяя таймауты и падая в документ.
 
+
         Большие видео на медленном канале штатно упираются в write timeout.
         Один повтор часто проходит, а если нет — документ отправляется без
         серверной обработки видео и почти всегда доходит.
         """
         from telegram.error import NetworkError, TimedOut
+
 
         kind = (kind or "auto").strip().lower()
         if kind == "auto":
@@ -5547,6 +9284,7 @@ class TelegramBot:
                     logger.warning(f"Telegram: видео-кружок не готов: {exc}")
                     return False, f"Не удалось отправить файл: {exc}"
 
+
             for attempt in (1, 2):
                 try:
                     await self._send_once(chat_id, path, kind, caption, note_path)
@@ -5554,13 +9292,12 @@ class TelegramBot:
                 except Exception as exc:  # noqa: BLE001
                     if attempt == 1 and isinstance(exc, (TimedOut, NetworkError)):
                         logger.warning(
-                            "Telegram: файл %s не отправлен (попытка 1/2): %s — "
-                            "повторяю через секунду",
-                            path.name,
-                            exc,
+                            f"Telegram: файл {path.name} не отправлен "
+                            f"(попытка 1/2): {exc} — повторяю через секунду"
                         )
                         await asyncio.sleep(1.0)
                         continue
+
 
                     if kind != "document":
                         # Видео/фото/аудио после таймаута часто проходит
@@ -5570,22 +9307,21 @@ class TelegramBot:
                                 chat_id, path, "document", caption, note_path
                             )
                             logger.info(
-                                "Telegram: %s отправлен документом после ошибки: %s",
-                                path.name,
-                                exc,
+                                f"Telegram: {path.name} отправлен документом "
+                                f"после ошибки: {exc}"
                             )
                             return True, (
                                 f"Отправлено документом в Telegram: {path.name}"
                             )
                         except Exception as fallback_exc:  # noqa: BLE001
                             logger.warning(
-                                "Telegram: файл %s не отправлен даже документом: %s",
-                                path.name,
-                                fallback_exc,
+                                f"Telegram: файл {path.name} не отправлен даже "
+                                f"документом: {fallback_exc}"
                             )
                             return False, (
                                 f"Не удалось отправить файл: {fallback_exc}"
                             )
+
 
                     logger.warning(f"Telegram: файл {path} не отправлен: {exc}")
                     return False, f"Не удалось отправить файл: {exc}"
@@ -5596,6 +9332,7 @@ class TelegramBot:
                 except OSError:
                     pass
 
+
     async def _send_once(
         self,
         chat_id: int,
@@ -5605,6 +9342,7 @@ class TelegramBot:
         note_path: Path | None,
     ) -> None:
         from telegram import InputFile
+
 
         if kind == "video_note":
             if note_path is None:
@@ -5618,6 +9356,7 @@ class TelegramBot:
                     length=512,
                 )
             return
+
 
         with path.open("rb") as fh:
             if kind == "photo":
@@ -5645,6 +9384,9 @@ class TelegramBot:
                     document=InputFile(fh, filename=path.name),
                     caption=caption,
                 )
+
+
+
 
 
 __all__ = [

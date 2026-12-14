@@ -206,6 +206,16 @@ _ERROR_REASONS = {
 _ERROR_PREFIX = re.compile(
     r"^(?:[A-Za-z_]\w*\.)*([A-Za-z_]\w*):\s*(.*)$"
 )
+#: строка вида ``gemini/gemini-3.5-flash: ...`` — имя модели в сводке провайдеров
+_MODEL_PREFIX = re.compile(r"^([a-z_][\w-]*/[\w./:-]+):\s*(.*)$", re.IGNORECASE)
+_ATTEMPT_SUFFIX = re.compile(r"\s*\(попытка\s+\d+/\d+\)\s*$", re.IGNORECASE)
+_PROVIDER_SUMMARY = "Все провайдеры"
+#: в сокращённых причинах эти слова значат: речь о лимите, а не о поломке
+_LIMIT_REASON_MARKERS = ("лимит", "квота", "429", "перегружен")
+_RETRY_DELAY_RE = re.compile(r'["\']?retrydelay["\']?\s*:\s*["\']?(\d+)s', re.I)
+_PAUSE_SECONDS_RE = re.compile(r"пауза после лимита ещё\s+(\d+)\s*с", re.I)
+_RETRY_SECONDS_RE = re.compile(r"повторить через\s+(\d+)\s*с", re.I)
+_RESET_HOURS_RE = re.compile(r"сброс через\s*~\s*(\d+)\s*ч", re.I)
 
 
 def _redact_paths(text: str) -> str:
@@ -215,8 +225,63 @@ def _redact_paths(text: str) -> str:
     return text
 
 
+def _format_wait(seconds: int) -> str:
+    """Одна строка с короткой паузой или долгим лимитом одного маршрута."""
+    if seconds >= 3600:
+        return f"квота исчерпана, сброс через ~{seconds // 3600} ч"
+    return f"лимит 429, повторить через {seconds} с"
+
+
+def _short_reason(detail: str) -> str:
+    """Сжать причину до одной строки, сохранив пользовательский смысл."""
+    low = detail.lower()
+    if "upstream_provider_shared_pool" in low:
+        return "429: общий пул провайдера перегружен, нужен свой ключ"
+    if (
+        "ratelimit" in low
+        or "429" in detail
+        or "quota" in low
+        or "resource_exhausted" in low
+        or "лимит" in low
+        or "квота" in low
+    ):
+        for pattern in (
+            _RETRY_DELAY_RE,
+            _PAUSE_SECONDS_RE,
+            _RETRY_SECONDS_RE,
+        ):
+            hint = pattern.search(detail)
+            if hint:
+                return _format_wait(int(hint.group(1)))
+        hours = _RESET_HOURS_RE.search(detail)
+        if hours:
+            return f"квота исчерпана, сброс через ~{hours.group(1)} ч"
+        return "лимит 429 провайдера"
+    match = _ERROR_PREFIX.match(detail)
+    if match:
+        kind, rest = match.group(1), match.group(2).strip()
+        if kind in _ERROR_REASONS:
+            return _ERROR_REASONS[kind]
+        detail = rest or "Ошибка выполнения"
+    return re.sub(r"\s+", " ", detail).strip()
+
+
+def _join_seconds(values: list[str]) -> str:
+    """Перечислить секунды через запятую и «и» перед последним значением."""
+    if len(values) == 1:
+        return values[0]
+    if len(values) == 2:
+        return f"{values[0]} и {values[1]}"
+    return ", ".join(values[:-1]) + f" и {values[-1]}"
+
+
 def error_text(error: str) -> str:
-    """Короткая человеческая причина без стектрейса и путей."""
+    """Короткая причина без стектрейса и путей, со всеми провайдерами.
+
+    Раньше бралась только последняя строка ``ProviderError``. Из-за этого
+    пользователь видел gemma (последний фолбэк), а не исчерпанную квоту
+    Gemini — настоящую причину сбоя.
+    """
     lines = [
         line.strip()
         for line in (error or "").splitlines()
@@ -228,18 +293,90 @@ def error_text(error: str) -> str:
         if not line.startswith("Traceback")
         and not re.match(r'^File ".*", line \d+', line)
     ]
-    reason = lines[-1] if lines else "Неизвестная ошибка"
-    match = _ERROR_PREFIX.match(reason)
-    if match:
-        kind, detail = match.group(1), match.group(2).strip()
-        reason = _ERROR_REASONS.get(kind, detail or "Ошибка выполнения")
-    reason = _redact_paths(reason)
-    reason = re.sub(r"\s+", " ", reason).strip()
-    reason = reason[:300] or "Неизвестная ошибка"
+    if len(lines) > 1 and lines[0].startswith(_PROVIDER_SUMMARY):
+        lines = lines[1:]
+
+    reasons: list[str] = []
+    seen: set[str] = set()
+    for line in lines:
+        clean = _ATTEMPT_SUFFIX.sub("", line).strip()
+        model = ""
+        match = _MODEL_PREFIX.match(clean)
+        if match:
+            model, clean = match.group(1), match.group(2).strip()
+        short = _redact_paths(_short_reason(clean))
+        short = re.sub(r"\s+", " ", short).strip()[:160]
+        reason = f"{model}: {short}" if model else short
+        if reason and reason not in seen:
+            seen.add(reason)
+            reasons.append(reason)
+
+    text = "\n".join(reasons[:3])[:500] or "Неизвестная ошибка"
+
+    short_waits: list[str] = []
+    long_waits: list[tuple[str, int]] = []
+    shared_pool = False
+    for reason in reasons:
+        low = reason.lower()
+        seconds = _RETRY_SECONDS_RE.search(reason)
+        if seconds:
+            value = f"{int(seconds.group(1))} с"
+            if value not in short_waits:
+                short_waits.append(value)
+        hours = _RESET_HOURS_RE.search(reason)
+        if hours:
+            model = _MODEL_PREFIX.match(reason)
+            long_waits.append(
+                (model.group(1) if model else "", int(hours.group(1)))
+            )
+        if "общий пул" in low:
+            shared_pool = True
+
+    limited = bool(
+        short_waits
+        or long_waits
+        or shared_pool
+        or any(
+            marker in reason.lower()
+            for reason in reasons
+            for marker in _LIMIT_REASON_MARKERS
+        )
+    )
+    if not limited:
+        advice = "Попробуй повторить или сформулируй проще."
+    else:
+        parts = []
+        if short_waits:
+            parts.append(
+                f"Короткие паузы: {_join_seconds(short_waits)} — "
+                "повтор после них имеет смысл."
+            )
+        if long_waits:
+            model, hours = long_waits[0]
+            where = f"У маршрута {model}" if model else "У одного из маршрутов"
+            parts.append(f"{where} дневной лимит, сброс ~{hours} ч.")
+        # Быстрый путь тоже может упереться в тот же бесплатный лимит
+        # (у Gemini это 20 запросов в день на модель), поэтому обещать его
+        # работоспособность нельзя — иначе сообщение вводит в заблуждение.
+        parts.append(
+            "Это лимит отдельных моделей, а не поломка Немуси: "
+            "бесплатные квоты маленькие, а одна задача — это много запросов."
+        )
+        if shared_pool:
+            parts.append("Для общего пула добавь свой ключ или выбери другую модель.")
+        elif short_waits:
+            parts.append(
+                "Повтори после коротких пауз или добавь свой ключ / выбери "
+                "другую модель."
+            )
+        else:
+            parts.append("Добавь свой ключ или выбери другую модель.")
+        advice = " ".join(parts)
+
     return (
         "Не получилось выполнить задачу.\n\n"
-        f"{reason}\n\n"
-        "Попробуй повторить или сформулируй проще."
+        f"{text}\n\n"
+        f"{advice}"
     )
 
 

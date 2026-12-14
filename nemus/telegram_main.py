@@ -23,11 +23,18 @@ import signal
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 from nemus.config import Config, get_config, load_config
 from nemus.core.factory import Core, build_core
 from nemus.core.llm import warm_up
 from nemus.core.telegram_bot import TelegramBot
+from nemus.utils.instance_lock import (
+    acquire_headless_lock,
+    gui_running,
+    headless_running,
+    release_headless_lock,
+)
 from nemus.utils.logger import logger, setup_logging
 
 #: heartbeat для Docker healthcheck: обновляется, пока жив polling
@@ -93,8 +100,15 @@ def _health_ok(path: Path, max_age: float = HEALTH_MAX_AGE) -> bool:
 
 def _load(argv: list[str] | None) -> tuple[Config, argparse.Namespace]:
     args = _parse_args(argv)
+    if args.config is None:
+        from nemus.core.bootstrap import ensure_layout
+
+        ensure_layout()
     config = load_config(args.config) if args.config else get_config()
     setup_logging(config.logging.level, config.logging.file)
+    from nemus.core.diagnostics import log_startup_warnings
+
+    log_startup_warnings(config)
     return config, args
 
 
@@ -181,6 +195,35 @@ def _start_bot_with_retry(bot: TelegramBot, stop: threading.Event) -> bool:
     return False
 
 
+def _forward_module_event(bot: TelegramBot, event: Any) -> None:
+    """Событие модуля → Telegram. Вызывается из потока шины модулей.
+
+    В чат попадают только события, которые модуль явно перечислил в
+    ``telegram_events``. Игровой чат/лог (``chat_events``) остаётся в файле
+    модуля и в GUI, а не спамит в Telegram. Служебные события вроде
+    ``memory_indexed`` тоже остаются в логе.
+    """
+    manager = getattr(getattr(bot, "core", None), "modules", None)
+    if manager is None:
+        return
+    try:
+        manifest = manager.manifest(str(getattr(event, "module_id", "")))
+    except Exception:  # noqa: BLE001
+        manifest = None
+    if manifest is None or not manifest.agent.enabled:
+        return
+    if str(getattr(event, "name", "")) not in set(manifest.agent.telegram_events):
+        return
+    data = getattr(event, "data", {}) or {}
+    text = str(data.get("text") or data.get("message") or "").strip()
+    head = f"🔌 {event.module_id}: {event.name}"
+    body = f"{head}\n{text[:500]}" if text else head
+    if not bot.send_text(body, owner=True):
+        logger.debug(
+            f"Событие модуля {event.module_id} не отправлено в Telegram"
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     """Точка входа headless-бота. Возвращает код выхода процесса."""
     config, args = _load(argv)
@@ -202,11 +245,42 @@ def main(argv: list[str] | None = None) -> int:
         logger.error(f"Нет свежего heartbeat ({path}) — бот не работает.")
         return 1
 
+    # Если открыт GUI, headless не нужен: два ядра поднимают два экземпляра
+    # игрового бота с одним ником, и они выкидывают друг друга из мира.
+    gui_pid = gui_running()
+    if gui_pid:
+        logger.info(
+            f"Открыт GUI (pid {gui_pid}) — headless-бот не запускается."
+        )
+        return 0
+    other = headless_running()
+    if other and other != os.getpid():
+        logger.info(
+            f"Headless-бот уже работает (pid {other}) — второй не нужен."
+        )
+        return 0
+
     logger.info("Запуск Telegram-бота без GUI…")
     core: Core | None = None
     bot: TelegramBot | None = None
     stop = threading.Event()
     _install_signals(stop)
+    acquire_headless_lock()
+
+    def _watch_for_gui() -> None:
+        """Уступает управление, как только открылось окно Немуси."""
+        while not stop.wait(2.0):
+            pid = gui_running()
+            if not pid:
+                continue
+            logger.info(
+                f"Открыт GUI (pid {pid}) — headless уступает управление "
+                "и завершается, чтобы не дублировать игровой модуль."
+            )
+            stop.set()
+            return
+
+    threading.Thread(target=_watch_for_gui, name="gui-watch", daemon=True).start()
     try:
         # MCP не должен задерживать готовность polling: подключим в фоне.
         core = build_core(config, system_suffix="", mcp_async=True)
@@ -230,6 +304,10 @@ def main(argv: list[str] | None = None) -> int:
                     )
 
             core.reminder.on_fire = _notify
+        if core.modules is not None:
+            core.modules.subscribe(
+                lambda event: _forward_module_event(bot, event)
+            )
 
         health = _health_path(config)
         try:
@@ -258,8 +336,8 @@ def main(argv: list[str] | None = None) -> int:
             if process_ok and api_ok:
                 if down_since:
                     logger.info(
-                        "Telegram: связь восстановлена после %.0f с простоя.",
-                        now - down_since,
+                        "Telegram: связь восстановлена после "
+                        f"{now - down_since:.0f} с простоя."
                     )
                 down_since = 0.0
                 next_notice = 0.0
@@ -274,22 +352,23 @@ def main(argv: list[str] | None = None) -> int:
                 next_recover = now
                 next_notice = now + NOTICE_EVERY
                 if process_ok:
-                    logger.error(
+                    # Штатное самовосстановление: кратковременный сбой сети
+                    # не ошибка приложения (раньше автопилот присылал это
+                    # в чат как «ошибка в логе»).
+                    logger.warning(
                         "Telegram: Bot API не отвечает — держу процесс и "
                         "перезапущу бота, если простой затянется."
                     )
                 else:
                     logger.error(
-                        "Telegram: polling/поток бота не отвечает (%s) — "
-                        "держу процесс и восстанавливаю.",
-                        bot.health_report(),
+                        "Telegram: polling/поток бота не отвечает "
+                        f"({bot.health_report()}) — держу процесс и восстанавливаю."
                     )
 
             down_for = now - down_since
             if down_for >= RESTART_AFTER:
-                logger.error(
-                    "Telegram: недоступен %.0f с — перезапускаю бота.",
-                    down_for,
+                logger.warning(
+                    f"Telegram: недоступен {down_for:.0f} с — перезапускаю бота."
                 )
                 try:
                     bot.stop()
@@ -304,8 +383,7 @@ def main(argv: list[str] | None = None) -> int:
                 except OSError as exc:
                     logger.warning(f"Не удалось записать heartbeat {health}: {exc}")
                 logger.info(
-                    "Telegram: бот снова работает после простоя %.0f с.",
-                    down_for,
+                    f"Telegram: бот снова работает после простоя {down_for:.0f} с."
                 )
                 down_since = 0.0
                 next_notice = 0.0
@@ -333,9 +411,8 @@ def main(argv: list[str] | None = None) -> int:
             if now >= next_notice:
                 next_notice = now + NOTICE_EVERY
                 logger.warning(
-                    "Telegram: недоступен %.0f с — перезапуск через %.0f с.",
-                    down_for,
-                    RESTART_AFTER - down_for,
+                    f"Telegram: недоступен {down_for:.0f} с — перезапуск через "
+                    f"{RESTART_AFTER - down_for:.0f} с."
                 )
         return 0
     except KeyboardInterrupt:
@@ -350,6 +427,11 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:  # noqa: BLE001
                 logger.exception("Не удалось остановить Telegram-бота")
         if core is not None:
+            if core.modules is not None:
+                try:
+                    core.modules.close()
+                except Exception:  # noqa: BLE001
+                    logger.exception("Не удалось остановить модули")
             try:
                 core.llm.close()
             except Exception:  # noqa: BLE001
@@ -377,6 +459,7 @@ def main(argv: list[str] | None = None) -> int:
             _health_path(config).unlink(missing_ok=True)
         except OSError:
             pass
+        release_headless_lock()
         logger.info("Headless-бот остановлен.")
 
 

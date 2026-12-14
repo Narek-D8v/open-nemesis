@@ -31,6 +31,7 @@ class SettingField:
     label: str
     kind: Kind = "text"
     choices: tuple[Any, ...] = ()
+    placeholder: str = ""
     secret: bool = False
     minimum: float = 0
     maximum: float = 0
@@ -54,7 +55,15 @@ class SettingSection:
 def _provider_fields() -> tuple[SettingField, ...]:
     # У ollama и llama_cpp нет API-ключей: они работают локально. В GUI
     # группа ключей для llama.cpp тоже скрыта, а для ollama ключ не нужен.
-    remote = ("openrouter", "gemini", "anthropic", "openai")
+    remote = (
+        "openrouter",
+        "gemini",
+        "anthropic",
+        "openai",
+        "groq",
+        "cerebras",
+        "nvidia_nim",
+    )
     return tuple(
         SettingField(
             id=f"key_{name}",
@@ -196,6 +205,12 @@ _VOICE_FIELDS = (
         "bool",
     ),
     SettingField(
+        "companion_quiet_enabled",
+        ("voice", "companion", "quiet_hours_enabled"),
+        "Тихие часы озвучки",
+        "bool",
+    ),
+    SettingField(
         "companion_quiet_start",
         ("voice", "companion", "quiet_hours_start"),
         "Тихие часы с",
@@ -311,10 +326,20 @@ _CHARACTER_FIELDS = (
         "bool",
     ),
     SettingField(
-        "ch_quiet_start", ("character", "quiet_hours_start"), "Тихие часы с"
+        "ch_quiet_enabled",
+        ("character", "quiet_hours_enabled"),
+        "Тихие часы (не писать первой)",
+        "bool",
     ),
     SettingField(
-        "ch_quiet_end", ("character", "quiet_hours_end"), "Тихие часы до"
+        "ch_quiet_start",
+        ("character", "quiet_hours_start"),
+        "Не писать первой с",
+    ),
+    SettingField(
+        "ch_quiet_end",
+        ("character", "quiet_hours_end"),
+        "Не писать первой до",
     ),
 )
 
@@ -324,7 +349,7 @@ _TTS_FIELDS = (
         ("voice", "tts", "engine"),
         "Движок синтеза",
         "choice",
-        ("edge-tts", "openai", "system"),
+        ("edge-tts", "silero", "openai", "system"),
     ),
     SettingField("tts_voice", ("voice", "tts", "voice"), "Голос"),
     SettingField(
@@ -363,7 +388,7 @@ _SPOTIFY_FIELDS = (
 _TELEGRAM_FIELDS = (
     SettingField("tg_enabled", ("telegram", "enabled"), "Бот включён", "bool"),
     SettingField("tg_token", ("telegram", "token"), "Токен бота", secret=True),
-    SettingField("tg_users", ("telegram", "allowed_users"), "ID пользователей", "ids"),
+
     SettingField(
         "tg_groups", ("telegram", "allow_groups"), "Отвечать в группах", "bool"
     ),
@@ -376,6 +401,26 @@ _TELEGRAM_FIELDS = (
     SettingField("tg_hints", ("telegram", "hints_enabled"), "Подсказки и примеры", "bool"),
     SettingField(
         "tg_advanced", ("telegram", "advanced_ui"), "Живой ответ и rich", "bool"
+    ),
+    SettingField(
+        "tg_voice_replies",
+        ("telegram", "voice_replies"),
+        "Голосовые ответы",
+        "bool",
+        hint=(
+            "Голосом она отвечает, когда ты сам прислал голосовое или прямо "
+            "попросил вслух; код и длинные тексты не озвучиваются."
+        ),
+    ),
+    SettingField(
+        "tg_voice_chars",
+        ("telegram", "voice_reply_max_chars"),
+        "Лимит озвучки",
+        "step",
+        minimum=100,
+        maximum=4000,
+        step=100,
+        unit=" симв.",
     ),
     SettingField(
         "tg_size",
@@ -535,8 +580,72 @@ _AUTOPILOT_FIELDS = (
         maximum=100,
         step=1,
     ),
-    SettingField("auto_quiet_start", ("autopilot", "quiet_hours_start"), "Тихие часы с"),
-    SettingField("auto_quiet_end", ("autopilot", "quiet_hours_end"), "Тихие часы до"),
+        SettingField(
+        "auto_quiet_enabled",
+        ("autopilot", "quiet_hours_enabled"),
+        "Тихие часы автопилота",
+        "bool",
+    ),
+    SettingField(
+        "auto_quiet_start",
+        ("autopilot", "quiet_hours_start"),
+        "Тихие часы автопилота с",
+    ),
+    SettingField(
+        "auto_quiet_end",
+        ("autopilot", "quiet_hours_end"),
+        "Тихие часы автопилота до",
+    ),
+)
+
+_RITUAL_FIELDS = (
+    SettingField(
+        "rit_enabled", ("rituals", "enabled"), "Ритуалы включены", "bool"
+    ),
+    SettingField("rit_morning", ("rituals", "morning"), "Утренний ритуал"),
+    SettingField("rit_evening", ("rituals", "evening"), "Вечерний итог"),
+    SettingField(
+        "rit_quiet_enabled",
+        ("rituals", "quiet_hours_enabled"),
+        "Тихие часы (сон)",
+        "bool",
+    ),
+    SettingField("rit_night", ("rituals", "night_start"), "Сон с"),
+    SettingField("rit_night_end", ("rituals", "night_end"), "Сон до"),
+    SettingField("rit_dreams", ("rituals", "dreams"), "Писать сны", "bool"),
+)
+
+_STICKER_FIELDS = (
+    SettingField(
+        "st_enabled",
+        ("stickers", "enabled"),
+        "Стикеры включены",
+        "bool",
+        hint="Нужен провайдер изображений с референсом; генерация тратит кредиты.",
+    ),
+    SettingField(
+        "st_own",
+        ("stickers", "use_own"),
+        "Свои стикеры",
+        "bool",
+        hint=(
+            "Использовать её собственный набор, сгенерированный по референсу. "
+            "Выключи, чтобы она брала стикеры только из наборов по ссылкам."
+        ),
+    ),
+    SettingField("st_title", ("stickers", "pack_title"), "Название набора"),
+    SettingField(
+        "st_reference", ("stickers", "reference"), "Референс внешности"
+    ),
+    SettingField(
+        "st_max",
+        ("stickers", "max_per_pack"),
+        "Стикеров в наборе",
+        "step",
+        minimum=1,
+        maximum=120,
+        step=1,
+    ),
 )
 
 _HEALING_FIELDS = (
@@ -603,11 +712,31 @@ SECTIONS: tuple[SettingSection, ...] = (
         "Правила и самостоятельность: замечает активность и говорит первой.",
     ),
     SettingSection("healing", "Self-healing", "🩹", _HEALING_FIELDS),
+    SettingSection(
+        "rituals",
+        "Ритуалы и сны",
+        "🌙",
+        _RITUAL_FIELDS,
+        "Утро и вечер — один раз в сутки; ночью она молчит и может писать сны в дневник.",
+    ),
+    SettingSection(
+        "stickers",
+        "Стикеры",
+        "🖼",
+        _STICKER_FIELDS,
+        "Один набор по референсу внешности; имя набора дополнится _by_<bot>.",
+    ),
     SettingSection("tts", "Озвучка", "🔊", _TTS_FIELDS),
     SettingSection("spotify", "Spotify", "🎵", _SPOTIFY_FIELDS),
     SettingSection("telegram", "Telegram", "✈️", _TELEGRAM_FIELDS),
     SettingSection("tools", "Инструменты", "🛠", _TOOLS_FIELDS),
     SettingSection("mcp", "MCP", "🧩", _MCP_FIELDS),
+    SettingSection(
+        "call",
+        "Звонок",
+        "🎧",
+        note="Голосовой разговор с Немучей в Mini App: тапнула — говоришь, отпустила — слушаешь ответ.",
+    ),
     SettingSection("skills", "Скиллы", "📚"),
     SettingSection("about", "О программе", "ℹ️"),
 )
@@ -659,6 +788,31 @@ def _ensure_llm_provider(cfg: Config, path: tuple[str, ...]) -> None:
         name = path[2]
         if name not in cfg.llm.providers:
             cfg.llm.providers[name] = ProviderConfig()
+
+
+def _provider_default_model(provider: str) -> str:
+    """Первая бесплатная модель провайдера — для смены провайдера.
+
+    Без этого провайдер менялся, а ``default_model`` оставался от старого
+    (``gemini/...`` при выбранном Groq) — и запросы шли не туда.
+    """
+    from nemus.core.providers.models import static_models
+
+    models = static_models(provider)
+    for name, is_free in models:
+        if is_free:
+            return name
+    return models[0][0] if models else ""
+
+
+def _apply_provider_model(cfg: Config, provider: str) -> None:
+    """Подбирает модель нового провайдера, если старая от другого."""
+    current = str(getattr(cfg.llm, "default_model", "") or "").strip()
+    if current.startswith(f"{provider}/"):
+        return
+    replacement = _provider_default_model(provider)
+    if replacement:
+        cfg.llm.default_model = replacement
 
 
 def field_value(cfg: Config, field: SettingField) -> Any:
@@ -753,6 +907,8 @@ def apply_text(cfg: Config, field: SettingField, raw: str) -> tuple[bool, str]:
         if match is None:
             return False, "Недопустимое значение."
         _set(cfg, field.path, match)
+        if field.path == ("llm", "default_provider"):
+            _apply_provider_model(cfg, str(match))
         return True, "Сохранено."
     if field.kind == "bool":
         lowered = text.lower()
@@ -790,6 +946,8 @@ def cycle_field(cfg: Config, field: SettingField) -> tuple[bool, str]:
         index = -1
     new = values[(index + 1) % len(values)]
     _set(cfg, field.path, new)
+    if field.path == ("llm", "default_provider"):
+        _apply_provider_model(cfg, str(new))
     return True, str(new)
 
 
@@ -892,7 +1050,14 @@ def render(
             from nemus.core.emotions import EmotionStore, summary_text
 
             state = EmotionStore(cfg.character.state_file).snapshot()
-            lines.append(_esc(summary_text(cfg, state)))
+            card = summary_text(cfg, state)
+            # Причины обиды — цитатой, а не «> причиной»: в HTML-карточке
+            # этот маркер виден буквально и читается как мусор.
+            card = "\n".join(
+                f"«{line[2:].strip()}»" if line.startswith("> ") else line
+                for line in card.splitlines()
+            )
+            lines.append(_esc(card))
             lines.append("")
         except Exception:  # noqa: BLE001
             pass
@@ -925,6 +1090,18 @@ def render(
         lines.append("")
         lines.append(f"MCP включён: {'да' if cfg.mcp.enabled else 'нет'}")
         lines.append(f"Обновление: {cfg.mcp.refresh_seconds} с")
+        return "\n".join(lines)
+
+    if section_id == "call":
+        lines.extend(
+            [
+                "Открой мини-приложение (кнопка «Открыть» под /panel) и "
+                "выбери вкладку «Звонок».",
+                "",
+                "В звонке работает тот же разговор, что в чате: скажи вслух "
+                "задачу или просто поговори с ней.",
+            ]
+        )
         return "\n".join(lines)
 
     if section_id == "about":
