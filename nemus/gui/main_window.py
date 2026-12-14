@@ -10,19 +10,21 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QIcon,
+    QKeySequence,
     QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
+    QShortcut,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
     QFrame,
     QHBoxLayout,
     QInputDialog,
     QLabel,
-    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
@@ -34,7 +36,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from nemus.config import save_config
+from nemus import __version__
+from nemus.config import PROJECT_ROOT, save_config
+from nemus.core import security, telemetry
 from nemus.core.agent import AgentEvent
 from nemus.core.download_events import (
     DownloadEvent,
@@ -49,8 +53,9 @@ from nemus.core.providers.hf_download import (
 from nemus.core.skill_commands import parse_skill_commands
 from nemus.core.skills import load_skills, skill_highlights
 from nemus.core.state import AssistState
-from nemus.gui import i18n
-from nemus.gui.dialogs import ConfirmDialog, SettingsDialog
+from nemus.gui import i18n, theme
+from nemus.gui.dialogs import SettingsDialog
+from nemus.gui.palette import CommandPalette, PaletteAction
 from nemus.gui.theme import (
     ACCENT_PRIMARY,
     ACCENT_SECONDARY,
@@ -62,6 +67,8 @@ from nemus.gui.theme import (
 )
 from nemus.gui.widgets.chat import ChatView
 from nemus.gui.widgets.elide import ElidedLabel
+from nemus.gui.widgets.mentions import MentionSuggester
+from nemus.gui.widgets.pill_input import PillInput
 from nemus.gui.widgets.skill_suggest import SkillSuggester
 from nemus.gui.widgets.waveform import WaveformWidget
 from nemus.gui.worker import AgentWorker
@@ -78,6 +85,11 @@ class _SessionList(QListWidget):
         if not isinstance(session_id, int):
             return super().contextMenuEvent(event)
         self.context_requested.emit(session_id, event.globalPos())
+
+
+def _elide_text(text: str, limit: int = 60) -> str:
+    one_line = " ".join(str(text).split())
+    return one_line if len(one_line) <= limit else one_line[: limit - 1] + "…"
 
 
 def _session_context_menu(
@@ -207,6 +219,76 @@ class SessionsDialog(QDialog):
         self._window._delete_session(self._selected_session_id())
 
 
+class TimelineDialog(QDialog):
+    """Таймлайн диалога: реплики по порядку, двойной клик — откат к ней."""
+
+    def __init__(self, window: MainWindow) -> None:
+        super().__init__(window)
+        self._window = window
+        self.setObjectName("SessionsDialog")
+        self.setWindowTitle(i18n.tr("timeline.window"))
+        self.setStyleSheet(qss())
+        self.setMinimumSize(520, 460)
+        self._message_id: int | None = None
+
+        memory = window._memory
+        rows = memory.timeline() if memory is not None else []
+
+        title = QLabel(i18n.tr("timeline.title"))
+        title.setObjectName("HeaderLabel")
+        hint = QLabel(i18n.tr("timeline.hint"))
+        hint.setObjectName("SubLabel")
+        hint.setWordWrap(True)
+
+        self.list = QListWidget()
+        self.list.setObjectName("SessionList")
+        for row in rows:
+            text = " ".join(str(row.get("content") or "").split())
+            if len(text) > 110:
+                text = text[:109] + "…"
+            mark = "👤" if row.get("role") == "user" else "🤖"
+            stamp = str(row.get("ts") or "")[11:16]
+            item = QListWidgetItem(f"{mark}  {stamp}  {text or '…'}")
+            item.setData(Qt.ItemDataRole.UserRole, int(row["id"]))
+            self.list.addItem(item)
+        self.list.itemDoubleClicked.connect(lambda _item: self._accept_current())
+
+        empty = QLabel(i18n.tr("timeline.empty") if not rows else "")
+        empty.setObjectName("SubLabel")
+
+        rewind = QPushButton(i18n.tr("timeline.rewind"))
+        rewind.setObjectName("Primary")
+        rewind.clicked.connect(self._accept_current)
+        close = QPushButton(i18n.tr("timeline.close"))
+        close.setObjectName("Ghost")
+        close.clicked.connect(self.reject)
+        bar = QHBoxLayout()
+        bar.addStretch(1)
+        bar.addWidget(close)
+        bar.addWidget(rewind)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
+        layout.addWidget(title)
+        layout.addWidget(hint)
+        layout.addWidget(empty)
+        layout.addWidget(self.list, 1)
+        layout.addLayout(bar)
+
+    def _accept_current(self) -> None:
+        item = self.list.currentItem()
+        if item is None:
+            return
+        value = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(value, int):
+            self._message_id = value
+            self.accept()
+
+    def selected_message_id(self) -> int | None:
+        return self._message_id
+
+
 class MainWindow(QMainWindow):
     """Основное окно (редизайн 2025): тёмная тема, сайдбар, пилюля ввода."""
 
@@ -216,14 +298,25 @@ class MainWindow(QMainWindow):
     realtime_toggled = Signal(bool)
     settings_requested = Signal()
     settings_saved = Signal()
+    #: перезапуск всего приложения (кнопка и запрос из Mini App)
+    restart_requested = Signal()
     speak_request = Signal(str)
     stop_speech = Signal()
+    #: текст, введённый в поле ввода во время realtime-сессии
+    text_entered = Signal(str)
 
     def __init__(self, core: Any = None, app_name: str = "Немуся") -> None:
         super().__init__()
         self.core = core
         self._worker: AgentWorker | None = None
+        self._realtime_active = False
         self._sessions_dialog: SessionsDialog | None = None
+        #: текст последнего отменённого хода — для повтора
+        self._redo_text: str = ""
+        #: файлы, изменённые инструментами за текущий ход
+        self._changed_files: list[str] = []
+        #: подтверждение, ожидающее ответа: (инструмент, аргументы)
+        self._pending_confirm: tuple[Any, dict] | None = None
         self.setWindowTitle(f"{app_name} — Немесис")
         self.resize(1180, 800)
         self.setStyleSheet(qss())
@@ -252,6 +345,15 @@ class MainWindow(QMainWindow):
         self._download_hide_timer = QTimer(self)
         self._download_hide_timer.setSingleShot(True)
         self._download_hide_timer.timeout.connect(self._hide_download_progress)
+
+        # статус обновляется не только по событиям: телеметрия и план могут
+        # измениться из фоновой задачи (планировщик, автопилот)
+        self._status_timer = QTimer(self)
+        self._status_timer.setInterval(5000)
+        self._status_timer.timeout.connect(self._refresh_status)
+        self._status_timer.start()
+        self._install_shortcuts()
+        self._refresh_status()
 
     # ---------------------------------------------------------------- brand
     @staticmethod
@@ -319,6 +421,37 @@ class MainWindow(QMainWindow):
         divider.setFixedHeight(1)
         box.addWidget(divider)
 
+        # Статус-панель: телеметрия, план, изменённые файлы, MCP. Здесь
+        # ровно то, что opencode держит в сайдбаре, а не только в логах.
+        status_card = QFrame()
+        status_card.setObjectName("Card")
+        status_box = QVBoxLayout(status_card)
+        status_box.setContentsMargins(14, 12, 14, 12)
+        status_box.setSpacing(3)
+        status_title = QLabel(i18n.tr("status.title"))
+        status_title.setObjectName("SectionLabel")
+        self.status_context = QLabel("—")
+        self.status_context.setObjectName("StatusLine")
+        self.status_context.setWordWrap(True)
+        self.status_plan = QLabel("—")
+        self.status_plan.setObjectName("StatusLine")
+        self.status_plan.setWordWrap(True)
+        self.status_files = QLabel("—")
+        self.status_files.setObjectName("StatusLine")
+        self.status_files.setWordWrap(True)
+        self.status_meta = QLabel("")
+        self.status_meta.setObjectName("SubLabel")
+        self.status_meta.setWordWrap(True)
+        for widget in (
+            status_title,
+            self.status_context,
+            self.status_plan,
+            self.status_files,
+            self.status_meta,
+        ):
+            status_box.addWidget(widget)
+        box.addWidget(status_card)
+
         # Диалоги живут в отдельном окне (кнопка в шапке чата) —
         # здесь место отдано только индикатору
         box.addStretch(1)
@@ -381,6 +514,16 @@ class MainWindow(QMainWindow):
         store_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         store_btn.clicked.connect(self._open_skill_store)
 
+        restart_btn = QPushButton(i18n.tr("btn.restart"))
+        restart_btn.setObjectName("Ghost")
+        restart_btn.setToolTip(i18n.tr("restart.confirm"))
+        restart_btn.clicked.connect(self._on_restart)
+
+        theme_btn = QPushButton(i18n.tr("btn.theme"))
+        theme_btn.setObjectName("Ghost")
+        theme_btn.setToolTip(i18n.tr("btn.theme_tip"))
+        theme_btn.clicked.connect(self._cycle_theme)
+
         settings_btn = QPushButton(i18n.tr("btn.settings"))
         settings_btn.setObjectName("Ghost")
         settings_btn.clicked.connect(self._on_settings)
@@ -389,6 +532,8 @@ class MainWindow(QMainWindow):
         box.addWidget(self.realtime_btn)
         box.addWidget(clear_btn)
         box.addWidget(store_btn)
+        box.addWidget(theme_btn)
+        box.addWidget(restart_btn)
         box.addWidget(settings_btn)
 
         return panel
@@ -421,6 +566,8 @@ class MainWindow(QMainWindow):
         self.chat = ChatView()
         # клик по вариантам брейншторма — это ответ пользователя
         self.chat.choice_submitted.connect(self._on_choice_submitted)
+        # инлайн-ответ на подтверждение инструмента (вместо модального окна)
+        self.chat.confirm_answered.connect(self._on_confirm_answered)
         self.chat.add_system(i18n.tr("chat.welcome"))
 
         # Пилюля ввода + круглая кнопка отправки
@@ -430,15 +577,19 @@ class MainWindow(QMainWindow):
         pill_layout.setContentsMargins(4, 4, 4, 4)
         pill_layout.setSpacing(8)
 
-        self.input = QLineEdit()
+        self.input = PillInput()
         self.input.setObjectName("PillInput")
         self.input.setPlaceholderText(i18n.tr("chat.placeholder"))
         self.input.returnPressed.connect(self._on_submit)
         self.input.installEventFilter(self)
+        self.input.images_changed.connect(self._update_attachments)
 
         # подсказки команд из скиллов прямо в поле ввода (без лишних кликов)
         self.suggest = SkillSuggester(self.input, self)
         QTimer.singleShot(0, self._reload_skill_commands)
+        # «@» — файлы рабочей папки, как в opencode
+        self.mentions = MentionSuggester(self.input, self)
+        self.mentions.set_root(self._workspace_root())
 
         self.send_btn = QPushButton("↑")
         self.send_btn.setObjectName("SendButton")
@@ -448,7 +599,16 @@ class MainWindow(QMainWindow):
 
         pill_layout.addWidget(self.input, 1)
         pill_layout.addWidget(self.send_btn)
+
+        # приложенные изображения: подпись над пилюлей, клик — очистить
+        self.attach_label = QLabel("")
+        self.attach_label.setObjectName("AttachLabel")
+        self.attach_label.setVisible(False)
+        self.attach_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.attach_label.mousePressEvent = self._clear_attachments  # type: ignore[method-assign]
+
         box.addWidget(self.chat, 1)
+        box.addWidget(self.attach_label, 0)
         box.addWidget(self.input_pill, 0)
 
         return panel
@@ -594,6 +754,80 @@ class MainWindow(QMainWindow):
         else:
             # текущий диалог не тронут — меню перестроится при следующем открытии
             self._refresh_session_button()
+
+    # ------------------------------------------------ история и ветвление
+    def _undo_last_turn(self) -> None:
+        """Откатывает последний ход: удаляет реплику пользователя и ответ."""
+        if not self._session_action_allowed():
+            return
+        memory, agent = self._memory, self._agent
+        if memory is None or agent is None:
+            return
+        last = memory.last_user_message()
+        if last is None:
+            self.chat.add_system(i18n.tr("undo.empty"))
+            return
+        self._redo_text = str(last.get("content") or "")
+        removed = memory.truncate_from(int(last["id"]))
+        agent.switch_session(memory.current_session_id)
+        self._render_session(memory.current_session_title())
+        self.chat.add_system(i18n.tr("undo.done", n=removed))
+        self._refresh_status()
+
+    def _redo_last_turn(self) -> None:
+        """Повторяет отменённый ход (запускает его заново)."""
+        if self._worker is not None:
+            self.chat.add_system(i18n.tr("sessions.busy"))
+            return
+        if not self._redo_text.strip():
+            self.chat.add_system(i18n.tr("redo.empty"))
+            return
+        text = self._redo_text
+        self._redo_text = ""
+        self.chat.add_system(i18n.tr("redo.running"))
+        self._start_agent(text)
+
+    def _fork_session(self) -> None:
+        """Создаёт копию текущего диалога и переключается на неё."""
+        if not self._session_action_allowed():
+            return
+        memory, agent = self._memory, self._agent
+        if memory is None or agent is None:
+            return
+        source = memory.current_session_id
+        title = memory.current_session_title()
+        fork = memory.create_session(f"{title} · {i18n.tr('fork.suffix')}")
+        copied = memory.copy_session(source, fork)
+        agent.switch_session(fork)
+        self._render_session(memory.current_session_title())
+        self.chat.add_system(i18n.tr("fork.done", n=copied))
+
+    def _open_timeline(self) -> None:
+        """Окно таймлайна: откат к выбранной реплике."""
+        if not self._session_action_allowed():
+            return
+        dialog = TimelineDialog(self)
+        if dialog.exec() != TimelineDialog.DialogCode.Accepted:
+            return
+        message_id = dialog.selected_message_id()
+        if message_id is None:
+            return
+        answer = QMessageBox.question(
+            self,
+            i18n.tr("timeline.rewind"),
+            i18n.tr("timeline.confirm"),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        memory, agent = self._memory, self._agent
+        if memory is None or agent is None:
+            return
+        removed = memory.truncate_from(message_id)
+        agent.switch_session(memory.current_session_id)
+        self._render_session(memory.current_session_title())
+        self.chat.add_system(i18n.tr("timeline.done", n=removed))
 
     def _restore_session_view(self) -> None:
         """Показывает сохранённые реплики активного диалога после запуска."""
@@ -762,12 +996,19 @@ class MainWindow(QMainWindow):
         if not text or self._worker is not None:
             return
         # открыт список подсказок: Enter выбирает команду, а не отправляет
-        if self.suggest.popup_visible():
+        if self.suggest.popup_visible() or self.mentions.popup_visible():
             return
         if self._show_skill_help(text):
             return
+        images = self.input.take_images()
+        self._update_attachments()
         self.input.clear()
-        self._start_agent(text)
+        if self._realtime_active:
+            # в realtime текст должен идти в ту же голосовую сессию, а не в
+            # отдельного агента с глобальной озвучкой (её микрофон слышит)
+            self.text_entered.emit(text)
+            return
+        self._start_agent(text, images=images)
 
     def _show_skill_help(self, text: str) -> bool:
         """«/имя» без задачи — карточка справки, без запроса к модели.
@@ -813,12 +1054,16 @@ class MainWindow(QMainWindow):
         """Выбор вариантов брейншторма в чате — отправляем как сообщение."""
         if self._worker is not None or not text.strip():
             return
+        if self._realtime_active:
+            self.text_entered.emit(text)
+            return
         self._start_agent(text)
 
     def _on_clear(self) -> None:
         if self._worker is not None:
             return
         self.chat.clear_chat()
+        self._changed_files = []
         if self.core is not None:
             self.core.agent.reset()
             if self._memory is not None:
@@ -838,11 +1083,17 @@ class MainWindow(QMainWindow):
 
     def set_realtime(self, active: bool) -> None:
         """Обновляет вид кнопки Realtime и блокирует классический голос."""
+        self._realtime_active = active
         self.realtime_btn.setChecked(active)
         self.realtime_btn.setText(
             i18n.tr("btn.realtime_stop" if active else "btn.realtime")
         )
         self.listen_btn.setEnabled(not active)
+
+    @property
+    def agent_busy(self) -> bool:
+        """Агент ещё обрабатывает запрос (нужно голосовому менеджеру)."""
+        return self._worker is not None
 
     def show_realtime_user(self, text: str) -> None:
         self.chat.add_user(text)
@@ -886,21 +1137,23 @@ class MainWindow(QMainWindow):
             return
         self._start_agent(text)
 
-    def _start_agent(self, text: str) -> None:
+    def _start_agent(self, text: str, images: list[str] | None = None) -> None:
         self.stop_speech.emit()
-        self.chat.add_user(text)
+        self.chat.add_user(text, images=images)
         if self.core is None:
             self.chat.add_error(i18n.tr("chat.no_core"))
             return
 
         self._set_busy(True)
         self.set_state(AssistState.THINKING)
+        self._changed_files = []
         # блок ответа откроется лениво (stream_delta), чтобы мысли модели
         # успели встать перед ответом, а не после него
 
-        self._worker = AgentWorker(self.core.agent, text, self)
+        self._worker = AgentWorker(self.core.agent, text, self, images=images)
         self._worker.event.connect(self._on_agent_event)
         self._worker.confirm_requested.connect(self._on_confirm_requested)
+        self._worker.question_requested.connect(self._on_question_requested)
         self._worker.finished_run.connect(self._on_run_finished)
         self._worker.start()
 
@@ -918,21 +1171,26 @@ class MainWindow(QMainWindow):
         elif event.kind == "assistant_text":
             # промежуточный текст (если он не пришёл дельтами) — закрываем поток
             self.chat.stream_end(event.text)
+        elif event.kind == "notice":
+            # служебная строка: например, переход на другую модель из-за лимита
+            self.chat.add_system(event.text)
         elif event.kind == "tool_call":
-            self.chat.add_tool_card(event.tool_name, event.tool_args)
+            self.chat.add_tool_card(
+                event.tool_name,
+                event.tool_args,
+                call_id=event.tool_call_id,
+            )
+            self._track_changed_file(event.tool_name, event.tool_args)
             self.set_state(AssistState.THINKING)
         elif event.kind == "tool_result":
             ok = event.result.ok if event.result else False
             content = event.result.content if event.result else ""
-            self.chat.add_system(
-                i18n.tr(
-                    "tool.result",
-                    name=event.tool_name,
-                    status=i18n.tr("tool.ok" if ok else "tool.fail"),
-                )
+            # результат уходит в карточку вызова: без дублирующей системной
+            # строки и без обрезки важного текста ошибки
+            self.chat.finish_tool_card(
+                event.tool_call_id, event.tool_name, content, ok
             )
-            if not ok:
-                self.chat.add_error(content)
+            self._refresh_status()
         elif event.kind == "final":
             self.chat.thought_end()
             self.chat.stream_end(event.text)
@@ -947,13 +1205,46 @@ class MainWindow(QMainWindow):
             self.set_state(AssistState.IDLE)
 
     def _on_confirm_requested(self, payload: Any) -> None:
+        """Подтверждение показывается в ленте чата, а не модальным окном."""
         tool, args = payload
-        allowed = ConfirmDialog.ask(tool, args, self)
+        name = tool if isinstance(tool, str) else getattr(tool, "name", "tool")
+        risk = getattr(getattr(tool, "risk", None), "value", "")
+        description = getattr(tool, "description", "") if not isinstance(tool, str) else ""
+        self._pending_confirm = (tool, dict(args))
+        self.chat.ask_confirmation(str(name), dict(args), risk, description)
+
+    def _on_confirm_answered(self, _cid: int, mode: str) -> None:
+        """Ответ из инлайн-карточки: разрешить/запомнить/отклонить."""
+        pending = self._pending_confirm
+        self._pending_confirm = None
+        allowed = mode in ("yes", "always")
+        tool, args = pending if pending is not None else (None, {})
+        if allowed and mode == "always" and tool is not None:
+            try:
+                security.LAYER.approve(
+                    tool if isinstance(tool, str) else tool.name, args
+                )
+            except Exception:  # noqa: BLE001 — согласие не должно ломать задачу
+                pass
         from nemus.core.tools.torrents import grant_torrent_consent
 
         extra = grant_torrent_consent(tool, args, allowed)
         if self._worker is not None:
             self._worker.resolve_confirmation(allowed, extra=extra)
+
+    def _on_question_requested(self, payload: Any) -> None:
+        """Вопрос агента посреди задачи: выбор из вариантов или свой текст."""
+        question, options = payload
+        answer, accepted = QInputDialog.getItem(
+            self,
+            i18n.tr("confirm.window"),
+            str(question),
+            [str(item) for item in options],
+            0,
+            True,
+        )
+        if self._worker is not None:
+            self._worker.resolve_question(answer if accepted else "")
 
     def _on_run_finished(self) -> None:
         self.chat.thought_end()
@@ -964,6 +1255,8 @@ class MainWindow(QMainWindow):
         self._worker = None
         # первая реплика могла назвать диалог — обновляем кнопку и список
         self._refresh_session_button()
+        # токены/TTFT/план появляются только после прогона
+        self._refresh_status()
 
     def _set_busy(self, busy: bool) -> None:
         self.input.setEnabled(not busy)
@@ -972,10 +1265,290 @@ class MainWindow(QMainWindow):
         if not busy:
             self.input.setFocus()
 
+    # --------------------------------------------------- статус и хоткеи
+    #: действия и их горячие клавиши по умолчанию (можно переопределить в
+    #: ``gui.keybinds`` файла настроек: ``palette: Ctrl+K`` и т. д.)
+    DEFAULT_KEYBINDS: dict[str, str] = {
+        "palette": "Ctrl+K",
+        "new_session": "Ctrl+N",
+        "sessions": "Ctrl+L",
+        "details": "Ctrl+D",
+        "theme": "Ctrl+Shift+T",
+        "undo": "Ctrl+Alt+Z",
+        "redo": "Ctrl+Alt+Shift+Z",
+        "fork": "Ctrl+Shift+F",
+        "timeline": "Ctrl+Shift+H",
+    }
+
+    def _keybinds(self) -> dict[str, str]:
+        cfg = getattr(self.core, "config", None)
+        gui_cfg = getattr(cfg, "gui", None)
+        custom = getattr(gui_cfg, "keybinds", None) or {}
+        binds = dict(self.DEFAULT_KEYBINDS)
+        if isinstance(custom, dict):
+            for key, value in custom.items():
+                if key in binds and isinstance(value, str):
+                    binds[key] = value
+        return binds
+
+    def _install_shortcuts(self) -> None:
+        """Ставит горячие клавиши: каждая — заменяемая из конфига."""
+        handlers = {
+            "palette": self._open_palette,
+            "new_session": self._new_session,
+            "sessions": self._open_sessions,
+            "details": self._toggle_details,
+            "theme": self._cycle_theme,
+            "undo": self._undo_last_turn,
+            "redo": self._redo_last_turn,
+            "fork": self._fork_session,
+            "timeline": self._open_timeline,
+        }
+        self._shortcuts: list[QShortcut] = []
+        for name, sequence in self._keybinds().items():
+            handler = handlers.get(name)
+            if handler is None or not sequence.strip():
+                continue
+            shortcut = QShortcut(QKeySequence(sequence), self)
+            shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+            shortcut.activated.connect(handler)
+            self._shortcuts.append(shortcut)
+
+    def _workspace_root(self):  # noqa: ANN202 — Path, но конфиг может быть None
+        from pathlib import Path
+
+        cfg = getattr(self.core, "config", None)
+        tools_cfg = getattr(cfg, "tools", None)
+        raw = getattr(tools_cfg, "workspace", "") if tools_cfg else ""
+        path = Path(raw) if raw else PROJECT_ROOT / "data" / "workspace"
+        if not path.is_absolute():
+            path = PROJECT_ROOT / path
+        return path
+
+    @staticmethod
+    def _fmt_int(value: int) -> str:
+        return f"{int(value):,}".replace(",", " ")
+
+    def _refresh_status(self) -> None:
+        """Обновляет статус-панель: из последнего прогона, плана и файлов."""
+        context: list[str] = []
+        try:
+            runs = telemetry.STORE.runs(1)
+        except Exception:  # noqa: BLE001 — статус не должен ломать окно
+            runs = []
+        if runs:
+            run = runs[-1]
+            spans = run.get("llm") or []
+            last = spans[-1] if spans else {}
+            prompt = int(last.get("prompt_tokens") or 0)
+            completion = int(last.get("completion_tokens") or 0)
+            ttft = float(last.get("ttft_ms") or 0)
+            duration = float(run.get("duration_ms") or 0)
+            context.append(
+                i18n.tr(
+                    "status.tokens",
+                    prompt=self._fmt_int(prompt),
+                    completion=self._fmt_int(completion),
+                )
+            )
+            context.append(
+                i18n.tr(
+                    "status.speed",
+                    ttft=f"{ttft:.0f}" if ttft else "—",
+                    duration=f"{duration / 1000:.1f}",
+                )
+            )
+        else:
+            context.append(i18n.tr("status.no_data"))
+        self.status_context.setText("\n".join(context))
+
+        agent = self._agent
+        todo = getattr(agent, "todo", None) if agent is not None else None
+        items = list(getattr(todo, "items", []) or []) if todo is not None else []
+        if items:
+            done = sum(1 for item in items if getattr(item, "status", "") == "completed")
+            current = next(
+                (
+                    getattr(item, "title", "")
+                    for item in items
+                    if getattr(item, "status", "") == "in_progress"
+                ),
+                "",
+            )
+            text = i18n.tr("status.plan", done=done, total=len(items))
+            if current:
+                text += f"\n● {_elide_text(str(current), 40)}"
+            self.status_plan.setText(text)
+        else:
+            self.status_plan.setText(i18n.tr("status.no_plan"))
+
+        if self._changed_files:
+            names = [name.replace("\\", "/").rsplit("/", 1)[-1] for name in self._changed_files]
+            shown = ", ".join(names[-3:])
+            if len(names) > 3:
+                shown += " …"
+            self.status_files.setText(i18n.tr("status.files", list=shown))
+        else:
+            self.status_files.setText(i18n.tr("status.no_files"))
+
+        cfg = getattr(self.core, "config", None)
+        mcp_cfg = getattr(cfg, "mcp", None)
+        mcp_count = len(getattr(mcp_cfg, "servers", []) or []) if mcp_cfg else 0
+        self.status_meta.setText(
+            i18n.tr("status.meta", mcp=mcp_count, version=__version__)
+        )
+
+    def _track_changed_file(self, tool_name: str, args: dict) -> None:
+        """Запоминает файлы, которые тронули инструменты (для сайдбара)."""
+        if tool_name not in ("write_file", "append_file", "patch_file"):
+            return
+        path = str((args or {}).get("path") or "").strip()
+        if not path:
+            return
+        if path not in self._changed_files:
+            self._changed_files.append(path)
+        self._refresh_status()
+
+    # ----------------------------------------------------------- вложения
+    def _update_attachments(self) -> None:
+        count = self.input.image_count()
+        if count:
+            self.attach_label.setText(i18n.tr("attach.count", n=count))
+            self.attach_label.setToolTip(i18n.tr("attach.tip"))
+            self.attach_label.setVisible(True)
+        else:
+            self.attach_label.setVisible(False)
+
+    def _clear_attachments(self, _event: Any = None) -> None:
+        self.input.clear_images()
+        self._update_attachments()
+
+    # --------------------------------------------------------- темы и палитра
+    def _apply_theme(self, name: str) -> None:
+        """Переключает тему на лету: QSS + перерисовка HTML-ленты."""
+        if self._worker is not None:
+            self.chat.add_system(i18n.tr("theme.busy"))
+            return
+        resolved = theme.apply_theme(name)
+        cfg = getattr(self.core, "config", None)
+        if cfg is not None:
+            try:
+                cfg.gui.theme = resolved
+                save_config(cfg)
+            except Exception as exc:  # noqa: BLE001 — тема важнее записи в файл
+                self.chat.add_error(i18n.tr("app.settings_failed", msg=str(exc)))
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(qss())
+        self.setStyleSheet(qss())
+        self._apply_state_label(self.orb.state)
+        label = dict(theme.available_themes()).get(resolved, resolved)
+        memory = self._memory
+        if memory is not None:
+            self._render_session(memory.current_session_title())
+        else:
+            self.chat.clear_chat()
+        self.chat.add_system(i18n.tr("theme.applied", name=label))
+        self._refresh_status()
+
+    def _cycle_theme(self) -> None:
+        names = [name for name, _ in theme.available_themes()]
+        if not names:
+            return
+        current = theme.current_theme()
+        index = names.index(current) if current in names else -1
+        self._apply_theme(names[(index + 1) % len(names)])
+
+    def _toggle_details(self) -> None:
+        """Компактные карточки инструментов ⇄ полный вид."""
+        self.chat.set_details(not self.chat.details_expanded)
+        key = "details.full" if self.chat.details_expanded else "details.compact"
+        self.chat.add_system(i18n.tr(key))
+
+    def _palette_actions(self) -> list[PaletteAction]:
+        """Полный список действий палитры (Ctrl+K)."""
+        binds = self._keybinds()
+        actions = [
+            PaletteAction(
+                i18n.tr("palette.new"), self._new_session,
+                binds["new_session"], "диалог сессия new session",
+            ),
+            PaletteAction(
+                i18n.tr("palette.sessions"), self._open_sessions,
+                binds["sessions"], "диалоги список switch sessions",
+            ),
+            PaletteAction(
+                i18n.tr("palette.rename"), lambda: self._rename_session(), "", "переименовать"
+            ),
+            PaletteAction(
+                i18n.tr("palette.undo"), self._undo_last_turn,
+                binds["undo"], "откат ход undo",
+            ),
+            PaletteAction(
+                i18n.tr("palette.redo"), self._redo_last_turn,
+                binds["redo"], "повтор ход redo",
+            ),
+            PaletteAction(
+                i18n.tr("palette.fork"), self._fork_session,
+                binds["fork"], "форк ветка fork",
+            ),
+            PaletteAction(
+                i18n.tr("palette.timeline"), self._open_timeline,
+                binds["timeline"], "история лента timeline",
+            ),
+            PaletteAction(
+                i18n.tr("palette.details"), self._toggle_details,
+                binds["details"], "карточки инструментов details",
+            ),
+            PaletteAction(
+                i18n.tr("palette.settings"), self._on_settings, "", "настройки settings"
+            ),
+            PaletteAction(
+                i18n.tr("palette.store"), self._open_skill_store, "", "скиллы магазин skills"
+            ),
+            PaletteAction(
+                i18n.tr("palette.clear"), self._on_clear, "", "очистить clear"
+            ),
+            PaletteAction(
+                i18n.tr("palette.restart"), self._on_restart, "", "перезапуск restart"
+            ),
+        ]
+        for name, label in theme.available_themes():
+            actions.append(
+                PaletteAction(
+                    i18n.tr("palette.theme", name=label),
+                    lambda selected=name: self._apply_theme(selected),
+                    binds["theme"] if name == theme.current_theme() else "",
+                    f"тема theme {name}",
+                )
+            )
+        return actions
+
+    def _open_palette(self) -> None:
+        action = CommandPalette.choose(self._palette_actions(), self)
+        if action is not None:
+            action.run()
+
+    def _on_restart(self) -> None:
+        """Подтверждает и просит приложение перезапуститься."""
+        answer = QMessageBox.question(
+            self,
+            i18n.tr("btn.restart"),
+            i18n.tr("restart.confirm"),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.restart_requested.emit()
+
     def _on_settings(self) -> None:
         dialog = SettingsDialog(self, core=self.core)
         if dialog.exec() == SettingsDialog.DialogCode.Accepted:
             self._reload_skill_commands()
+            # рабочая папка могла измениться — подсказка «@» должна это учесть
+            self.mentions.set_root(self._workspace_root())
+            self._refresh_status()
             self.settings_saved.emit()
 
     def _open_skill_store(self) -> None:

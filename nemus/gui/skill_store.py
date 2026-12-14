@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -28,6 +29,7 @@ from PySide6.QtWidgets import (
 )
 from shiboken6 import isValid
 
+from nemus.core.skill_install import format_install_result, install_from_command
 from nemus.core.skill_store import (
     GitHubClient,
     InstalledPlugin,
@@ -171,6 +173,31 @@ class _UpdateWorker(QThread):
             self.done.emit(self._name, False, str(exc))
         except Exception as exc:  # noqa: BLE001
             self.done.emit(self._name, False, str(exc))
+
+
+class _CommandWorker(QThread):
+    """Ставит скилл или плагин по команде Claude/npx в фоне."""
+
+    done = Signal(object, str)  # InstallResult или None, ошибка
+
+    def __init__(
+        self, command: str, directory: str | Path | None, client: GitHubClient
+    ) -> None:
+        super().__init__()
+        self._command = command
+        self._directory = directory
+        self._client = client
+
+    def run(self) -> None:  # noqa: D102
+        try:
+            result = install_from_command(
+                self._command, self._directory, self._client
+            )
+            self.done.emit(result, "")
+        except (StoreError, ValueError) as exc:
+            self.done.emit(None, str(exc))
+        except Exception as exc:  # noqa: BLE001 — воркер не должен ронять окно
+            self.done.emit(None, str(exc))
 
 
 class _PluginCatalogWorker(QThread):
@@ -369,6 +396,9 @@ class SkillStoreDialog(QDialog):
             None
         )
         self._skill_local_worker: _SkillLocalWorker | None = None
+        #: установка по вставленной команде Claude/npx
+        self._command_worker: _CommandWorker | None = None
+        self._last_command = ""
 
         self._build()
         self._reload_installed()
@@ -393,6 +423,11 @@ class SkillStoreDialog(QDialog):
         title.setObjectName("StoreTitle")
         header.addWidget(title)
         header.addStretch(1)
+        self.btn_command = QPushButton(i18n.tr("store.command"))
+        self.btn_command.setObjectName("Ghost")
+        self.btn_command.setToolTip(i18n.tr("store.command_tip"))
+        self.btn_command.clicked.connect(self._install_by_command)
+        header.addWidget(self.btn_command)
         self.btn_refresh = QPushButton(i18n.tr("store.refresh"))
         self.btn_refresh.setObjectName("Ghost")
         self.btn_refresh.setToolTip(i18n.tr("store.refresh_tip"))
@@ -563,6 +598,52 @@ class SkillStoreDialog(QDialog):
         setattr(self, attr, layout)
         return area
 
+    def _install_by_command(self) -> None:
+        """Вставляет команду Claude/npx и ставит скилл или плагин."""
+        if self._command_worker is not None and self._command_worker.isRunning():
+            return
+        command, ok = QInputDialog.getText(
+            self,
+            i18n.tr("store.command_title"),
+            i18n.tr("store.command_label"),
+            text=self._last_command,
+        )
+        command = command.strip()
+        if not ok or not command:
+            return
+        self._last_command = command
+        self.btn_command.setEnabled(False)
+        self.status.setText(i18n.tr("store.command_running"))
+        worker = _CommandWorker(command, self._directory, self._client)
+        worker.done.connect(self._on_command_done)
+        worker.finished.connect(lambda w=worker: self._forget(w))
+        self._workers.append(worker)
+        self._command_worker = worker
+        worker.start()
+
+    def _on_command_done(self, result: object, error: str) -> None:
+        """Команда выполнена: отчёт, обновление списков и сигналы главному окну."""
+        self.btn_command.setEnabled(True)
+        self._command_worker = None
+        if result is None:
+            message = i18n.tr("store.command_fail", msg=error or "?")
+            self.status.setText(message)
+            QMessageBox.warning(self, i18n.tr("store.command_title"), message)
+            return
+        self.status.setText(format_install_result(result))
+        self._reload_installed()
+        self._reload_plugin_installed()
+        self._sync_buttons()
+        self._sync_plugins()
+        for skill in getattr(result, "skills", None) or []:
+            self.installed.emit(skill.name)
+        if getattr(result, "errors", None) and not getattr(result, "installed", False):
+            QMessageBox.warning(
+                self,
+                i18n.tr("store.command_title"),
+                format_install_result(result),
+            )
+
     def _on_section_changed(self, index: int) -> None:
         """Переключили «Скиллы»/«Плагины»: плагины грузим при первом заходе."""
         if index != self.section_plugins:
@@ -605,14 +686,16 @@ class SkillStoreDialog(QDialog):
             desc.setToolTip(skill.description)
         texts.addWidget(desc)
 
-        meta = i18n.tr("store.files", n=len(skill.files))
+        # карточки из индекса skills.sh приходят без списка файлов (его узнаём
+        # при установке) — не показываем «0 файлов» вместо состава
+        parts = [i18n.tr("store.files", n=len(skill.files))] if skill.files else []
         if skill.plugin:
-            meta = f"{i18n.tr('store.plugin', name=skill.plugin)} · {meta}"
+            parts.insert(0, i18n.tr("store.plugin", name=skill.plugin))
         if skill.path:
-            meta = f"{skill.path} · {meta}"
+            parts.insert(0, skill.path)
         if skill.updated:
-            meta = f"{meta} · {i18n.tr('store.fresh', date=skill.updated[:10])}"
-        files = QLabel(meta)
+            parts.append(i18n.tr("store.fresh", date=skill.updated[:10]))
+        files = QLabel(" · ".join(parts))
         files.setObjectName("StoreCardFiles")
         texts.addWidget(files)
         row.addLayout(texts, 1)

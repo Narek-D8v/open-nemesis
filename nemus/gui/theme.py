@@ -2,18 +2,128 @@
 
 from __future__ import annotations
 
+import json
 import os
+import sys
 import tempfile
 
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
 
+from nemus.config import PROJECT_ROOT
 from nemus.core.state import AssistState
 
 # ===========================================================================
 #  1. Палитра
 # ===========================================================================
 
+#: ключи, которые тема переопределяет (их же читают виджеты через from-import)
+PALETTE_KEYS: tuple[str, ...] = (
+    "BG",
+    "BG_SECONDARY",
+    "BG_PANEL",
+    "BG_ELEVATED",
+    "BG_HOVER",
+    "BG_ACTIVE",
+    "BORDER",
+    "BORDER_LIGHT",
+    "BORDER_STRONG",
+    "TEXT",
+    "TEXT_DIM",
+    "TEXT_DIMMER",
+    "ACCENT_PRIMARY",
+    "ACCENT_PRIMARY_DIM",
+    "ACCENT_PRIMARY_HOVER",
+    "ACCENT_SECONDARY",
+    "ACCENT_SUCCESS",
+    "ACCENT_WARNING",
+    "ACCENT_DANGER",
+    "ON_ACCENT",
+    "USER_BG",
+)
+
+#: встроенные темы: имя → цвета и подпись для меню
+THEMES: dict[str, dict[str, str]] = {
+    "dark": {
+        "label": "Немесис · тёмная",
+        "BG": "#08090d",
+        "BG_SECONDARY": "#0e1016",
+        "BG_PANEL": "#0e1016",
+        "BG_ELEVATED": "#151821",
+        "BG_HOVER": "#1b1f2b",
+        "BG_ACTIVE": "#222736",
+        "BORDER": "#1c2130",
+        "BORDER_LIGHT": "#2a3042",
+        "BORDER_STRONG": "#3a4256",
+        "TEXT": "#e9edf5",
+        "TEXT_DIM": "#8b96aa",
+        "TEXT_DIMMER": "#565f73",
+        "ACCENT_PRIMARY": "#7cb6ff",
+        "ACCENT_PRIMARY_DIM": "#4a8fe0",
+        "ACCENT_PRIMARY_HOVER": "#96c4ff",
+        "ACCENT_SECONDARY": "#b79cff",
+        "ACCENT_SUCCESS": "#5eeaa5",
+        "ACCENT_WARNING": "#f5c34a",
+        "ACCENT_DANGER": "#ff7575",
+        "ON_ACCENT": "#0a0d14",
+        "USER_BG": "#101826",
+    },
+    "light": {
+        "label": "Немесис · светлая",
+        "BG": "#f2f5fa",
+        "BG_SECONDARY": "#ffffff",
+        "BG_PANEL": "#ffffff",
+        "BG_ELEVATED": "#f7f9fd",
+        "BG_HOVER": "#e9eff8",
+        "BG_ACTIVE": "#e2e9f4",
+        "BORDER": "#d7dfec",
+        "BORDER_LIGHT": "#c2cddd",
+        "BORDER_STRONG": "#a7b3c6",
+        "TEXT": "#18202d",
+        "TEXT_DIM": "#47566c",
+        "TEXT_DIMMER": "#7b889b",
+        "ACCENT_PRIMARY": "#2f6fd0",
+        "ACCENT_PRIMARY_DIM": "#2459a8",
+        "ACCENT_PRIMARY_HOVER": "#4a86e2",
+        "ACCENT_SECONDARY": "#7a4fd0",
+        "ACCENT_SUCCESS": "#17805a",
+        "ACCENT_WARNING": "#a0680a",
+        "ACCENT_DANGER": "#c23b3b",
+        "ON_ACCENT": "#ffffff",
+        "USER_BG": "#e8f0fb",
+    },
+    "tokyonight": {
+        "label": "Tokyo Night",
+        "BG": "#1a1b26",
+        "BG_SECONDARY": "#1f2335",
+        "BG_PANEL": "#1f2335",
+        "BG_ELEVATED": "#24283b",
+        "BG_HOVER": "#2a2f45",
+        "BG_ACTIVE": "#2f3549",
+        "BORDER": "#2a2f45",
+        "BORDER_LIGHT": "#3b4261",
+        "BORDER_STRONG": "#545c7e",
+        "TEXT": "#c0caf5",
+        "TEXT_DIM": "#a9b1d6",
+        "TEXT_DIMMER": "#565f89",
+        "ACCENT_PRIMARY": "#7aa2f7",
+        "ACCENT_PRIMARY_DIM": "#5a7fd6",
+        "ACCENT_PRIMARY_HOVER": "#8fb3ff",
+        "ACCENT_SECONDARY": "#bb9af7",
+        "ACCENT_SUCCESS": "#9ece6a",
+        "ACCENT_WARNING": "#e0af68",
+        "ACCENT_DANGER": "#f7768e",
+        "ON_ACCENT": "#15161e",
+        "USER_BG": "#1e2436",
+    },
+}
+
+#: папка пользовательских JSON-тем: ``data/themes/*.json``
+THEMES_DIR = PROJECT_ROOT / "data" / "themes"
+
+CURRENT_THEME = "dark"
+
+# Значения по умолчанию — до первого apply_theme(). Совпадают с тёмной темой.
 BG = "#08090d"
 BG_SECONDARY = "#0e1016"
 BG_PANEL = "#0e1016"
@@ -31,22 +141,138 @@ TEXT_DIMMER = "#565f73"
 
 ACCENT_PRIMARY = "#7cb6ff"
 ACCENT_PRIMARY_DIM = "#4a8fe0"
+ACCENT_PRIMARY_HOVER = "#96c4ff"
 ACCENT_SECONDARY = "#b79cff"
 ACCENT_SUCCESS = "#5eeaa5"
 ACCENT_WARNING = "#f5c34a"
 ACCENT_DANGER = "#ff7575"
+ON_ACCENT = "#0a0d14"
+USER_BG = "#101826"
 
 # Совместимость со старыми именами
 ACCENT = ACCENT_PRIMARY
 ACCENT_DIM = ACCENT_PRIMARY_DIM
 
-STATE_COLORS: dict[AssistState, tuple[str, str]] = {
-    AssistState.IDLE: ("#0d1a2b", "#7cb6ff"),
-    AssistState.LISTENING: ("#0d2419", "#5eeaa5"),
-    AssistState.THINKING: ("#2a2110", "#f5c34a"),
-    AssistState.SPEAKING: ("#241533", "#b79cff"),
-    AssistState.ERROR: ("#2a1010", "#ff7575"),
-}
+STATE_COLORS: dict[AssistState, tuple[str, str]] = {}
+
+_STATE_ACCENTS: dict[AssistState, str] = {}
+
+
+def _blend(color: str, base: str, share: float) -> str:
+    """Смешивает акцент с фоном для мягкой подложки состояния."""
+    try:
+        fg = QColor(color)
+        bg = QColor(base)
+        mix = QColor(
+            round(fg.red() * share + bg.red() * (1 - share)),
+            round(fg.green() * share + bg.green() * (1 - share)),
+            round(fg.blue() * share + bg.blue() * (1 - share)),
+        )
+        return mix.name()
+    except Exception:  # noqa: BLE001 — некорректный цвет из JSON-темы
+        return base
+
+
+def _rebuild_state_colors() -> None:
+    """Пересобирает цвета состояний под текущую палитру (dict — на месте)."""
+    share = 0.18 if CURRENT_THEME != "light" else 0.10
+    mapping = {
+        AssistState.IDLE: ACCENT_PRIMARY,
+        AssistState.LISTENING: ACCENT_SUCCESS,
+        AssistState.THINKING: ACCENT_WARNING,
+        AssistState.SPEAKING: ACCENT_SECONDARY,
+        AssistState.ERROR: ACCENT_DANGER,
+    }
+    for state, accent in mapping.items():
+        _STATE_ACCENTS[state] = accent
+        STATE_COLORS[state] = (_blend(accent, BG, share), accent)
+
+
+_rebuild_state_colors()
+
+
+def _propagate() -> None:
+    """Обновляет уже импортированные имена в виджетах (from-import)."""
+    values = {key: globals()[key] for key in PALETTE_KEYS}
+    values["ACCENT"] = values["ACCENT_PRIMARY"]
+    values["ACCENT_DIM"] = values["ACCENT_PRIMARY_DIM"]
+    for name, module in list(sys.modules.items()):
+        if module is None or not name.startswith("nemus.gui"):
+            continue
+        if name == __name__:
+            continue
+        for key, value in values.items():
+            if hasattr(module, key):
+                setattr(module, key, value)
+        if hasattr(module, "_CODE_BG"):
+            module._CODE_BG = values["BG_ELEVATED"]
+
+
+def external_themes() -> dict[str, dict[str, str]]:
+    """Пользовательские темы из ``data/themes/*.json``.
+
+    Формат: ``{"label": "…", "colors": {"BG": "#…", …}}`` либо сразу
+    набор цветов в корне файла. Недостающие ключи берутся из тёмной темы.
+    """
+    themes: dict[str, dict[str, str]] = {}
+    try:
+        files = sorted(THEMES_DIR.glob("*.json"))
+    except OSError:
+        return themes
+    for path in files:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        colors = raw.get("colors") if isinstance(raw.get("colors"), dict) else raw
+        palette = dict(THEMES["dark"])
+        for key in PALETTE_KEYS:
+            value = colors.get(key)
+            if isinstance(value, str) and value.strip():
+                palette[key] = value.strip()
+        palette["label"] = str(raw.get("label") or path.stem)
+        themes[path.stem] = palette
+    return themes
+
+
+def available_themes() -> list[tuple[str, str]]:
+    """Список тем: (имя для конфига, подпись для меню)."""
+    items = [(name, data.get("label", name)) for name, data in THEMES.items()]
+    items.extend(
+        (name, data.get("label", name))
+        for name, data in external_themes().items()
+        if name not in THEMES
+    )
+    return items
+
+
+def apply_theme(name: str) -> str:
+    """Переключает палитру и раздаёт новые цвета уже созданным виджетам."""
+    global CURRENT_THEME
+    global ACCENT, ACCENT_DIM
+
+    requested = (name or "dark").strip()
+    palette = THEMES.get(requested)
+    if palette is None:
+        palette = external_themes().get(requested)
+    if palette is None:
+        requested = "dark"
+        palette = THEMES["dark"]
+
+    for key in PALETTE_KEYS:
+        globals()[key] = palette[key]
+    ACCENT = ACCENT_PRIMARY
+    ACCENT_DIM = ACCENT_PRIMARY_DIM
+    CURRENT_THEME = requested
+    _rebuild_state_colors()
+    _propagate()
+    return requested
+
+
+def current_theme() -> str:
+    return CURRENT_THEME
 
 FONT_FAMILY = "Inter, SF Pro Display, Segoe UI, -apple-system, sans-serif"
 FONT_FAMILY_MONO = "JetBrains Mono, SF Mono, Fira Code, Consolas, monospace"
@@ -142,6 +368,27 @@ def qss() -> str:
         font-size: 11px;
         color: {TEXT_DIMMER};
         background: transparent;
+    }}
+    #StatusLine {{
+        font-size: 11px;
+        color: {TEXT_DIM};
+        background: transparent;
+        line-height: 1.5;
+    }}
+    #AttachLabel {{
+        background: {BG_ACTIVE};
+        border: 1px solid {BORDER};
+        border-radius: 9px;
+        padding: 5px 10px;
+        color: {TEXT_DIM};
+        font-size: 11px;
+    }}
+    QListWidget#PaletteList {{
+        background: {BG_ELEVATED};
+        border: 1px solid {BORDER};
+        border-radius: 10px;
+        padding: 4px;
+        outline: 0;
     }}
 
     /* Карточки / панели */
@@ -258,7 +505,7 @@ def qss() -> str:
     }}
     QPushButton#SendButton {{
         background: {ACCENT_PRIMARY};
-        color: #0a0d14;
+        color: {ON_ACCENT};
         border: none;
         border-radius: 18px;
         font-size: 16px;
@@ -266,7 +513,7 @@ def qss() -> str:
         padding: 0;
         min-height: 0;
     }}
-    QPushButton#SendButton:hover {{ background: #96c4ff; }}
+    QPushButton#SendButton:hover {{ background: {ACCENT_PRIMARY_HOVER}; }}
     QPushButton#SendButton:pressed {{ background: {ACCENT_PRIMARY_DIM}; }}
     QPushButton#SendButton:disabled {{
         background: {BG_ACTIVE};
@@ -315,14 +562,14 @@ def qss() -> str:
 
     QPushButton#Primary {{
         background: {ACCENT_PRIMARY};
-        color: #0a0d14;
+        color: {ON_ACCENT};
         border: none;
         border-radius: 12px;
         padding: 12px 20px;
         font-size: 13px;
         font-weight: 700;
     }}
-    QPushButton#Primary:hover {{ background: #96c4ff; }}
+    QPushButton#Primary:hover {{ background: {ACCENT_PRIMARY_HOVER}; }}
     QPushButton#Primary:pressed {{ background: {ACCENT_PRIMARY_DIM}; }}
     QPushButton#Primary:disabled {{ background: {BG_ACTIVE}; color: {TEXT_DIMMER}; }}
     QPushButton#Primary:checked {{ background: {ACCENT_PRIMARY_DIM}; color: #ffffff; }}
@@ -580,6 +827,62 @@ def qss() -> str:
         background: transparent;
     }}
 
+    /* Сворачиваемые темы настроек модуля */
+    QPushButton#SectionHeader {{
+        text-align: left;
+        background: transparent;
+        border: none;
+        border-radius: 8px;
+        padding: 8px 6px;
+        font-size: 13px;
+        font-weight: 600;
+        color: {TEXT_DIM};
+    }}
+    QPushButton#SectionHeader:hover {{
+        background: rgba(124, 182, 255, 0.06);
+        color: {TEXT};
+    }}
+    QPushButton#SectionHeader:checked {{ color: {TEXT}; }}
+
+    /* Карточки выбранных файлов в настройках модуля */
+    #FileCard {{
+        background: {BG_SECONDARY};
+        border: 1px solid {BORDER};
+        border-radius: 12px;
+    }}
+    #FileCard:hover {{ border-color: {BORDER_LIGHT}; }}
+    #FileCardTitle {{
+        font-size: 13px;
+        font-weight: 600;
+        background: transparent;
+    }}
+    #FileCardPath {{
+        color: {TEXT_DIMMER};
+        font-size: 11px;
+        background: transparent;
+    }}
+    #FileCardEmpty {{
+        color: {TEXT_DIMMER};
+        font-size: 12px;
+        border: 1px dashed {BORDER};
+        border-radius: 12px;
+        padding: 14px;
+    }}
+    QPushButton#FileCardRemove {{
+        background: transparent;
+        color: {TEXT_DIM};
+        border: 1px solid transparent;
+        border-radius: 13px;
+        font-size: 14px;
+        font-weight: 600;
+        padding: 0;
+    }}
+    QPushButton#FileCardRemove:hover {{
+        background: rgba(255, 117, 117, 0.16);
+        border-color: rgba(255, 117, 117, 0.5);
+        color: {ACCENT_DANGER};
+    }}
+
     /* Скроллбары */
     QScrollBar:vertical {{
         background: transparent;
@@ -640,15 +943,24 @@ __all__ = [
     "TEXT_DIMMER",
     "ACCENT_PRIMARY",
     "ACCENT_PRIMARY_DIM",
+    "ACCENT_PRIMARY_HOVER",
     "ACCENT_SECONDARY",
     "ACCENT_SUCCESS",
     "ACCENT_WARNING",
     "ACCENT_DANGER",
+    "ON_ACCENT",
     "ACCENT",
     "ACCENT_DIM",
     "STATE_COLORS",
     "FONT_FAMILY",
     "FONT_FAMILY_MONO",
+    "THEMES",
+    "THEMES_DIR",
+    "PALETTE_KEYS",
+    "available_themes",
+    "external_themes",
+    "apply_theme",
+    "current_theme",
     "qss",
     "_families",
     "_check_icon_path",

@@ -24,6 +24,57 @@ _STRINGS: dict[str, dict[str, str]] = {
         "btn.realtime_stop": "⏹️ Остановить",
         "btn.clear": "🗑️ Очистить",
         "btn.settings": "⚙️ Настройки",
+        "btn.restart": "🔄 Перезапустить",
+        "btn.theme": "🎨 Тема",
+        "btn.theme_tip": "Переключить тему (Ctrl+Shift+T)",
+        "attach.count": "📎 Изображений: {n} · клик, чтобы убрать",
+        "attach.tip": "Нажмите, чтобы очистить приложенные изображения",
+        "status.title": "СТАТУС",
+        "status.tokens": "токены {prompt} + {completion}",
+        "status.speed": "TTFT {ttft} мс · {duration} с",
+        "status.no_data": "прогонов пока нет",
+        "status.plan": "план {done}/{total}",
+        "status.no_plan": "план · —",
+        "status.files": "изменено: {list}",
+        "status.no_files": "файлы не менялись",
+        "status.meta": "MCP {mcp} · v{version}",
+        "theme.busy": "Тема меняется после завершения задачи.",
+        "theme.applied": "Тема: {name}",
+        "details.full": "Карточки инструментов раскрыты полностью.",
+        "details.compact": "Карточки инструментов свернуты в строки.",
+        "undo.empty": "Отменять нечего — в диалоге нет ходов.",
+        "undo.done": "Ход отменён (удалено сообщений: {n}). Ctrl+Alt+Shift+Z — повторить.",
+        "redo.empty": "Нет отменённого хода для повтора.",
+        "redo.running": "Повторяю отменённый запрос…",
+        "fork.suffix": "форк",
+        "fork.done": "Создан форк диалога (сообщений: {n}).",
+        "timeline.window": "Таймлайн диалога",
+        "timeline.title": "ИСТОРИЯ",
+        "timeline.hint": "Двойной клик по реплике — откат диалога к этому месту.",
+        "timeline.empty": "В диалоге пока нет реплик.",
+        "timeline.rewind": "Откатиться сюда",
+        "timeline.close": "Закрыть",
+        "timeline.confirm": "Удалить выбранную реплику и всё, что было после неё?",
+        "timeline.done": "Диалог откатан к выбранной реплике (удалено: {n}).",
+        "palette.window": "Палитра команд",
+        "palette.title": "Команды",
+        "palette.placeholder": "Что сделать? Начните вводить название…",
+        "palette.hint": "↑ ↓ — выбор · Enter — выполнить · Esc — закрыть",
+        "palette.new": "Новый диалог",
+        "palette.sessions": "Список диалогов",
+        "palette.rename": "Переименовать диалог",
+        "palette.undo": "Отменить последний ход",
+        "palette.redo": "Повторить отменённый ход",
+        "palette.fork": "Создать форк диалога",
+        "palette.timeline": "Таймлайн диалога",
+        "palette.details": "Карточки инструментов: компактно/полностью",
+        "palette.settings": "Настройки",
+        "palette.store": "Магазин скиллов",
+        "palette.clear": "Очистить диалог",
+        "palette.restart": "Перезапустить приложение",
+        "palette.theme": "Тема: {name}",
+        "restart.confirm": "Перезапустить Немусю? Окно закроется и откроется заново.",
+        "restart.failed": "Не удалось перезапустить: {msg}",
         "chat.header": "Диалог",
         "chat.placeholder": "Напишите сообщение или команду…",
         "chat.welcome": (
@@ -203,6 +254,44 @@ _STRINGS: dict[str, dict[str, str]] = {
         "tab.tools": "Инструменты",
         "tab.about": "О программе",
         "tab.skills": "Скиллы",
+        "tab.modules": "Модули",
+        "modules.enable": "Включить модули",
+        "modules.enable_tip": (
+            "Тяжёлые подсистемы в отдельных процессах: воркер и свой агент."
+        ),
+        "modules.hint": (
+            "Модуль получает свои инструменты агенту, может присылать события "
+            "и работает в отдельном процессе со своей памятью."
+        ),
+        "modules.empty": "Модулей нет в папке modules.",
+        "modules.settings": "Настроить…",
+        "modules.settings_tip": "Параметры модуля из его module.yaml.",
+        "modules.settings_title": "Модуль: {name}",
+        "modules.settings_sub": (
+            "Изменения сохранятся вместе с общими настройками; модуль "
+            "перезапустится и применит их."
+        ),
+        "modules.enabled": "Модуль включён",
+        "modules.auto_start": "Автозапуск",
+        "modules.auto_default": "Как в манифесте",
+        "modules.auto_yes": "Запускать вместе с ядром",
+        "modules.auto_no": "Только вручную",
+        "modules.auto_hint": "Автозапуск поднимает воркер сразу после старта ядра.",
+        "modules.reset": "Сбросить настройки",
+        "modules.group_main": "Основные",
+        "modules.no_settings": (
+            "У этого модуля нет объявленных настроек — только включение "
+            "и автозапуск."
+        ),
+        "modules.list_placeholder": "значения через запятую",
+        "modules.browse": "Обзор…",
+        "modules.files_add": "Добавить схемы…",
+        "modules.files_empty": (
+            "Схем пока нет. Нажмите «Добавить схемы», чтобы выбрать файлы."
+        ),
+        "modules.files_remove": "Убрать схему",
+        "modules.files_clear": "Очистить список",
+        "modules.files_count": "Файлов: {count}",
         # Telegram-бот
         "tg.enable": "Включить Telegram-бота",
         "tg.enable_tip": (
@@ -216,6 +305,11 @@ _STRINGS: dict[str, dict[str, str]] = {
         ),
         "tg.token": "Токен бота",
         "tg.users": "ID пользователей",
+        "tg.admin": "ID администратора",
+        "tg.admin_tip": (
+            "Главный ID: только он может смотреть чаты других пользователей "
+            "командой /chats. Это поле есть только в GUI, не в WebApp."
+        ),
         "tg.users_tip": (
             "Кому разрешено писать боту — через запятую. Другим бот ответит «Доступ запрещён»."
         ),
@@ -298,6 +392,17 @@ _STRINGS: dict[str, dict[str, str]] = {
         "btn.store": "Магазин",
         "store.button_tip": "Магазин: готовые скиллы и плагины с GitHub в один клик",
         "store.title": "Магазин",
+        "store.command": "Установить командой",
+        "store.command_tip": (
+            "Вставить команду Claude/npx: npx -y skills add owner/repo --skill имя"
+        ),
+        "store.command_title": "Установка скилла или плагина командой",
+        "store.command_label": (
+            "Команда установки (Claude/npx):\n"
+            "например, npx -y skills add owner/repo --skill имя"
+        ),
+        "store.command_running": "Устанавливаем по команде с GitHub…",
+        "store.command_fail": "Не удалось установить по команде: {msg}",
         "store.section.skills": "Скиллы",
         "store.section.plugins": "Плагины",
         "store.plugin_hint": (
@@ -564,6 +669,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         # озвучка (TTS)
         "tts.engine": "Движок синтеза",
         "tts.engine_edge_tts": "Edge TTS (облачный, бесплатный)",
+        "tts.engine_silero": "Silero TTS (локальный, офлайн)",
         "tts.engine_openai": "OpenAI TTS (нужен API-ключ)",
         "tts.engine_system": "Системный (Windows, офлайн)",
         "tts.lang": "Язык (локаль)",
@@ -573,8 +679,13 @@ _STRINGS: dict[str, dict[str, str]] = {
         "tts.volume": "Громкость",
         "tts.hint": (
             "Edge TTS — сотни голосов на десятках языков (нужен интернет). "
+            "Silero TTS — тёплые русские голоса с живой интонацией, офлайн; "
+            "модель (~148 МБ) скачивается при первом прослушивании. "
             "OpenAI TTS — естественная речь, требует API-ключ openai. "
             "Системный — офлайн-синтез Windows, работает без интернета."
+        ),
+        "tts.silero_download": (
+            "Первый запуск Silero: скачиваю модель (~148 МБ), это займёт минуту…"
         ),
         "tts.load": "Обновить список голосов",
         "tts.preview": "Прослушать",
@@ -767,7 +878,7 @@ _STRINGS: dict[str, dict[str, str]] = {
             "<b>Немуся (Nemesis)</b> — голосовой ИИ-ассистент для Windows.<br>"
             "Версия {version} · Python 3.13 · GUI PySide6<br><br>"
             "<b>Возможности</b><br>"
-            "• Диалог с LLM через LiteLLM: Gemini, OpenAI, Anthropic, OpenRouter, Ollama<br>"
+            "• Диалог с LLM через LiteLLM: Gemini, OpenAI, Anthropic, OpenRouter, Groq, Cerebras, Ollama<br>"
             "• Инструменты: файлы, оболочка, Python, веб-поиск, запуск приложений,<br>"
             "  скриншоты и управление экраном (cv2 + Windows OCR), Spotify,<br>"
             "  память на SQLite, плагины и саморасширение<br>"
@@ -780,6 +891,28 @@ _STRINGS: dict[str, dict[str, str]] = {
             "Исходный код: <a href=\"https://github.com/Narek-D8v/Nemesis-desktop\">"
             "github.com/Narek-D8v/Nemesis-desktop</a>"
         ),
+        # обновления и диагностика
+        "llm.auto_free": "Пробовать новые бесплатные модели при лимитах",
+        "llm.auto_free_tip": (
+            "Когда выбранная модель упёрлась в лимит, Немуся перейдёт на "
+            "новейшие бесплатные модели того же или соседнего провайдера "
+            "(только с поддержкой инструментов) и напишет в чат, на какую. "
+            "Платные модели не берутся никогда."
+        ),
+        "about.check_updates": "Проверить обновления",
+        "about.checking": "Проверяю GitHub…",
+        "about.update_found": "Вышла версия {version}",
+        "about.update_open": "Открыть страницу релиза",
+        "about.update_later": "Позже",
+        "about.up_to_date": "Обновлений нет",
+        "about.update_failed": "Не удалось проверить обновления",
+        "about.diagnostics": "Диагностика",
+        "about.diag_title": "Диагностика Немуси",
+        "about.diag_running": "Собираю диагноз…",
+        "about.diag_copy": "Скопировать отчёт",
+        "about.diag_copied": "Отчёт скопирован в буфер обмена",
+        "about.diag_open_data": "Открыть папку данных",
+        "about.diag_close": "Закрыть",
         # подтверждение
         "confirm.window": "Немуся — запрос разрешения",
         "confirm.title": "Требуется подтверждение",
@@ -788,6 +921,12 @@ _STRINGS: dict[str, dict[str, str]] = {
         "confirm.params": "ПАРАМЕТРЫ",
         "confirm.allow": "Разрешить",
         "confirm.deny": "Отклонить",
+        "confirm.always": "Разрешить всегда",
+        "confirm.allowed": "✓ Разрешено",
+        "confirm.allowed_always": "✓ Разрешено · запомним на 2 часа",
+        "confirm.denied": "✗ Отклонено",
+        "tool.show_all": "показать всё ({n} симв.)",
+        "tool.result_short": "РЕЗУЛЬТАТ",
         "risk.safe": "Безопасно",
         "risk.medium": "Внимание",
         "risk.dangerous": "Опасно",
@@ -800,6 +939,57 @@ _STRINGS: dict[str, dict[str, str]] = {
         "btn.realtime_stop": "⏹️ Stop",
         "btn.clear": "🗑️ Clear",
         "btn.settings": "⚙️ Settings",
+        "btn.restart": "🔄 Restart",
+        "btn.theme": "🎨 Theme",
+        "btn.theme_tip": "Switch theme (Ctrl+Shift+T)",
+        "attach.count": "📎 Images: {n} · click to remove",
+        "attach.tip": "Click to clear attached images",
+        "status.title": "STATUS",
+        "status.tokens": "tokens {prompt} + {completion}",
+        "status.speed": "TTFT {ttft} ms · {duration} s",
+        "status.no_data": "no runs yet",
+        "status.plan": "plan {done}/{total}",
+        "status.no_plan": "plan · —",
+        "status.files": "changed: {list}",
+        "status.no_files": "no files changed",
+        "status.meta": "MCP {mcp} · v{version}",
+        "theme.busy": "Theme can change after the current task finishes.",
+        "theme.applied": "Theme: {name}",
+        "details.full": "Tool cards expanded.",
+        "details.compact": "Tool cards collapsed to one line.",
+        "undo.empty": "Nothing to undo — the session has no turns.",
+        "undo.done": "Turn undone ({n} messages removed). Ctrl+Alt+Shift+Z to redo.",
+        "redo.empty": "No undone turn to redo.",
+        "redo.running": "Replaying the undone prompt…",
+        "fork.suffix": "fork",
+        "fork.done": "Session forked ({n} messages).",
+        "timeline.window": "Session timeline",
+        "timeline.title": "HISTORY",
+        "timeline.hint": "Double-click a message to rewind the session to it.",
+        "timeline.empty": "No messages yet.",
+        "timeline.rewind": "Rewind here",
+        "timeline.close": "Close",
+        "timeline.confirm": "Delete the selected message and everything after it?",
+        "timeline.done": "Session rewound ({n} messages removed).",
+        "palette.window": "Command palette",
+        "palette.title": "Commands",
+        "palette.placeholder": "What should I do? Type a command…",
+        "palette.hint": "↑ ↓ — select · Enter — run · Esc — close",
+        "palette.new": "New session",
+        "palette.sessions": "Session list",
+        "palette.rename": "Rename session",
+        "palette.undo": "Undo last turn",
+        "palette.redo": "Redo undone turn",
+        "palette.fork": "Fork session",
+        "palette.timeline": "Session timeline",
+        "palette.details": "Tool cards: compact/full",
+        "palette.settings": "Settings",
+        "palette.store": "Skill store",
+        "palette.clear": "Clear session",
+        "palette.restart": "Restart application",
+        "palette.theme": "Theme: {name}",
+        "restart.confirm": "Restart Nemusya? The window will close and open again.",
+        "restart.failed": "Could not restart: {msg}",
         "chat.header": "Chat",
         "chat.placeholder": "Type a message or command…",
         "chat.welcome": (
@@ -972,6 +1162,43 @@ _STRINGS: dict[str, dict[str, str]] = {
         "tab.tools": "Tools",
         "tab.about": "About",
         "tab.skills": "Skills",
+        "tab.modules": "Modules",
+        "modules.enable": "Enable modules",
+        "modules.enable_tip": (
+            "Heavy optional subsystems in separate processes: a worker and its own agent."
+        ),
+        "modules.hint": (
+            "A module exposes its tools to the agent, sends environment events, "
+            "and runs in a separate process with its own memory."
+        ),
+        "modules.empty": "No modules found in the modules folder.",
+        "modules.settings": "Configure…",
+        "modules.settings_tip": "Module options declared in its module.yaml.",
+        "modules.settings_title": "Module: {name}",
+        "modules.settings_sub": (
+            "Changes are saved with the main settings; the module restarts "
+            "and applies them."
+        ),
+        "modules.enabled": "Module enabled",
+        "modules.auto_start": "Auto-start",
+        "modules.auto_default": "As in the manifest",
+        "modules.auto_yes": "Start with the core",
+        "modules.auto_no": "Manually only",
+        "modules.auto_hint": "Auto-start launches the worker right after the core starts.",
+        "modules.reset": "Reset settings",
+        "modules.group_main": "General",
+        "modules.no_settings": (
+            "This module declares no settings — only enabling and auto-start."
+        ),
+        "modules.list_placeholder": "comma-separated values",
+        "modules.browse": "Browse…",
+        "modules.files_add": "Add schematics…",
+        "modules.files_empty": (
+            "No schematics yet. Click \u201cAdd schematics\u201d to pick files."
+        ),
+        "modules.files_remove": "Remove schematic",
+        "modules.files_clear": "Clear list",
+        "modules.files_count": "Files: {count}",
         # Telegram bot
         "tg.enable": "Enable the Telegram bot",
         "tg.enable_tip": "Message Nemusya in Telegram and get answers and files in the chat",
@@ -983,6 +1210,11 @@ _STRINGS: dict[str, dict[str, str]] = {
         ),
         "tg.token": "Bot token",
         "tg.users": "User IDs",
+        "tg.admin": "Admin user ID",
+        "tg.admin_tip": (
+            "Main ID: only this user can browse other users' chats with /chats. "
+            "This field is available in the desktop GUI only, not in the WebApp."
+        ),
         "tg.users_tip": (
             "Who may message the bot — comma separated. Others get “Access denied”."
         ),
@@ -1065,6 +1297,17 @@ _STRINGS: dict[str, dict[str, str]] = {
         "btn.store": "Store",
         "store.button_tip": "Store: ready-made skills and plugins from GitHub in one click",
         "store.title": "Store",
+        "store.command": "Install by command",
+        "store.command_tip": (
+            "Paste a Claude/npx command: npx -y skills add owner/repo --skill name"
+        ),
+        "store.command_title": "Install a skill or plugin by command",
+        "store.command_label": (
+            "Install command (Claude/npx):\n"
+            "for example, npx -y skills add owner/repo --skill name"
+        ),
+        "store.command_running": "Installing by command from GitHub…",
+        "store.command_fail": "Could not install by command: {msg}",
         "store.section.skills": "Skills",
         "store.section.plugins": "Plugins",
         "store.plugin_hint": (
@@ -1331,6 +1574,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         # TTS
         "tts.engine": "Synthesis engine",
         "tts.engine_edge_tts": "Edge TTS (cloud, free)",
+        "tts.engine_silero": "Silero TTS (local, offline)",
         "tts.engine_openai": "OpenAI TTS (needs an API key)",
         "tts.engine_system": "System (Windows, offline)",
         "tts.lang": "Language (locale)",
@@ -1340,8 +1584,14 @@ _STRINGS: dict[str, dict[str, str]] = {
         "tts.volume": "Volume",
         "tts.hint": (
             "Edge TTS — hundreds of voices in dozens of languages (internet "
-            "required). OpenAI TTS — natural speech, needs the openai API key. "
-            "System — offline Windows synthesis, no internet needed."
+            "required). Silero TTS — warm Russian voices with lively intonation, "
+            "offline; the model (~148 MB) downloads on the first preview. "
+            "OpenAI TTS — natural "
+            "speech, needs the openai API key. System — offline Windows "
+            "synthesis, no internet needed."
+        ),
+        "tts.silero_download": (
+            "First Silero run: downloading the model (~148 MB), about a minute…"
         ),
         "tts.load": "Refresh voice list",
         "tts.preview": "Preview",
@@ -1532,7 +1782,7 @@ _STRINGS: dict[str, dict[str, str]] = {
             "<b>Немуся (Nemesis)</b> — a voice AI assistant for Windows.<br>"
             "Version {version} · Python 3.13 · GUI PySide6<br><br>"
             "<b>Features</b><br>"
-            "• LLM chat via LiteLLM: Gemini, OpenAI, Anthropic, OpenRouter, Ollama<br>"
+            "• LLM chat via LiteLLM: Gemini, OpenAI, Anthropic, OpenRouter, Groq, Cerebras, Ollama<br>"
             "• Tools: files, shell, Python, web search, app launching,<br>"
             "  screenshots &amp; screen control (cv2 + Windows OCR), Spotify,<br>"
             "  SQLite memory, plugins and self-extension<br>"
@@ -1545,6 +1795,28 @@ _STRINGS: dict[str, dict[str, str]] = {
             "Source code: <a href=\"https://github.com/Narek-D8v/Nemesis-desktop\">"
             "github.com/Narek-D8v/Nemesis-desktop</a>"
         ),
+        # updates and diagnostics
+        "llm.auto_free": "Try new free models when limits hit",
+        "llm.auto_free_tip": (
+            "When the selected model hits its limit, Nemusya switches to the "
+            "newest free tool-capable models of the same or a nearby provider "
+            "and posts which model answered in the chat. Paid models are never "
+            "used automatically."
+        ),
+        "about.check_updates": "Check for updates",
+        "about.checking": "Checking GitHub…",
+        "about.update_found": "Version {version} is out",
+        "about.update_open": "Open release page",
+        "about.update_later": "Later",
+        "about.up_to_date": "No updates",
+        "about.update_failed": "Could not check for updates",
+        "about.diagnostics": "Diagnostics",
+        "about.diag_title": "Nemusya diagnostics",
+        "about.diag_running": "Collecting diagnostics…",
+        "about.diag_copy": "Copy report",
+        "about.diag_copied": "Report copied to clipboard",
+        "about.diag_open_data": "Open data folder",
+        "about.diag_close": "Close",
         "confirm.window": "Немуся — permission request",
         "confirm.title": "Confirmation required",
         "confirm.tool": "Tool: <b>{name}</b>",
@@ -1552,6 +1824,12 @@ _STRINGS: dict[str, dict[str, str]] = {
         "confirm.params": "PARAMETERS",
         "confirm.allow": "Allow",
         "confirm.deny": "Deny",
+        "confirm.always": "Always allow",
+        "confirm.allowed": "✓ Allowed",
+        "confirm.allowed_always": "✓ Allowed · remembered for 2 hours",
+        "confirm.denied": "✗ Denied",
+        "tool.show_all": "show all ({n} chars)",
+        "tool.result_short": "RESULT",
         "risk.safe": "Safe",
         "risk.medium": "Caution",
         "risk.dangerous": "Dangerous",

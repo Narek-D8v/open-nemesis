@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import html
 import os
 import re
@@ -26,11 +27,14 @@ from nemus.gui.theme import (
     BG_ELEVATED,
     BG_SECONDARY,
     BORDER,
+    BORDER_LIGHT,
     FONT_FAMILY,
     FONT_FAMILY_MONO,
+    ON_ACCENT,
     TEXT,
     TEXT_DIM,
     TEXT_DIMMER,
+    USER_BG,
 )
 from nemus.gui.theme import (
     BG_ELEVATED as _CODE_BG,
@@ -61,7 +65,7 @@ def _avatar_path(letter: str, color_a: str, color_b: str) -> str:
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(grad)
         p.drawEllipse(0, 0, _AVATAR_SIZE, _AVATAR_SIZE)
-        p.setPen(QPen(QColor("#0a0d14")))
+        p.setPen(QPen(QColor(ON_ACCENT)))
         font = QFont()
         font.setPointSize(13)
         font.setBold(True)
@@ -89,19 +93,100 @@ def _avatar_html(letter: str, color_a: str, color_b: str) -> str:
     )
 
 
+#: ключевые слова для лёгкой подсветки кода без внешних зависимостей
+_CODE_KEYWORDS = frozenset(
+    """
+    def class return if elif else for while break continue import from as with try
+    except finally raise yield lambda pass global nonlocal assert del in is not and or
+    none true false self async await match case const let var function new typeof
+    instanceof export default extends implements interface public private protected
+    static void int str float bool list dict set tuple enum struct fn impl mut pub use
+    mod crate super package type let echo fi then done do esac select function local
+    """.split()
+)
+
+_CODE_TOKEN = re.compile(
+    r"(?P<comment>#[^\n]*|//[^\n]*|/\*.*?\*/)"
+    r"|(?P<string>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)"
+    r"|(?P<number>\b\d+(?:\.\d+)?\b)"
+    r"|(?P<word>\b[A-Za-z_]\w*\b)",
+    re.DOTALL,
+)
+
+
+def highlight_code(code: str) -> str:
+    """Подсвечивает код: комментарии, строки, числа, ключевые слова.
+
+    Без pygments и внешних зависимостей: токенизатор на регулярных
+    выражениях, все литералы экранируются — HTML из кода не проходит.
+    """
+    out: list[str] = []
+    position = 0
+    for match in _CODE_TOKEN.finditer(code):
+        out.append(html.escape(code[position : match.start()]))
+        text = html.escape(match.group(0))
+        if match.lastgroup == "comment":
+            style = f"color: {TEXT_DIMMER}; font-style: italic;"
+        elif match.lastgroup == "string":
+            style = f"color: {ACCENT_SUCCESS};"
+        elif match.lastgroup == "number":
+            style = f"color: {ACCENT_WARNING};"
+        elif match.group(0).lower() in _CODE_KEYWORDS:
+            style = f"color: {ACCENT_SECONDARY}; font-weight: 600;"
+        else:
+            out.append(text)
+            position = match.end()
+            continue
+        out.append(f'<span style="{style}">{text}</span>')
+        position = match.end()
+    out.append(html.escape(code[position:]))
+    return "".join(out)
+
+
+def _code_block(lang: str, raw: str) -> str:
+    """Блок кода с подсветкой; очень длинные блоки обрезаются."""
+    lines = raw.splitlines()
+    limit = 400
+    body = "\n".join(lines[:limit])
+    tail = ""
+    if len(lines) > limit:
+        tail = (
+            f'<div style="color: {TEXT_DIMMER}; font-style: italic; padding-top: 6px;">'
+            f"… ещё {len(lines) - limit} строк</div>"
+        )
+    label = ""
+    if lang.strip():
+        label = (
+            f'<div style="color: {TEXT_DIMMER}; font-size: 10px; letter-spacing: 1px; '
+            f'padding: 0 0 4px 2px;">{html.escape(lang.strip())}</div>'
+        )
+    return (
+        f'<div style="margin: 6px 0;">{label}'
+        f'<pre style="background: {_CODE_BG}; color: {TEXT_DIM}; padding: 12px; '
+        f"border-radius: 8px; border-left: 3px solid {ACCENT_PRIMARY}; "
+        f"font-family: {FONT_FAMILY_MONO}; font-size: 12px; margin: 0; "
+        f'white-space: pre-wrap;">{highlight_code(body)}</pre>{tail}</div>'
+    )
+
+
 def render_markdown(text: str) -> str:
     """Преобразует markdown в HTML: код, заголовки, курсив, ссылки."""
     escaped = html.escape(text)
 
     # Блоки кода — изымаем до прочей разметки, чтобы не ломать их символы
-    code_blocks: list[str] = []
+    code_blocks: list[tuple[str, str]] = []
 
-    def _stash(m: re.Match[str]) -> str:
-        code_blocks.append(m.group(1))
+    def _stash(matched: re.Match[str]) -> str:
+        lang = matched.group(1) or ""
+        code_blocks.append((lang, matched.group(2)))
         return f"\x00CB{len(code_blocks) - 1}\x00"
 
-    escaped = re.sub(r"```[^\n]*\n(.*?)```", _stash, escaped, flags=re.DOTALL)
-    escaped = re.sub(r"```(.*?)```", _stash, escaped, flags=re.DOTALL)
+    def _stash_simple(matched: re.Match[str]) -> str:
+        code_blocks.append(("", matched.group(1)))
+        return f"\x00CB{len(code_blocks) - 1}\x00"
+
+    escaped = re.sub(r"```([^\n]*)\n(.*?)```", _stash, escaped, flags=re.DOTALL)
+    escaped = re.sub(r"```(.*?)```", _stash_simple, escaped, flags=re.DOTALL)
 
     # Заголовки
     escaped = re.sub(
@@ -167,20 +252,14 @@ def render_markdown(text: str) -> str:
         escaped,
     )
 
-    # Возвращаем блоки кода
+    # Возвращаем блоки кода (с подсветкой)
     def _restore(m: re.Match[str]) -> str:
-        code = code_blocks[int(m.group(1))]
-        return (
-            f'<pre style="background: {_CODE_BG}; color: {TEXT_DIM}; '
-            f"padding: 12px; border-radius: 8px; border-left: 3px solid "
-            f"{ACCENT_PRIMARY}; font-family: {FONT_FAMILY_MONO}; font-size: 12px; "
-            f'margin: 6px 0;">{code}</pre>'
-        )
+        lang, code = code_blocks[int(m.group(1))]
+        return _code_block(lang, html.unescape(code))
 
-    escaped = re.sub(r"\x00CB(\d+)\x00", _restore, escaped)
-
-    # Переносы строк
+    # Переносы строк (сначала текст, потом код: в <pre> \n значим сам по себе)
     escaped = escaped.replace("\n", "<br>")
+    escaped = re.sub(r"\x00CB(\d+)\x00", _restore, escaped)
 
     return f'<div style="line-height: 1.6; color: {TEXT};">{escaped}{_BLOCK_END}'
 
@@ -564,6 +643,88 @@ def _bm_default_letter(question: _BmQuestion) -> str:
     return question.options[0].letter if question.options else ""
 
 
+#: сколько строк diff рисуем в карточке (остальное — счётчиком)
+_DIFF_MAX_LINES = 300
+
+
+def _elide(text: str, limit: int = 64) -> str:
+    one_line = " ".join(str(text).split())
+    return one_line if len(one_line) <= limit else one_line[: limit - 1] + "…"
+
+
+def _tool_summary(tool_name: str, args: dict) -> str:
+    """Одна строка о вызове: путь/команда/запрос, а не весь JSON."""
+    for key in ("path", "command", "cmd", "url", "query", "pattern", "text", "name"):
+        value = args.get(key)
+        if value:
+            return _elide(value)
+    for value in args.values():
+        if isinstance(value, (str, int, float)) and str(value).strip():
+            return _elide(value)
+    return ""
+
+
+def _diff_lines(tool_name: str, args: dict) -> tuple[list[str], int, int]:
+    """Строит unified diff по аргументам инструмента, без чтения файлов.
+
+    ``patch_file`` присылает старый и новый фрагмент — diff настоящий.
+    ``write_file``/``append_file`` присылают только содержимое: показываем
+    его как добавленные строки (новый файл).
+    """
+    old_text = ""
+    new_text = ""
+    if tool_name == "patch_file":
+        old_text = str(args.get("old") or "")
+        new_text = str(args.get("new") or "")
+    elif tool_name in ("write_file", "append_file"):
+        new_text = str(args.get("content") or "")
+    if not new_text and not old_text:
+        return [], 0, 0
+    if not old_text:
+        lines = [f"+{line}" for line in new_text.splitlines()]
+        return lines[:_DIFF_MAX_LINES], len(lines), 0
+    diff = list(
+        difflib.unified_diff(
+            old_text.splitlines(),
+            new_text.splitlines(),
+            lineterm="",
+            n=2,
+        )
+    )[2:]  # первые две строки — заголовки ---/+++
+    added = sum(1 for line in diff if line.startswith("+"))
+    removed = sum(1 for line in diff if line.startswith("-"))
+    return diff[:_DIFF_MAX_LINES], added, removed
+
+
+def _diff_html(lines: list[str], path: str) -> str:
+    """HTML unified diff: зелёные добавления, красные удаления."""
+    if not lines:
+        return ""
+    rows: list[str] = []
+    for line in lines:
+        if line.startswith("@@"):
+            color, bg = TEXT_DIMMER, "transparent"
+        elif line.startswith("+"):
+            color, bg = ACCENT_SUCCESS, "rgba(94, 234, 165, 0.08)"
+        elif line.startswith("-"):
+            color, bg = ACCENT_DANGER, "rgba(255, 117, 117, 0.08)"
+        else:
+            color, bg = TEXT_DIM, "transparent"
+        rows.append(
+            f'<div style="color: {color}; background: {bg}; padding: 0 8px; '
+            f'white-space: pre-wrap;">{html.escape(line) or "&nbsp;"}</div>'
+        )
+    head = (
+        f'<div style="color: {TEXT_DIMMER}; font-size: 10px; letter-spacing: 0.6px; '
+        f'padding: 4px 8px;">{html.escape(path or "diff")}</div>'
+    )
+    return (
+        f'<div style="margin-top: 8px; background: {BG}; border: 1px solid {BORDER}; '
+        f"border-radius: 8px; overflow: hidden; font-family: {FONT_FAMILY_MONO}; "
+        f'font-size: 11.5px; line-height: 1.45;">{head}{"".join(rows)}</div>'
+    )
+
+
 class ChatView(QTextBrowser):
     """Карточки сообщений с аватарами.
 
@@ -573,6 +734,8 @@ class ChatView(QTextBrowser):
 
     #: пользователь выбрал варианты брейншторма (текст вида «1A, 2B»)
     choice_submitted = Signal(str)
+    #: ответ на инлайн-подтверждение инструмента: (id, yes|always|no)
+    confirm_answered = Signal(int, str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -604,6 +767,16 @@ class ChatView(QTextBrowser):
         self._bm_seq = 0
         #: текст последнего ответа: защита от двойной отрисовки одного ответа
         self._last_assistant_text = ""
+        #: карточки инструментов: id → состояние (аргументы, результат, diff)
+        self._tools: dict[int, dict] = {}
+        self._tool_seq = 0
+        #: раскрытые вручную карточки (иначе — компактная строка)
+        self._tool_expanded: set[int] = set()
+        #: глобальный режим «показывать всё» (Ctrl+D)
+        self._details_all = False
+        #: инлайн-подтверждения: id → состояние
+        self._confirms: dict[int, dict] = {}
+        self._confirm_seq = 0
 
         font = QFont()
         font.setFamilies([f.strip() for f in FONT_FAMILY.split(",") if f.strip()])
@@ -651,8 +824,8 @@ class ChatView(QTextBrowser):
 """
 
     # -------------------------------------------------------------- messages
-    def add_user(self, text: str) -> None:
-        """Добавляет сообщение пользователя."""
+    def add_user(self, text: str, images: list[str] | None = None) -> None:
+        """Добавляет сообщение пользователя (с приложенными картинками)."""
         self.thought_end()
         # ответ буквами («1A, 2B») отмечает выбор в висящей панели — и сразу
         # после клика, и при восстановлении сессии из истории
@@ -660,11 +833,19 @@ class ChatView(QTextBrowser):
         # диалог пошёл дальше — остальные панели выбора гасим
         self._bm_freeze_all()
         self._last_assistant_text = ""
+        body = render_markdown(text)
+        if images:
+            thumbs = "".join(
+                f'<img src="{html.escape(str(url))}" width="180" '
+                f'style="border-radius: 8px; margin: 6px 6px 0 0;"/>'
+                for url in images[:6]
+            )
+            body += f'<div style="margin-top: 6px;">{thumbs}</div>'
         block = self._card(
             _avatar_html(i18n.tr("role.you_letter"), ACCENT_PRIMARY, ACCENT_PRIMARY_DIM),
             i18n.tr("role.you"),
-            render_markdown(text),
-            "#101826",
+            body,
+            USER_BG,
             ACCENT_PRIMARY,
             ACCENT_PRIMARY,
         )
@@ -782,9 +963,9 @@ class ChatView(QTextBrowser):
     ) -> str:
         """Строка одного варианта: ссылка-кнопка или неактивный текст."""
         if chosen:
-            bg, color, mark = "#1d2c44", ACCENT_PRIMARY, "✓ "
+            bg, color, mark = USER_BG, ACCENT_PRIMARY, "✓ "
         else:
-            bg, color, mark = "#12151d", TEXT if not frozen else TEXT_DIMMER, ""
+            bg, color, mark = BG_ELEVATED, TEXT if not frozen else TEXT_DIMMER, ""
         text = html.escape(f"{mark}{opt.letter}) {label}")
         if frozen:
             inner = f'<span style="color: {color}; font-size: 12px;">{text}</span>'
@@ -1041,47 +1222,282 @@ class ChatView(QTextBrowser):
         """
         self._add(block)
 
+    # ------------------------------------------------------------ tools
     def add_tool_card(
-        self, tool_name: str, args: dict, result: str | None = None, ok: bool = True
-    ) -> None:
-        """Добавляет карточку инструмента."""
+        self,
+        tool_name: str,
+        args: dict,
+        result: str | None = None,
+        ok: bool = True,
+        call_id: str = "",
+    ) -> int:
+        """Добавляет карточку инструмента и возвращает её id.
+
+        По умолчанию карточка свёрнута в одну строку; клик по заголовку
+        раскрывает аргументы, diff правки и результат. Очень длинный
+        результат дополнительно сокращается ссылкой «показать всё».
+        """
         self.thought_end()
+        call_args = dict(args or {})
+        diff, added, removed = _diff_lines(tool_name, call_args)
+        self._tool_seq += 1
+        tid = self._tool_seq
+        self._tools[tid] = {
+            "name": tool_name,
+            "args": call_args,
+            "result": result,
+            "ok": ok if result is not None else None,
+            "call_id": call_id,
+            "diff": diff,
+            "added": added,
+            "removed": removed,
+            "full": False,
+        }
+        self._add(self._tool_html(tid))
+        return tid
+
+    def finish_tool_card(
+        self, call_id: str, tool_name: str, content: str, ok: bool
+    ) -> None:
+        """Дописывает результат в карточку вызова (по id вызова)."""
+        target: int | None = None
+        for tid in sorted(self._tools, reverse=True):
+            state = self._tools[tid]
+            if call_id and state["call_id"] == call_id:
+                target = tid
+                break
+        if target is None:
+            for tid in sorted(self._tools, reverse=True):
+                state = self._tools[tid]
+                if state["result"] is None and state["name"] == tool_name:
+                    target = tid
+                    break
+        if target is None:
+            self.add_tool_card(tool_name, {}, result=content, ok=ok, call_id=call_id)
+            return
+        state = self._tools[target]
+        state["result"] = content
+        state["ok"] = ok
+        if not ok:
+            # ошибку показываем сразу целиком: иначе инлайн-раскрытие
+            # прячет именно то, ради чего пользователь сюда смотрит
+            self._tool_expanded.add(target)
+        self._repaint_marker(f"<!--TC{target}-->", self._tool_html(target))
+
+    def set_details(self, expanded: bool) -> None:
+        """Глобально раскрывает/сворачивает карточки инструментов."""
+        self._details_all = bool(expanded)
+        if not expanded:
+            self._tool_expanded.clear()
+        for tid in sorted(self._tools):
+            self._repaint_marker(f"<!--TC{tid}-->", self._tool_html(tid))
+
+    @property
+    def details_expanded(self) -> bool:
+        return self._details_all
+
+    def _tool_expanded_for(self, tid: int) -> bool:
+        if tid in self._tool_expanded:
+            return True
+        return self._details_all
+
+    def _tool_html(self, tid: int) -> str:
+        state = self._tools[tid]
+        name = str(state["name"])
+        args: dict = state["args"]
+        result = state["result"]
+        ok = state["ok"]
+        expanded = self._tool_expanded_for(tid)
+        if ok is None:
+            dot, color = "•", ACCENT_WARNING
+        elif ok:
+            dot, color = "✓", ACCENT_SUCCESS
+        else:
+            dot, color = "✗", ACCENT_DANGER
+        summary = _tool_summary(name, args)
+        counts = ""
+        if state["added"] or state["removed"]:
+            parts = []
+            if state["added"]:
+                parts.append(f"+{state['added']}")
+            if state["removed"]:
+                parts.append(f"−{state['removed']}")
+            counts = (
+                f'<span style="color: {TEXT_DIMMER}; font-size: 11px;">'
+                f"&nbsp;{' '.join(parts)}</span>"
+            )
+        chevron = "▼" if expanded else "▶"
+        header = (
+            f'<a href="tool:{tid}" style="color: {TEXT_DIM}; text-decoration: none;">'
+            f'<span style="color: {color}; font-weight: 700;">{dot}</span> '
+            f'<span style="color: {TEXT_DIMMER}; font-size: 10px;">{chevron}</span> '
+            f'<span style="color: {ACCENT_WARNING}; font-weight: 700; font-size: 11px; '
+            f'letter-spacing: 1px;">{html.escape(name.upper())}</span>'
+            f'<span style="color: {TEXT_DIM}; font-size: 11.5px;">&nbsp;{html.escape(summary)}</span>'
+            f"{counts}</a>"
+        )
+
+        if not expanded:
+            return f"""
+        <!--TC{tid}-->
+        <div style="margin: 4px 0 4px 34px; padding: 5px 12px; background: {BG_ACTIVE};
+                    border-radius: 9px; border: 1px solid {BORDER};
+                    border-left: 3px solid {color};">{header}</div>
+        """
+
         args_html = "".join(
-            f'<div style="margin: 4px 0; color: {TEXT_DIM}; font-size: 11px;">'
+            f'<div style="margin: 3px 0; color: {TEXT_DIM}; font-size: 11px;">'
             f'<span style="color: {TEXT}; font-weight: 600;">{html.escape(str(k))}:</span> '
             f'<code style="background: {BG}; color: {ACCENT_PRIMARY}; padding: 2px 4px; '
-            f'border-radius: 3px; font-family: {FONT_FAMILY_MONO};">{html.escape(str(v))}</code></div>'
+            f'border-radius: 3px; font-family: {FONT_FAMILY_MONO};">{html.escape(_elide(str(v), 300))}</code></div>'
             for k, v in args.items()
         )
-        status = ""
+        diff_html = _diff_html(state["diff"], str(args.get("path") or ""))
+        result_html = ""
         if result is not None:
-            color = ACCENT_SUCCESS if ok else ACCENT_DANGER
-            status = (
-                f'<div style="color:{color};font-size:12px;margin-top:6px;">'
-                f"→ {html.escape(result[:500])}</div>"
+            text = str(result)
+            full = bool(state["full"])
+            limit = 60_000 if full else 2_500
+            shown = text[:limit]
+            more = ""
+            if len(text) > limit:
+                more = (
+                    f'<div style="margin-top: 6px;">'
+                    f'<a href="tool:{tid}:full" style="color: {ACCENT_PRIMARY}; '
+                    f'font-size: 11px; text-decoration: none;">'
+                    f'{i18n.tr("tool.show_all", n=len(text))}</a></div>'
+                )
+            result_html = (
+                f'<div style="margin-top: 8px; color: {color}; font-size: 11px; '
+                f'font-weight: 700; letter-spacing: 1px;">'
+                f'{i18n.tr("tool.result_short")}</div>'
+                f'<div style="margin-top: 3px; color: {TEXT_DIM}; font-size: 11.5px; '
+                f'font-family: {FONT_FAMILY_MONO}; white-space: pre-wrap;">'
+                f'{html.escape(shown)}</div>{more}'
             )
-
-        block = f"""
-        <div style="margin: 12px 0; padding: 10px 14px; background: {BG_ACTIVE};
+        return f"""
+        <!--TC{tid}-->
+        <div style="margin: 8px 0 8px 34px; padding: 9px 14px; background: {BG_ACTIVE};
                     border-radius: 11px; border: 1px solid {BORDER};
-                    border-left: 3px solid {ACCENT_WARNING};">
-            <span style="color: {ACCENT_WARNING}; font-weight: 700; font-size: 11px;
-                         letter-spacing: 1.2px;">
-                {i18n.tr("role.tool")} · {html.escape(tool_name.upper())}
-            </span>
-            <div style="margin-top: 8px;">
-                {args_html}
-            </div>
-            {status}
+                    border-left: 3px solid {color};">
+            {header}
+            <div style="margin-top: 8px;">{args_html}</div>
+            {diff_html}
+            {result_html}
         </div>
         """
-        self._add(block)
+
+    def _repaint_marker(self, marker: str, new_html: str) -> None:
+        """Перерисовывает блок на месте, сохраняя позицию прокрутки."""
+        for index, block in enumerate(self._blocks):
+            if marker in block:
+                self._blocks[index] = new_html
+                break
+        bar = self.verticalScrollBar()
+        pos = bar.value()
+        self.setHtml("".join(self._blocks))
+        bar.setValue(min(pos, bar.maximum()))
+
+    # ---------------------------------------------------- подтверждения
+    def ask_confirmation(
+        self,
+        tool_name: str,
+        args: dict,
+        risk: str = "",
+        description: str = "",
+    ) -> int:
+        """Показывает подтверждение прямо в ленте чата (не модальным окном).
+
+        Возвращает id; ответ приходит сигналом ``confirm_answered``.
+        """
+        self.thought_end()
+        self._confirm_seq += 1
+        cid = self._confirm_seq
+        self._confirms[cid] = {
+            "tool": tool_name,
+            "args": dict(args or {}),
+            "risk": risk,
+            "description": description,
+            "answer": "",
+        }
+        self._add(self._confirm_html(cid))
+        return cid
+
+    def _confirm_html(self, cid: int) -> str:
+        state = self._confirms[cid]
+        args: dict = state["args"]
+        answer = state["answer"]
+        rows = "".join(
+            f'<div style="margin: 3px 0; color: {TEXT_DIM}; font-size: 11px;">'
+            f'<span style="color: {TEXT}; font-weight: 600;">{html.escape(str(k))}:</span> '
+            f'<code style="background: {BG}; color: {ACCENT_PRIMARY}; padding: 2px 4px; '
+            f'border-radius: 3px; font-family: {FONT_FAMILY_MONO};">{html.escape(_elide(str(v), 400))}</code></div>'
+            for k, v in args.items()
+        )
+        risk = (
+            f'<span style="color: {TEXT_DIMMER}; font-size: 10.5px;">&nbsp;{html.escape(state["risk"])}</span>'
+            if state["risk"]
+            else ""
+        )
+        if answer:
+            done = {
+                "yes": (i18n.tr("confirm.allowed"), ACCENT_SUCCESS),
+                "always": (i18n.tr("confirm.allowed_always"), ACCENT_SUCCESS),
+                "no": (i18n.tr("confirm.denied"), ACCENT_DANGER),
+            }.get(answer, (i18n.tr("confirm.denied"), ACCENT_DANGER))
+            buttons = f'<div style="margin-top: 10px; color: {done[1]}; font-size: 12px; font-weight: 700;">{done[0]}</div>'
+        else:
+            buttons = (
+                f'<div style="margin-top: 12px;">'
+                f'<a href="confirm:{cid}:yes" style="background: {ACCENT_PRIMARY}; '
+                f'color: {ON_ACCENT}; font-size: 11.5px; font-weight: 700; '
+                f'text-decoration: none; padding: 6px 14px; border-radius: 8px;">'
+                f'✓ {i18n.tr("confirm.allow")}</a>'
+                f'&nbsp;&nbsp;<a href="confirm:{cid}:always" style="border: 1px solid {BORDER_LIGHT}; '
+                f'color: {TEXT_DIM}; font-size: 11.5px; text-decoration: none; '
+                f'padding: 6px 12px; border-radius: 8px;">{i18n.tr("confirm.always")}</a>'
+                f'&nbsp;&nbsp;<a href="confirm:{cid}:no" style="border: 1px solid {ACCENT_DANGER}; '
+                f'color: {ACCENT_DANGER}; font-size: 11.5px; text-decoration: none; '
+                f'padding: 6px 12px; border-radius: 8px;">{i18n.tr("confirm.deny")}</a>'
+                f'</div>'
+            )
+        return f"""
+        <!--CF{cid}-->
+        <div style="margin: 10px 0 10px 34px; padding: 10px 14px; background: {BG_ELEVATED};
+                    border-radius: 11px; border: 1px solid {ACCENT_WARNING};
+                    border-left: 3px solid {ACCENT_WARNING};">
+            <span style="color: {ACCENT_WARNING}; font-weight: 700; font-size: 11px;
+                         letter-spacing: 1.2px;">{i18n.tr("confirm.title")}</span>
+            <span style="color: {TEXT}; font-weight: 700; font-size: 12px;">
+                &nbsp;{html.escape(state["tool"].upper())}{risk}</span>
+            <div style="margin-top: 6px;">{rows}</div>
+            {('<div style="margin-top: 6px; color: ' + TEXT_DIMMER + '; font-size: 11px;">' + html.escape(state["description"]) + '</div>') if state["description"] else ''}
+            {buttons}
+        </div>
+        """
+
+    def _answer_confirm(self, cid: int, mode: str) -> None:
+        state = self._confirms.get(cid)
+        if state is None or state["answer"]:
+            return
+        state["answer"] = mode if mode in ("yes", "always", "no") else "no"
+        self._repaint_marker(f"<!--CF{cid}-->", self._confirm_html(cid))
+        self.confirm_answered.emit(cid, state["answer"])
+
+    #: совместимость: карточка подтверждения отвечена пользователем
+    @property
+    def pending_confirmation(self) -> bool:
+        return any(not item["answer"] for item in self._confirms.values())
 
     def clear_chat(self) -> None:
         """Очищает чат."""
         self._blocks.clear()
         self._bm.clear()
         self._bm_seq = 0
+        self._tools.clear()
+        self._tool_expanded.clear()
+        self._confirms.clear()
+        self._tool_seq = 0
         self._last_assistant_text = ""
         self._stream_idx = None
         self._stream_buf = ""
@@ -1136,9 +1552,37 @@ class ChatView(QTextBrowser):
         """
 
     def _on_anchor_clicked(self, url: QUrl) -> None:
-        """Клик по ссылке в чате: сворачивание мыслей или внешняя ссылка."""
+        """Клик по ссылке в чате: мысли, карточки, подтверждения или ссылка."""
         if url.scheme() == "bm":
             self._on_bm_clicked(url.path() or url.toString()[3:])
+            return
+        if url.scheme() == "tool":
+            raw = (url.path() or url.toString()[5:]).strip("/")
+            parts = raw.split(":")
+            try:
+                tid = int(parts[0])
+            except (ValueError, IndexError):
+                return
+            state = self._tools.get(tid)
+            if state is None:
+                return
+            if len(parts) > 1 and parts[1] == "full":
+                state["full"] = not state["full"]
+            else:
+                if tid in self._tool_expanded:
+                    self._tool_expanded.discard(tid)
+                else:
+                    self._tool_expanded.add(tid)
+            self._repaint_marker(f"<!--TC{tid}-->", self._tool_html(tid))
+            return
+        if url.scheme() == "confirm":
+            raw = (url.path() or url.toString()[8:]).strip("/")
+            parts = raw.split(":")
+            try:
+                cid = int(parts[0])
+            except (ValueError, IndexError):
+                return
+            self._answer_confirm(cid, parts[1] if len(parts) > 1 else "no")
             return
         if url.scheme() == "thought":
             key = url.host() or url.path().lstrip("/")

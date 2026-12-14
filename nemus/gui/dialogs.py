@@ -1,4 +1,4 @@
-﻿"""Диалоги: настройки (в т.ч. вход в Spotify) и подтверждение вызова."""
+"""Диалоги: настройки (в т.ч. вход в Spotify) и подтверждение вызова."""
 
 from __future__ import annotations
 
@@ -42,10 +42,14 @@ from PySide6.QtWidgets import (
 
 from nemus import __version__, telegram_autostart
 from nemus.config import (
+    DATA_DIR,
     PROJECT_ROOT,
     MCPServerConfig,
+    ModuleItemConfig,
     ProviderConfig,
     _resolve_path,
+    apply_config_changes,
+    config_changes,
     get_config,
     load_config,
     save_config,
@@ -54,6 +58,7 @@ from nemus.core.cleanup import DEFAULT_CLEANUP_DAYS, cleanup_storage, human_byte
 from nemus.core.language import REPLY_AUTO, REPLY_CHOICES
 from nemus.core.language import normalize as normalize_lang
 from nemus.core.mcp import MCP_PRESETS, parse_claude_config, parse_mcp_command
+from nemus.core.modules.manifest import load_manifest
 from nemus.core.providers import PROVIDER_SPECS
 from nemus.core.providers.hf_catalog import (
     HFCatalogError,
@@ -75,6 +80,7 @@ from nemus.core.providers.models import list_models, static_models
 from nemus.core.skills import load_skills, skill_highlights, skills_root
 from nemus.core.tools.base import RiskLevel, Tool
 from nemus.gui import i18n
+from nemus.gui.module_settings import ModuleSettingsDialog
 from nemus.gui.theme import (
     ACCENT_DANGER,
     ACCENT_SUCCESS,
@@ -85,6 +91,7 @@ from nemus.gui.theme import (
 )
 from nemus.gui.widgets import ROLE_FREE, ElidedLabel, ModelComboBox, ToggleSwitch
 from nemus.utils.secrets import set_secret
+from nemus.voice.silero import VOICES as SILERO_VOICES
 from nemus.voice.tts import OPENAI_VOICES, TTSEngine, list_engine_voices, resolve_openai_key
 
 PROVIDER_OPTIONS = list(PROVIDER_SPECS.keys())
@@ -190,21 +197,24 @@ _FALLBACK_VOICES: list[dict[str, str]] = [
 ]
 
 
-def _voice_parts(voice: Any) -> tuple[str, str, str]:
-    """Нормализует запись ``list_voices`` → (имя, локаль, пол).
+def _voice_parts(voice: Any) -> tuple[str, str, str, str]:
+    """Нормализует запись ``list_voices`` → (имя, локаль, пол, подпись).
 
     У голосов без локали (OpenAI, системные Windows) локаль — пустая строка,
     такие голоса не фильтруются по языку и всегда показываются в списке.
+    Подпись — человеческое название голоса (Silero), пусто — показываем имя.
     """
     if isinstance(voice, str):
         short = voice
         gender = ""
+        label = ""
     else:
         short = str(voice.get("ShortName") or voice.get("short_name") or "")
         gender = str(voice.get("Gender") or voice.get("gender") or "")
+        label = str(voice.get("Label") or "")
     parts = short.split("-")
     locale = "-".join(parts[:2]) if len(parts) >= 2 else ""
-    return short, locale, gender
+    return short, locale, gender, label
 
 
 def _pct(value: int) -> str:
@@ -373,6 +383,44 @@ class _MCPRefreshWorker(QThread):
             self.done.emit(True, names or i18n.tr("mcp.no_tools"))
         except Exception as exc:  # noqa: BLE001
             self.done.emit(False, str(exc))
+
+
+class _UpdateWorker(QThread):
+    """Спрашивает GitHub Releases в фоне: диалог не должен ждать сеть."""
+
+    done = Signal(object)  # UpdateCheck
+
+    def run(self) -> None:  # noqa: D102
+        from nemus.core.updates import check_for_update
+
+        try:
+            self.done.emit(check_for_update())
+        except Exception as exc:  # noqa: BLE001
+            from nemus.core.updates import UpdateCheck
+
+            self.done.emit(UpdateCheck(False, __version__, error=str(exc)))
+
+
+class _DiagnosticsWorker(QThread):
+    """Собирает отчёт диагностики (включая Defender) вне GUI-потока."""
+
+    done = Signal(object)  # Report
+
+    def __init__(self, config: Any) -> None:
+        super().__init__()
+        self._config = config
+
+    def run(self) -> None:  # noqa: D102
+        from nemus.core.diagnostics import build_report
+
+        try:
+            self.done.emit(build_report(self._config))
+        except Exception as exc:  # noqa: BLE001
+            from nemus.core.diagnostics import Check, Report
+
+            report = Report()
+            report.add(Check("Диагностика", "fail", f"внутренняя ошибка: {exc}"))
+            self.done.emit(report)
 
 
 class _HFSearchWorker(QThread):
@@ -868,6 +916,10 @@ class SettingsDialog(QDialog):
         self.resize(940, 640)
         self.setMinimumSize(820, 560)
         self.config = load_config()
+        #: снимок на момент открытия: при сохранении пишем только то, что
+        #: человек реально поменял, а не весь устаревший файл (демон мог
+        #: изменить настройки, пока диалог открыт)
+        self._baseline = self.config.model_copy(deep=True)
         #: живое ядро приложения (для статуса/обновления MCP) — может быть None
         self.core = core
         #: последний живой список моделей по провайдерам (кэш для фильтров)
@@ -916,6 +968,8 @@ class SettingsDialog(QDialog):
         tabs.addTab(self._mcp_page, i18n.tr("tab.mcp"))
         self._skills_page = self._scrollable(self._build_skills_tab())
         tabs.addTab(self._skills_page, i18n.tr("tab.skills"))
+        self._modules_page = self._scrollable(self._build_modules_tab())
+        tabs.addTab(self._modules_page, i18n.tr("tab.modules"))
         tabs.addTab(self._scrollable(self._build_about_tab()), i18n.tr("tab.about"))
         tabs.tabBar().setExpanding(False)
         tabs.setDocumentMode(False)
@@ -1151,6 +1205,9 @@ class SettingsDialog(QDialog):
         form.addRow(i18n.tr("llm.name"), self.name_input)
         form.addRow(i18n.tr("llm.provider"), self.cb_provider)
         form.addRow(i18n.tr("llm.model"), self.cb_model)
+        self.chk_auto_free = QCheckBox(i18n.tr("llm.auto_free"))
+        self.chk_auto_free.setToolTip(i18n.tr("llm.auto_free_tip"))
+        form.addRow("", self.chk_auto_free)
         form.addRow(i18n.tr("llm.temp"), self.edit_temp)
         form.addRow(i18n.tr("llm.max_tokens"), self.edit_max_tokens)
 
@@ -1883,13 +1940,15 @@ class SettingsDialog(QDialog):
     # ------------------------------------------------------------------- TTS
     def _build_tts_tab(self) -> QWidget:
         """Голос озвучки: движок, локаль, голос, скорость/громкость, пример."""
-        self._tts_voices: list[tuple[str, str, str]] = [
+        self._tts_voices: list[tuple[str, str, str, str]] = [
             _voice_parts(v) for v in _FALLBACK_VOICES
         ]
         # голоса каждого движка кэшируются: возврат к движку не грузит список заново
-        self._tts_voices_by_engine: dict[str, list[tuple[str, str, str]]] = {}
+        self._tts_voices_by_engine: dict[str, list[tuple[str, str, str, str]]] = {}
         self._tts_full_by_engine: set[str] = set()
         self._tts_desired_voice = ""
+        #: движок голоса из конфига: в чужом списке его показывать нельзя
+        self._tts_desired_engine = ""
         self._voices_worker: _VoicesWorker | None = None
         self._preview_worker: _TTSPreviewWorker | None = None
 
@@ -1898,7 +1957,7 @@ class SettingsDialog(QDialog):
         form.setSpacing(12)
 
         self.cb_tts_engine = QComboBox()
-        for engine_id in ("edge-tts", "openai", "system"):
+        for engine_id in ("edge-tts", "silero", "openai", "system"):
             self.cb_tts_engine.addItem(
                 i18n.tr(f"tts.engine_{engine_id.replace('-', '_')}"), engine_id
             )
@@ -1954,10 +2013,12 @@ class SettingsDialog(QDialog):
         return str(self.cb_tts_engine.currentData() or "edge-tts")
 
     @staticmethod
-    def _default_tts_voices(engine: str) -> list[tuple[str, str, str]]:
+    def _default_tts_voices(engine: str) -> list[tuple[str, str, str, str]]:
         """Базовый набор голосов движка до загрузки полного списка."""
         if engine == "openai":
             return [_voice_parts(v) for v in OPENAI_VOICES]
+        if engine == "silero":
+            return [_voice_parts(v) for v in SILERO_VOICES]
         if engine == "system":
             return []  # системные голоса узнаются локально при загрузке
         return [_voice_parts(v) for v in _FALLBACK_VOICES]
@@ -1968,7 +2029,7 @@ class SettingsDialog(QDialog):
         voices = self._tts_voices_by_engine.get(engine) or self._default_tts_voices(engine)
         self._tts_voices = voices
         self._tts_voices_by_engine[engine] = voices
-        if engine == "openai":
+        if engine in ("openai", "silero"):
             self._tts_full_by_engine.add(engine)  # список фиксирован — грузить нечего
         self._fill_tts_langs()
         self._fill_tts_voices()
@@ -1981,7 +2042,7 @@ class SettingsDialog(QDialog):
         """Перезаполняет фильтр локалей, сохраняя текущий выбор."""
         keep = str(self.cb_tts_lang.currentData() or "")
         # голоса без локали (OpenAI, системные) не участвуют в фильтре
-        locales = sorted({locale for _, locale, _ in self._tts_voices if locale})
+        locales = sorted({locale for _, locale, _, _ in self._tts_voices if locale})
         self.cb_tts_lang.blockSignals(True)
         self.cb_tts_lang.clear()
         self.cb_tts_lang.addItem(i18n.tr("tts.all_langs"), "")
@@ -1996,17 +2057,21 @@ class SettingsDialog(QDialog):
         keep = str(self.cb_tts_voice.currentData() or self._tts_desired_voice)
         self.cb_tts_voice.clear()
         added: set[str] = set()
-        for short, voice_locale, gender in self._tts_voices:
+        for short, voice_locale, gender, caption in self._tts_voices:
             if locale and voice_locale != locale:
                 continue
-            label = f"{short} ({gender})" if gender else short
+            label = caption or (f"{short} ({gender})" if gender else short)
             self.cb_tts_voice.addItem(label, short)
             added.add(short)
         # голос из конфига остаётся в списке, даже если его ещё нет
         # в загруженном наборе (иначе он потерялся бы после загрузки)
         wanted = self._tts_desired_voice
-        if wanted and wanted not in added and (
-            not locale or _voice_parts(wanted)[1] == locale
+        wanted_engine = self._tts_desired_engine or "edge-tts"
+        if (
+            wanted
+            and wanted_engine == self._tts_engine_id()
+            and wanted not in added
+            and (not locale or _voice_parts(wanted)[1] == locale)
         ):
             self.cb_tts_voice.addItem(wanted, wanted)
         if keep:
@@ -2061,6 +2126,12 @@ class SettingsDialog(QDialog):
             self._preview_worker.cancel()
             return
         engine = self._tts_engine_id()
+        if engine == "silero":
+            from nemus.voice import silero as silero_tts
+
+            if not silero_tts.model_ready():
+                # модель качается один раз и долго: предупреждаем до начала
+                self.lbl_tts_status.setText(i18n.tr("tts.silero_download"))
         worker = _TTSPreviewWorker(
             voice=voice,
             rate=_pct(self.spin_tts_rate.value()),
@@ -2534,6 +2605,11 @@ class SettingsDialog(QDialog):
         self.edit_tg_users.setToolTip(i18n.tr("tg.users_tip"))
         form.addRow(i18n.tr("tg.users"), self.edit_tg_users)
 
+        self.edit_tg_admin = QLineEdit()
+        self.edit_tg_admin.setPlaceholderText("123456789")
+        self.edit_tg_admin.setToolTip(i18n.tr("tg.admin_tip"))
+        form.addRow(i18n.tr("tg.admin"), self.edit_tg_admin)
+
         self.chk_tg_groups = QCheckBox(i18n.tr("tg.allow_groups"))
         form.addRow("", self.chk_tg_groups)
         self.chk_tg_voice = QCheckBox(i18n.tr("tg.transcribe"))
@@ -2760,10 +2836,240 @@ class SettingsDialog(QDialog):
         about.setOpenExternalLinks(True)
         about.setTextFormat(Qt.TextFormat.RichText)
         v.addWidget(about)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.btn_updates = QPushButton(i18n.tr("about.check_updates"))
+        self.btn_diagnostics = QPushButton(i18n.tr("about.diagnostics"))
+        row.addWidget(self.btn_updates)
+        row.addWidget(self.btn_diagnostics)
+        row.addStretch(1)
+        v.addLayout(row)
+
+        self.lbl_update = QLabel("")
+        self.lbl_update.setWordWrap(True)
+        self.lbl_update.setStyleSheet(_HINT)
+        v.addWidget(self.lbl_update)
+        v.addStretch(1)
+
+        self._update_worker: _UpdateWorker | None = None
+        self._diagnostics_worker: _DiagnosticsWorker | None = None
+        self.btn_updates.clicked.connect(self._check_updates)
+        self.btn_diagnostics.clicked.connect(self._run_diagnostics)
+        return w
+
+    # ------------------------------------------------- обновления/диагностика
+    def _check_updates(self) -> None:
+        """GitHub Releases в фоне: окно настроек не должно ждать сеть."""
+        self.btn_updates.setEnabled(False)
+        self.lbl_update.setText(i18n.tr("about.checking"))
+        worker = _UpdateWorker()
+        self._update_worker = worker
+        worker.done.connect(self._on_update_checked)
+        worker.finished.connect(lambda: self.btn_updates.setEnabled(True))
+        worker.start()
+
+    def _on_update_checked(self, result: Any) -> None:
+        from nemus.core.updates import UpdateCheck
+
+        if not isinstance(result, UpdateCheck):
+            self.lbl_update.setText(i18n.tr("about.update_failed"))
+            return
+        if not result.ok:
+            self.lbl_update.setText(result.summary())
+            return
+        if not result.newer or result.release is None:
+            self.lbl_update.setText(result.summary())
+            return
+        release = result.release
+        self.lbl_update.setText(
+            i18n.tr("about.update_found", version=release.version)
+        )
+        notes = (release.notes or "").strip()
+        text = result.summary()
+        if notes:
+            text += "\n\n" + notes[:800]
+        box = QMessageBox(self)
+        box.setWindowTitle(i18n.tr("about.check_updates"))
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(text)
+        open_btn = box.addButton(
+            i18n.tr("about.update_open"), QMessageBox.ButtonRole.AcceptRole
+        )
+        box.addButton(
+            i18n.tr("about.update_later"), QMessageBox.ButtonRole.RejectRole
+        )
+        box.exec()
+        if box.clickedButton() is open_btn:
+            QDesktopServices.openUrl(QUrl(release.asset_url or release.url))
+
+    def _run_diagnostics(self) -> None:
+        """Полная диагностика (SmartScreen, Defender, модули) вне GUI-потока."""
+        self.btn_diagnostics.setEnabled(False)
+        self.lbl_update.setText(i18n.tr("about.diag_running"))
+        worker = _DiagnosticsWorker(self.config)
+        self._diagnostics_worker = worker
+        worker.done.connect(self._on_diagnostics)
+        worker.finished.connect(lambda: self.btn_diagnostics.setEnabled(True))
+        worker.start()
+
+    def _on_diagnostics(self, report: Any) -> None:
+        self.lbl_update.setText("")
+        if not hasattr(report, "render"):
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(i18n.tr("about.diag_title"))
+        dialog.resize(760, 540)
+        layout = QVBoxLayout(dialog)
+        view = QPlainTextEdit()
+        view.setReadOnly(True)
+        view.setPlainText(report.render())
+        view.setStyleSheet("font-family: Consolas, 'Courier New', monospace;")
+        layout.addWidget(view, 1)
+        buttons = QHBoxLayout()
+        copy_btn = QPushButton(i18n.tr("about.diag_copy"))
+        folder_btn = QPushButton(i18n.tr("about.diag_open_data"))
+        close_btn = QPushButton(i18n.tr("about.diag_close"))
+
+        def _copy() -> None:
+            from PySide6.QtWidgets import QApplication
+
+            QApplication.clipboard().setText(view.toPlainText())
+            copy_btn.setText(i18n.tr("about.diag_copied"))
+
+        copy_btn.clicked.connect(_copy)
+        folder_btn.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(DATA_DIR)))
+        )
+        close_btn.clicked.connect(dialog.accept)
+        buttons.addStretch(1)
+        buttons.addWidget(folder_btn)
+        buttons.addWidget(copy_btn)
+        buttons.addWidget(close_btn)
+        layout.addLayout(buttons)
+        dialog.exec()
+        dialog.deleteLater()
+
+    # --------------------------------------------------------------- load/save
+    # ---------------------------------------------------------------- Modules
+    def _build_modules_tab(self) -> QWidget:
+        """Модули: общий тумблер, включение и настройки из манифеста."""
+        self._module_checks: dict[str, QCheckBox] = {}
+        self._module_manifests: dict[str, Any] = {}
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setSpacing(10)
+
+        self.chk_modules_enabled = ToggleSwitch(i18n.tr("modules.enable"))
+        self.chk_modules_enabled.setToolTip(i18n.tr("modules.enable_tip"))
+        v.addWidget(self.chk_modules_enabled)
+
+        hint = QLabel(i18n.tr("modules.hint"))
+        hint.setWordWrap(True)
+        hint.setStyleSheet(_HINT)
+        v.addWidget(hint)
+
+        for row in self._module_rows():
+            line = QWidget()
+            h = QHBoxLayout(line)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(8)
+            box = QCheckBox(f"{row['id']} — {row['name']}")
+            item = self.config.modules.items.get(row["id"])
+            box.setChecked(bool(item and item.enabled))
+            self._module_checks[row["id"]] = box
+            h.addWidget(box)
+            h.addStretch(1)
+            btn_settings = QPushButton(i18n.tr("modules.settings"))
+            btn_settings.setObjectName("Ghost")
+            btn_settings.setToolTip(i18n.tr("modules.settings_tip"))
+            btn_settings.clicked.connect(
+                lambda _checked=False, mid=row["id"]: self._open_module_settings(mid)
+            )
+            h.addWidget(btn_settings)
+            state = QLabel(f"{row.get('version', '')} · {row.get('state', '')}")
+            state.setStyleSheet(_HINT)
+            h.addWidget(state)
+            v.addWidget(line)
+
+        if not self._module_checks:
+            empty = QLabel(i18n.tr("modules.empty"))
+            empty.setWordWrap(True)
+            empty.setStyleSheet(_HINT)
+            v.addWidget(empty)
         v.addStretch(1)
         return w
 
-    # --------------------------------------------------------------- load/save
+    def _module_rows(self) -> list[dict[str, Any]]:
+        manager = getattr(getattr(self, "core", None), "modules", None)
+        if manager is not None:
+            try:
+                return manager.status()
+            except Exception:  # noqa: BLE001
+                pass
+        rows: list[dict[str, Any]] = []
+        root = Path(self.config.modules.dir)
+        if not root.is_dir():
+            return rows
+        for child in sorted(root.iterdir()):
+            if not child.is_dir():
+                continue
+            try:
+                manifest = load_manifest(child)
+            except Exception:  # noqa: BLE001
+                continue
+            self._module_manifests[manifest.id] = manifest
+            item = self.config.modules.items.get(manifest.id)
+            rows.append(
+                {
+                    "id": manifest.id,
+                    "name": manifest.name,
+                    "version": manifest.version,
+                    "state": "enabled" if item and item.enabled else "disabled",
+                    "enabled": bool(item and item.enabled),
+                }
+            )
+        return rows
+
+    def _module_manifest(self, module_id: str) -> Any:
+        """Манифест модуля по id: папка может не совпадать с идентификатором."""
+        cached = self._module_manifests.get(module_id)
+        if cached is not None:
+            return cached
+        root = Path(self.config.modules.dir)
+        if not root.is_dir():
+            raise FileNotFoundError(f"нет папки модулей: {root}")
+        for child in sorted(root.iterdir()):
+            if not child.is_dir():
+                continue
+            try:
+                manifest = load_manifest(child)
+            except Exception:  # noqa: BLE001
+                continue
+            self._module_manifests[manifest.id] = manifest
+            if manifest.id == module_id:
+                return manifest
+        raise FileNotFoundError(f"модуль {module_id!r} не найден в {root}")
+
+    def _open_module_settings(self, module_id: str) -> None:
+        """Открывает форму настроек модуля; изменения попадут в общий Save."""
+        try:
+            manifest = self._module_manifest(module_id)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, i18n.tr("tab.modules"), str(exc))
+            return
+        dialog = ModuleSettingsDialog(
+            manifest, self.config.modules.items.get(module_id), self
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        if dialog.result_item is None:
+            return
+        self.config.modules.items[module_id] = dialog.result_item
+        box = self._module_checks.get(module_id)
+        if box is not None:
+            box.setChecked(dialog.result_item.enabled)
+
     # ---------------------------------------------------------------- Skills
     def _build_skills_tab(self) -> QWidget:
         """Скиллы Claude Agent Skills: включение, список, папка на диске."""
@@ -2904,6 +3210,9 @@ class SettingsDialog(QDialog):
         self._fill_models(cfg.llm.default_provider, keep=cfg.llm.default_model)
         self.edit_temp.setText(str(cfg.llm.temperature))
         self.edit_max_tokens.setValue(cfg.llm.max_tokens)
+        self.chk_auto_free.setChecked(
+            bool(getattr(cfg.llm, "auto_free_fallback", True))
+        )
         for name, le in self.key_edits.items():
             pc = cfg.llm.providers.get(name)
             le.setText(pc.api_key if pc else "")
@@ -2958,6 +3267,7 @@ class SettingsDialog(QDialog):
         self.chk_tg_enabled.setChecked(tg.enabled)
         self.edit_tg_token.setText(tg.token)
         self.edit_tg_users.setText(", ".join(str(uid) for uid in tg.allowed_users))
+        self.edit_tg_admin.setText(str(tg.admin_user_id or ""))
         self.chk_tg_groups.setChecked(tg.allow_groups)
         self.chk_tg_voice.setChecked(tg.transcribe_voice)
         self.chk_tg_hints.setChecked(tg.hints_enabled)
@@ -3001,6 +3311,7 @@ class SettingsDialog(QDialog):
         # TTS: голос озвучки
         tts = cfg.voice.tts
         self._tts_desired_voice = tts.voice
+        self._tts_desired_engine = tts.engine or "edge-tts"
         # смена движка сама заполняет список голосов (если он изменился)
         self._select_by_data(self.cb_tts_engine, tts.engine or "edge-tts")
         self._select_by_data(self.cb_tts_lang, _voice_parts(tts.voice)[1])
@@ -3022,6 +3333,12 @@ class SettingsDialog(QDialog):
         # Скиллы: общий тумблер + список с диска (галочки = включённые)
         self.chk_skills_enabled.setChecked(cfg.skills.enabled)
         self._skills_refresh()
+
+        # Модули: общий тумблер и галочки
+        self.chk_modules_enabled.setChecked(cfg.modules.enabled)
+        for module_id, box in self._module_checks.items():
+            item = cfg.modules.items.get(module_id)
+            box.setChecked(bool(item and item.enabled))
 
     def _save(self) -> None:
         if self._lc_install_running:
@@ -3049,6 +3366,7 @@ class SettingsDialog(QDialog):
         ch.custom_prompt = self.edit_character_prompt.toPlainText().strip()[:4000]
         cfg.llm.default_provider = self.cb_provider.currentText()
         cfg.llm.default_model = self._current_model() or cfg.llm.default_model
+        cfg.llm.auto_free_fallback = self.chk_auto_free.isChecked()
         try:
             cfg.llm.temperature = float(self.edit_temp.text())
         except ValueError:
@@ -3109,6 +3427,8 @@ class SettingsDialog(QDialog):
         tg.enabled = self.chk_tg_enabled.isChecked()
         tg.token = self.edit_tg_token.text().strip()
         tg.allowed_users = _parse_user_ids(self.edit_tg_users.text())
+        admin_ids = _parse_user_ids(self.edit_tg_admin.text())
+        tg.admin_user_id = admin_ids[0] if admin_ids else 0
         tg.allow_groups = self.chk_tg_groups.isChecked()
         tg.transcribe_voice = self.chk_tg_voice.isChecked()
         tg.hints_enabled = self.chk_tg_hints.isChecked()
@@ -3150,7 +3470,20 @@ class SettingsDialog(QDialog):
             name for name, box in self._skill_checks.items() if not box.isChecked()
         ]
 
-        self._write_yaml(cfg)
+        # Модули: общий режим и включение по id
+        cfg.modules.enabled = self.chk_modules_enabled.isChecked()
+        for module_id, box in self._module_checks.items():
+            if box.isChecked() and module_id not in cfg.modules.items:
+                cfg.modules.items[module_id] = ModuleItemConfig(enabled=True)
+            elif module_id in cfg.modules.items:
+                cfg.modules.items[module_id].enabled = box.isChecked()
+
+        # Сохраняем только отличия от снимка: так правки, сделанные
+        # Telegram-демоном параллельно, не затираются.
+        changes = config_changes(self._baseline, cfg)
+        fresh = load_config()
+        apply_config_changes(fresh, changes)
+        self._write_yaml(fresh)
         get_config(reload=True)
         self.accept()
 
@@ -3174,6 +3507,8 @@ class SettingsDialog(QDialog):
             "_hf_files_worker",
             "_hf_worker",
             "_lc_install_worker",
+            "_update_worker",
+            "_diagnostics_worker",
         )
         workers = [getattr(self, name, None) for name in names]
         workers.extend(self._models_workers)
