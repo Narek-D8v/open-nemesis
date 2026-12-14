@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -138,6 +139,23 @@ def _short(text: str, limit: int = 110) -> str:
     return one_line if len(one_line) <= limit else one_line[: limit - 1] + "…"
 
 
+def _params_hint(tool: Any) -> str:
+    """Имена параметров инструмента: обязательные сначала."""
+    try:
+        schema = tool.schema() or {}
+    except Exception:  # noqa: BLE001 — сломанная схема не должна ломать промпт
+        return ""
+    function = schema.get("function", schema) if isinstance(schema, dict) else {}
+    params = function.get("parameters") or {}
+    props = params.get("properties") or {}
+    if not isinstance(props, dict) or not props:
+        return ""
+    required = set(params.get("required") or ())
+    names = [name for name in props if name in required]
+    names += [f"{name}?" for name in props if name not in required][:3]
+    return ", ".join(names)
+
+
 def build_simple_prompt(config: Config, tools: list[Any]) -> str:
     """Короткий системный промпт: кто, что умеет, как вызывать."""
     lines = [PROMPT_HEADER]
@@ -145,37 +163,311 @@ def build_simple_prompt(config: Config, tools: list[Any]) -> str:
     if personality:
         lines.append(f"О тебе: {personality}")
     if tools:
-        lines.append("Инструменты:")
+        lines.append("Инструменты (в скобках — параметры, ? — необязательный):")
         for tool in tools:
-            lines.append(f"- {tool.name}: {_short(getattr(tool, 'description', ''))}")
+            params = _params_hint(tool)
+            tail = f" ({params})" if params else ""
+            lines.append(
+                f"- {tool.name}{tail}: {_short(getattr(tool, 'description', ''), 80)}"
+            )
         lines.append('Пример: ВЫЗОВ: read_file {"path": "data/notes.md"}')
         lines.append("Параметры бери из названий в описании. Ошибся — повтори.")
+        workspace = str(getattr(config.tools, "workspace", "") or "").strip()
+        if workspace:
+            lines.append(
+                f"Рабочая папка: {workspace}. Пиши файлы по имени внутри неё, "
+                'например ВЫЗОВ: write_file {"path": "итог.txt", "content": "…"}. '
+                f'Посмотреть файлы: ВЫЗОВ: list_directory {{"path": "{workspace}"}}'
+            )
+        else:
+            lines.append(
+                "Пиши файлы по имени, без «/» в начале: например итог.txt."
+            )
     else:
         lines.append("Инструментов нет: отвечай текстом.")
     return "\n".join(lines)
 
 
-def parse_text_calls(text: str, known: set[str], limit: int = 3) -> list[ToolCall]:
+def parse_text_calls(
+    text: str, known: set[str], limit: int = 3
+) -> list[ToolCall]:
     """Достаёт вызовы инструментов из обычного текста модели.
 
-    Понимает JSON после имени, а если модель написала не JSON —
-    пары ``ключ=значение``.
+    Понимает три вида: строку ``ВЫЗОВ: имя {…}``, блок
+    ``<tool_call>{"name": …, "arguments": {…}}</tool_call>`` (так отвечает
+    шаблон чата llama.cpp) и просто JSON-объект с полями ``name`` и
+    ``arguments``. Если модель написала не JSON — пары ``ключ=значение``.
     """
+    return parse_and_strip(text, known, limit)[0]
+
+
+def parse_and_strip(
+    text: str,
+    known: set[str],
+    limit: int = 3,
+    workspace: str | Path | None = None,
+) -> tuple[list[ToolCall], str]:
+    """Как ``parse_text_calls``, но ещё и убирает вызовы из текста ответа."""
+    raw = text or ""
     calls: list[ToolCall] = []
-    for match in _CALL_RE.finditer(text or ""):
+    for match in _CALL_RE.finditer(raw):
         name = match.group(1)
         if name not in known:
             continue
-        raw = match.group(2).strip()
-        arguments = _parse_arguments(raw)
+        arguments = _parse_arguments(match.group(2).strip())
         if arguments is None:
             continue
         calls.append(
-            ToolCall(id=f"text-{len(calls) + 1}", name=name, arguments=arguments)
+            ToolCall(
+                id=f"text-{len(calls) + 1}",
+                name=name,
+                arguments=_fix_paths(arguments, workspace),
+            )
         )
         if len(calls) >= limit:
             break
-    return calls
+    if len(calls) < limit:
+        calls.extend(
+            _json_calls(raw, known, limit - len(calls), len(calls), workspace)
+        )
+    if not calls:
+        salvaged = _salvage_call(raw, known, len(calls), workspace)
+        if salvaged is not None:
+            calls.append(salvaged)
+    if not calls:
+        return [], raw
+    cleaned = _drop_call_blocks(raw, known)
+    return calls, re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
+def _call_from_dict(data: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    """Имя и аргументы из JSON-объекта вида tool-call, если он им является."""
+    name = data.get("name") or data.get("tool") or data.get("tool_name")
+    if not isinstance(name, str) or not name:
+        return None
+    args = data.get("arguments", data.get("parameters", data.get("args")))
+    if args is None:
+        return name, {}
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return None
+    if not isinstance(args, dict):
+        return None
+    return name, args
+
+
+def _json_calls(
+    text: str,
+    known: set[str],
+    limit: int,
+    offset: int = 0,
+    workspace: str | Path | None = None,
+) -> list[ToolCall]:
+    """Вызовы из JSON-объектов в тексте, включая блоки ``<tool_call>``.
+
+    Обход идёт по тексту с настоящим JSON-декодером: объекты бывают внутри
+    обёртки ``{{…}}`` или внутри тегов, и вложенные скобки не ломают разбор.
+    """
+    found: list[ToolCall] = []
+    decoder = json.JSONDecoder()
+    position = 0
+    body = text or ""
+    while position < len(body) and len(found) < limit:
+        start = body.find("{", position)
+        if start == -1:
+            break
+        try:
+            data, end = decoder.raw_decode(body[start:])
+        except ValueError:
+            position = start + 1
+            continue
+        position = start + max(end, 1)
+        if not isinstance(data, dict):
+            continue
+        parsed = _call_from_dict(data)
+        if parsed is None or parsed[0] not in known:
+            continue
+        found.append(
+            ToolCall(
+                id=f"text-{offset + len(found) + 1}",
+                name=parsed[0],
+                arguments=_fix_paths(parsed[1], workspace),
+            )
+        )
+    return found
+
+
+#: поля-пути, где маленькая модель часто ставит лишний «/» в начале
+_PATH_KEYS = ("path", "dir", "directory", "folder", "file", "cwd", "target")
+
+
+def _fix_paths(
+    arguments: dict[str, Any], workspace: str | Path | None = None
+) -> dict[str, Any]:
+    """Чинит пути, которые маленькая модель пишет как попало.
+
+    На Windows «/data/x» — это ``D:\\data\\x``, а не папка проекта; такие пути
+    получают лишний корень. Если путь всё равно оказался вне рабочей папки, файл
+    кладётся в неё саму — иначе инструмент отказал бы по песочнице.
+    """
+    root: Path | None = None
+    if workspace:
+        try:
+            root = Path(workspace).expanduser().resolve()
+        except OSError:
+            root = None
+    fixed: dict[str, Any] = {}
+    for key, value in arguments.items():
+        if key in _PATH_KEYS and isinstance(value, str):
+            if os.name == "nt" and value.startswith("/") and not Path(value).exists():
+                value = value.lstrip("/")
+            path = Path(value)
+            if root is not None and path.is_absolute() and _lost_in_project(
+                path, root
+            ):
+                value = path.name
+        fixed[key] = value
+    return fixed
+
+
+def _lost_in_project(path: Path, workspace: Path) -> bool:
+    """Файл попал в корень проекта вместо рабочей папки.
+
+    Модель склеивает корень проекта с именем файла (``D:\\Nemesis\\итог.txt``).
+    Только этот случай и чиним: чужие абсолютные пути не трогаем.
+    """
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    project = workspace.parent.parent
+    if project not in resolved.parents:
+        return False
+    return workspace not in resolved.parents and resolved != workspace
+
+
+_TOOL_CALL_TAG_RE = re.compile(
+    r"</?tool_call>|<\|tool_call\|>|<\|/tool_call\|>", re.I
+)
+
+#: блок вызова целиком — вместе с тегами и даже если закрывающий тег потерян
+_TOOL_CALL_BLOCK_RE = re.compile(
+    r"<tool_call>.*?(?:</tool_call>|$)", re.S | re.I
+)
+
+_SALVAGE_NAME_RE = re.compile(r'"name"\s*:\s*"([A-Za-z_][A-Za-z0-9_]*)"')
+_SALVAGE_PAIR_RE = re.compile(
+    r'"([A-Za-z_][A-Za-z0-9_]*)"\s*:\s*"((?:[^"\\]|\\.)*)', re.S
+)
+
+
+def looks_like_call_attempt(text: str) -> bool:
+    """Похоже, что модель пыталась вызвать инструмент, но формат сломан."""
+    body = text or ""
+    if "<tool_call" in body.lower():
+        return True
+    return bool(_CALL_RE.search(body) or '"arguments"' in body)
+
+
+def _unescape(value: str) -> str:
+    return (
+        value.replace("\\n", "\n")
+        .replace("\\t", "\t")
+        .replace("\\r", "")
+        .replace('\\"', '"')
+    )
+
+
+def _salvage_call(
+    text: str,
+    known: set[str],
+    offset: int = 0,
+    workspace: str | Path | None = None,
+) -> ToolCall | None:
+    """Достаёт вызов из сломанного JSON: имя и пары ключ-значение.
+
+    Маленькие модели часто закрывают скобки неправильно или экранируют
+    аргументы строкой. Жёсткий JSON-разбор такое отвергает, а вызов при этом
+    понятен. Лучше выполнить его, чем отдать человеку сырой текст.
+    """
+    plain = (text or "").replace('\\"', '"').replace("\\\\", "\\")
+    name_match = _SALVAGE_NAME_RE.search(plain)
+    if name_match is None or name_match.group(1) not in known:
+        return None
+    arguments: dict[str, Any] = {}
+    for key, value in _SALVAGE_PAIR_RE.findall(plain):
+        if key in ("name", "arguments"):
+            continue
+        arguments[key] = _unescape(value)
+    return ToolCall(
+        id=f"text-{offset + 1}",
+        name=name_match.group(1),
+        arguments=_fix_paths(arguments, workspace),
+    )
+
+
+def clean_arguments(tool: Any, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Убирает из аргументов то, что маленькая модель придумала.
+
+    Пустые необязательные поля (``"encoding": ""``) и неизвестные имена
+    роняют инструмент, хотя вызов по смыслу верный.
+    """
+    try:
+        schema = tool.schema() or {}
+    except Exception:  # noqa: BLE001
+        return arguments
+    function = schema.get("function", schema) if isinstance(schema, dict) else {}
+    params = function.get("parameters") or {}
+    props = params.get("properties") or {}
+    if not isinstance(props, dict) or not props:
+        return arguments
+    required = set(params.get("required") or ())
+    cleaned: dict[str, Any] = {}
+    for key, value in arguments.items():
+        if key not in props:
+            continue
+        if value == "" and key not in required:
+            continue
+        cleaned[key] = value
+    return cleaned or arguments
+
+
+def strip_call_attempt(text: str) -> str:
+    """Убирает из ответа остатки сломанного вызова — человеку их не показывают."""
+    cleaned = _TOOL_CALL_BLOCK_RE.sub("", text or "")
+    cleaned = _TOOL_CALL_TAG_RE.sub("", cleaned)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
+def _drop_call_blocks(text: str, known: set[str]) -> str:
+    """Удаляет из ответа блоки, которые уже стали вызовами инструментов."""
+    cleaned = _TOOL_CALL_BLOCK_RE.sub("", text or "")
+    cleaned = _CALL_RE.sub("", cleaned)
+    cleaned = _TOOL_CALL_TAG_RE.sub("", cleaned)
+    decoder = json.JSONDecoder()
+    parts: list[str] = []
+    position = 0
+    body = cleaned
+    while position < len(body):
+        start = body.find("{", position)
+        if start == -1:
+            parts.append(body[position:])
+            break
+        parts.append(body[position:start])
+        try:
+            data, end = decoder.raw_decode(body[start:])
+        except ValueError:
+            parts.append(body[start])
+            position = start + 1
+            continue
+        position = start + max(end, 1)
+        parsed = _call_from_dict(data) if isinstance(data, dict) else None
+        if parsed is not None and parsed[0] in known:
+            continue  # этот объект уже выполнен — в ответе он не нужен
+        parts.append(body[start:position])
+    return "".join(parts)
 
 
 def _parse_arguments(raw: str) -> dict[str, Any] | None:

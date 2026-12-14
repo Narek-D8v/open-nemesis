@@ -118,6 +118,79 @@ def test_parse_skips_unknown_and_limits_count():
     assert [call.name for call in calls] == ["read_file"] * 3
 
 
+def test_parse_llama_tool_call_block():
+    # так отвечает шаблон чата llama.cpp: вызов внутри тегов, а не строкой
+    text = (
+        'Сейчас посмотрю.\n<tool_call>\n{"name": "write_file", '
+        '"arguments": {"path": "итог.txt", "content": "раз\\nдва"}}\n</tool_call>'
+    )
+    calls, leftover = simple_mode.parse_and_strip(text, {"write_file"})
+    assert len(calls) == 1
+    assert calls[0].name == "write_file"
+    assert calls[0].arguments["path"] == "итог.txt"
+    assert "содержимое" not in leftover
+    assert "tool_call" not in leftover
+    assert leftover == "Сейчас посмотрю."
+
+
+def test_parse_arguments_as_escaped_string():
+    text = (
+        '<tool_call>{"name": "write_file", "arguments": '
+        '"{\\"path\\": \\"a.txt\\", \\"content\\": \\"привет\\"}"}'
+        "</tool_call>"
+    )
+    calls = simple_mode.parse_text_calls(text, {"write_file"})
+    assert len(calls) == 1
+    assert calls[0].arguments == {"path": "a.txt", "content": "привет"}
+
+
+def test_parse_broken_json_is_salvaged():
+    # незакрытые скобки и лишняя обёртка: вызов всё равно должен выполниться
+    text = (
+        '<tool_call>\n{{"name": "append_file", "arguments": "{\\"path\\": '
+        '\\"итог.txt\\", \\"content\\": \\"список\\n"}\n</tool_call>'
+    )
+    calls = simple_mode.parse_text_calls(text, {"append_file"})
+    assert len(calls) == 1
+    assert calls[0].name == "append_file"
+    assert calls[0].arguments["path"] == "итог.txt"
+    assert calls[0].arguments["content"].startswith("список")
+    assert simple_mode.looks_like_call_attempt(text)
+    assert "tool_call" not in simple_mode.strip_call_attempt(text)
+
+
+def test_plain_answer_is_not_a_call():
+    text = "Готово: файл лежит в рабочей папке."
+    assert simple_mode.parse_text_calls(text, {"write_file"}) == []
+    assert not simple_mode.looks_like_call_attempt(text)
+
+
+def test_paths_are_moved_into_workspace(tmp_path):
+    # модель склеила корень проекта с именем файла: D:\\Nemesis\\itog.txt
+    root = tmp_path / "data" / "workspace"
+    root.mkdir(parents=True)
+    lost = tmp_path / "itog.txt"
+    calls, _ = simple_mode.parse_and_strip(
+        f'ВЫЗОВ: write_file {{"path": "{lost.as_posix()}", "content": "x"}}',
+        {"write_file"},
+        workspace=root,
+    )
+    assert calls[0].arguments["path"] == "itog.txt"
+
+
+def test_paths_outside_project_are_kept(tmp_path):
+    root = tmp_path / "data" / "workspace"
+    root.mkdir(parents=True)
+    other = tmp_path.parent / f"{tmp_path.name}_outside" / "file.txt"
+    other.parent.mkdir()
+    calls, _ = simple_mode.parse_and_strip(
+        f'ВЫЗОВ: read_file {{"path": "{other.as_posix()}"}}',
+        {"read_file"},
+        workspace=root,
+    )
+    assert calls[0].arguments["path"] == other.as_posix()
+
+
 def test_strip_text_calls_keeps_answer():
     text = 'Нашла.\nВЫЗОВ: read_file {"path": "a.txt"}\nГотово.'
     stripped = simple_mode.strip_text_calls(text)

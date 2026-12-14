@@ -2896,6 +2896,9 @@ class Agent:
         denial_retries = 0
         substitute_retries = 0
         claim_retries = 0
+        #: сломанные вызовы инструментов в простом режиме: модель пишет
+        #: вызов, но JSON не разбирается — просим переписать, а не сдаёмся
+        bad_calls = 0
         provider_retries = 0
         step = 0
         #: подписи вызовов инструментов внутри запроса — ловля тупика
@@ -3049,7 +3052,9 @@ class Agent:
                     f"{empty_retries}/{EMPTY_ANSWER_RETRIES}, "
                     f"max_tokens={answer_tokens}"
                 )
-                if truncated:
+                if truncated and not self.simple.enabled:
+                    # Маленькой модели большой лимит не поможет: у неё свой
+                    # потолок контекста. Ей велим писать короче, шаг за шагом.
                     answer_tokens = min(
                         max(answer_tokens * 2, CREATION_MAX_TOKENS),
                         MAX_ANSWER_TOKENS,
@@ -3134,17 +3139,53 @@ class Agent:
 
             if self.simple.enabled and not response.tool_calls:
                 # Маленькая модель часто не умеет JSON-tool-calls, но умеет
-                # написать «ВЫЗОВ: имя {...}». Разбираем такой текст.
-                text_calls = simple_mode.parse_text_calls(
-                    response.content or "", set(self.registry.names)
+                # написать «ВЫЗОВ: имя {...}» или блок <tool_call>{…}. Разбираем
+                # такой текст и убираем вызовы из ответа.
+                text_calls, leftover = simple_mode.parse_and_strip(
+                    response.content or "",
+                    set(self.registry.names),
+                    limit=1,
+                    workspace=getattr(self.config.tools, "workspace", ""),
                 )
                 if text_calls:
                     logger.info(
                         "Простой режим: вызовы из текста — "
                         + ", ".join(call.name for call in text_calls)
                     )
+                    for call in text_calls:
+                        tool = self.registry.get(call.name)
+                        if tool is not None:
+                            call.arguments = simple_mode.clean_arguments(
+                                tool, call.arguments
+                            )
                     response.tool_calls = text_calls
-                    response.content = simple_mode.strip_text_calls(
+                    response.content = leftover
+                elif simple_mode.looks_like_call_attempt(response.content or ""):
+                    # Вызов не разобрался. Сырой JSON в чат не отдаём: просим
+                    # переписать одной строкой, два раза.
+                    bad_calls += 1
+                    logger.warning(
+                        "Простой режим: вызов не разобрался, повтор "
+                        f"{bad_calls}/2: {(response.content or '')[:160]!r}"
+                    )
+                    yield AgentEvent(kind="assistant_reset")
+                    if bad_calls <= 2:
+                        step += 1
+                        self.history.append(
+                            Message(
+                                role="user",
+                                content=(
+                                    _INTERNAL_PREFIX
+                                    + "Твой вызов инструмента не разобрался. "
+                                    "Напиши его заново одной строкой в таком виде: "
+                                    'ВЫЗОВ: имя {"параметр": "значение"}. '
+                                    "Один инструмент за раз, без тегов и без "
+                                    "вложенного JSON."
+                                ),
+                            )
+                        )
+                        continue
+                    response.content = simple_mode.strip_call_attempt(
                         response.content or ""
                     )
 
@@ -3394,14 +3435,52 @@ class Agent:
                 yield AgentEvent(kind="assistant_text", text=response.content)
 
             tool_images: list[str] = []
+            failed_calls: list[str] = []
             for call in response.tool_calls:
                 if stop is not None and stop.is_set():
                     text = self._finalize_stopped(response.content or "")
                     yield AgentEvent(kind="stopped", text=text)
                     return
-                yield from self._handle_tool_call(call, tool_images)
+                for event in self._handle_tool_call(call, tool_images):
+                    if (
+                        event.kind == "tool_result"
+                        and event.result is not None
+                        and not event.result.ok
+                    ):
+                        failed_calls.append(
+                            f"{event.tool_name}: {event.result.content[:200]}"
+                        )
+                    yield event
             if tool_images:
                 self._add_vision_message(tool_images)
+            if failed_calls and self.simple.enabled:
+                # Маленькая модель часто повторяет неудачный вызов слово в
+                # слово. Говорим прямо, что именно не сработало и какие поля
+                # есть у инструмента.
+                nudge = Message(
+                    role="user",
+                    content=(
+                        _INTERNAL_PREFIX
+                        + "Инструмент не сработал: "
+                        + failed_calls[-1]
+                        + ". Не повторяй тот же вызов. Исправь параметры и "
+                        "вызови ещё раз одной строкой ВЫЗОВ: имя {…}."
+                    ),
+                )
+                self.history.append(nudge)
+                bad_calls += 1
+                if bad_calls > 4:
+                    yield AgentEvent(
+                        kind="error",
+                        error=(
+                            "Маленькая модель не смогла исправить вызов "
+                            "инструмента после 4 попыток. Смени модель в "
+                            "настройках или переформулируй задачу."
+                        ),
+                    )
+                    return
+            elif self.simple.enabled:
+                bad_calls = 0  # работа идёт — счётчик ошибок сброшен
             step += 1  # содержательный ответ засчитан — идём дальше
             # «сердцебиение»: шаг завершён — дедлайн простоя сдвигается от
             # текущего момента (иначе опрос фоновой команды каждые 10 с
