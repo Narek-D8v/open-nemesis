@@ -545,6 +545,7 @@ nemus/
     skills.py       # скиллы Claude Agent Skills (SKILL.md): чтение и запись
     skill_commands.py  # команды из скиллов → подсказки для поля ввода
     permissions.py  # политика разрешений
+    telegram_bot/   # бот: сессии, команды, медиа, настройки, подтверждения
     tools/          # встроенные инструменты + sandbox + volume
     providers/      # единый слой сообщений/tool-calls
     webapp/         # Telegram Mini App: HTML/JS и HTTP-API

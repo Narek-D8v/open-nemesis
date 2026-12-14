@@ -71,6 +71,8 @@ from nemus.core.telegram_bot import (  # noqa: E402
     start_message,
     telegram_status,
 )
+from nemus.core.telegram_bot import progress as telegram_progress  # noqa: E402
+from nemus.core.telegram_bot import state as telegram_state  # noqa: E402
 from nemus.core.telegram_commands import (  # noqa: E402
     COMMANDS,
     category,
@@ -2843,7 +2845,6 @@ def test_agent_reset_clears_partial_answer() -> None:
     """Сброс стрима убирает черновик из живого прогресса до повтора."""
     import asyncio
 
-    import nemus.core.telegram_bot as telegram_bot
 
     class _FakeBot:
         def __init__(self) -> None:
@@ -2898,8 +2899,8 @@ def test_agent_reset_clears_partial_answer() -> None:
     bot._keep_typing = _typing  # type: ignore[method-assign]
     bot._maybe_show_first_hint = _hint  # type: ignore[method-assign]
 
-    old_interval = telegram_bot.PROGRESS_INTERVAL
-    telegram_bot.PROGRESS_INTERVAL = 0
+    old_interval = telegram_progress.PROGRESS_INTERVAL
+    telegram_progress.PROGRESS_INTERVAL = 0
     try:
         asyncio.run(
             bot._run_task_for(
@@ -2907,7 +2908,7 @@ def test_agent_reset_clears_partial_answer() -> None:
             )
         )
     finally:
-        telegram_bot.PROGRESS_INTERVAL = old_interval
+        telegram_progress.PROGRESS_INTERVAL = old_interval
 
     assert "черновик" not in fake.sent[-1], fake.sent
     assert "полный ответ" in fake.sent[-1], fake.sent
@@ -3302,7 +3303,6 @@ def test_run_task_uses_draft() -> None:
     """Draft выбирается только для private + advanced + не-retry."""
     import asyncio
 
-    import nemus.core.telegram_bot as telegram_bot
 
     def _agent(
         text: str,
@@ -3338,8 +3338,8 @@ def test_run_task_uses_draft() -> None:
         instance._maybe_show_first_hint = _noop  # type: ignore[method-assign]
         return instance
 
-    old_interval = telegram_bot.PROGRESS_INTERVAL
-    telegram_bot.PROGRESS_INTERVAL = 0
+    old_interval = telegram_progress.PROGRESS_INTERVAL
+    telegram_progress.PROGRESS_INTERVAL = 0
     try:
         cases = [
             ("private", True, False, True),
@@ -3368,7 +3368,7 @@ def test_run_task_uses_draft() -> None:
                 chat_type == "private" and advanced and not used
             ), (chat_type, advanced, retry, api.rich)
     finally:
-        telegram_bot.PROGRESS_INTERVAL = old_interval
+        telegram_progress.PROGRESS_INTERVAL = old_interval
     print("ok  draft включается только в личке, при advanced_ui и без retry")
 
 
@@ -3546,7 +3546,6 @@ def test_final_send_failure_falls_back_to_plain_text() -> None:
     """Если rich и HTML не отправлены, ответ остаётся простым текстом."""
     from unittest.mock import patch
 
-    import nemus.core.telegram_bot as telegram_bot
 
     class _BrokenRichAPI(_DraftAPI):
         def __init__(self) -> None:
@@ -3578,7 +3577,7 @@ def test_final_send_failure_falls_back_to_plain_text() -> None:
             chat_type=chat_type,
             api=api,
         )
-        with patch.object(telegram_bot, "start_message", boom):
+        with patch.object(telegram_progress, "start_message", boom):
             _run_task(bot, chat_type=chat_type)
         assert bot._active_progress is None
         fake = bot._app.bot
@@ -3702,7 +3701,6 @@ def test_last_tasks_set_inside_lock() -> None:
     """Постановка в очередь не перетирает «Повторить» работающей задачи."""
     import asyncio
 
-    import nemus.core.telegram_bot as telegram_bot
 
     class _Bot:
         def __init__(self) -> None:
@@ -3762,12 +3760,12 @@ def test_last_tasks_set_inside_lock() -> None:
         assert bot._last_tasks[1][0] == "новая", bot._last_tasks
         assert bot._last_task_ids[1] == 2, bot._last_task_ids
 
-    old_interval = telegram_bot.PROGRESS_INTERVAL
-    telegram_bot.PROGRESS_INTERVAL = 0
+    old_interval = telegram_progress.PROGRESS_INTERVAL
+    telegram_progress.PROGRESS_INTERVAL = 0
     try:
         asyncio.run(scenario())
     finally:
-        telegram_bot.PROGRESS_INTERVAL = old_interval
+        telegram_progress.PROGRESS_INTERVAL = old_interval
     print("ok  последняя задача обновляется внутри lock, очередь её не перетирает")
 
 
@@ -3775,7 +3773,6 @@ def test_queue_notification_counts_waiting_tasks() -> None:
     """Очередь называет номер задачи и сколько задач ждут именно в этом чате."""
     import asyncio
 
-    import nemus.core.telegram_bot as telegram_bot
 
     class _Bot:
         def __init__(self) -> None:
@@ -3857,12 +3854,12 @@ def test_queue_notification_counts_waiting_tasks() -> None:
         bot._task_lock.release()
         await asyncio.gather(*tasks)
 
-    old_interval = telegram_bot.PROGRESS_INTERVAL
-    telegram_bot.PROGRESS_INTERVAL = 0
+    old_interval = telegram_progress.PROGRESS_INTERVAL
+    telegram_progress.PROGRESS_INTERVAL = 0
     try:
         asyncio.run(scenario())
     finally:
-        telegram_bot.PROGRESS_INTERVAL = old_interval
+        telegram_progress.PROGRESS_INTERVAL = old_interval
     print("ok  очередь считает задачи и показывает номера в своём чате")
 
 
@@ -3871,7 +3868,6 @@ def test_two_chats_run_in_parallel() -> None:
     import asyncio
     import threading
 
-    import nemus.core.telegram_bot as telegram_bot
     from nemus.core.telegram_bot import ChatSession
 
     class _Bot:
@@ -3953,12 +3949,12 @@ def test_two_chats_run_in_parallel() -> None:
         )
         await asyncio.gather(first, second)
 
-    old_interval = telegram_bot.PROGRESS_INTERVAL
-    telegram_bot.PROGRESS_INTERVAL = 0
+    old_interval = telegram_progress.PROGRESS_INTERVAL
+    telegram_progress.PROGRESS_INTERVAL = 0
     try:
         asyncio.run(scenario())
     finally:
-        telegram_bot.PROGRESS_INTERVAL = old_interval
+        telegram_progress.PROGRESS_INTERVAL = old_interval
 
     assert 1 in entered and 2 in entered, entered
     assert overlap == [True], overlap
@@ -4402,12 +4398,11 @@ def test_wake_command() -> None:
 
 
 def test_status() -> None:
-    import nemus.core.telegram_bot as telegram_bot
 
     status = telegram_status()
     assert status["running"] is False, status
-    old = telegram_bot._active_bot
-    telegram_bot._active_bot = SimpleNamespace(
+    old = telegram_state._active_bot
+    telegram_state._active_bot = SimpleNamespace(
         running=True, healthy=False, username="nemus_bot"
     )
     try:
@@ -4415,7 +4410,7 @@ def test_status() -> None:
         assert status["running"] is False, status
         assert status["error"], status
     finally:
-        telegram_bot._active_bot = old
+        telegram_state._active_bot = old
     print("ok  статус без запущенного бота — «выключен», мёртвый polling — ошибка")
 
 
@@ -4576,12 +4571,14 @@ def test_telegram_logs_use_loguru_placeholders() -> None:
 
     root = Path(__file__).resolve().parent.parent
     bad: list[tuple[str, str]] = []
-    for name in (
-        "nemus/core/telegram_bot.py",
-        "nemus/core/telegram_api.py",
-        "nemus/telegram_main.py",
-    ):
-        text = (root / name).read_text(encoding="utf-8")
+    # бот живёт в пакете nemus/core/telegram_bot — обходим все его модули
+    sources = sorted((root / "nemus/core/telegram_bot").glob("*.py")) + [
+        root / "nemus/core/telegram_api.py",
+        root / "nemus/telegram_main.py",
+    ]
+    for path in sources:
+        name = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8")
         for match in re.finditer(r"logger\.\w+\([^)]*%[sdfr]", text, re.S):
             bad.append((name, " ".join(match.group(0).split())[:100]))
     assert not bad, bad
