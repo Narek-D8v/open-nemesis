@@ -2,6 +2,7 @@
 
 Движки:
 - ``edge-tts`` — облачный, бесплатный, сотни голосов (по умолчанию);
+- ``silero`` — локальный нейросетевой синтез (torch, модель v5.6, офлайн);
 - ``openai`` — OpenAI TTS (нужен API-ключ llm.providers.openai.api_key);
 - ``system`` — системный синтез Windows SAPI (офлайн, без зависимостей).
 """
@@ -12,10 +13,12 @@ import asyncio
 import base64
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -26,7 +29,7 @@ from nemus.utils.logger import logger
 _SENTENCE_RE = re.compile(r"[^.!?…\n]+[.!?…\n]?", re.UNICODE)
 
 #: Поддерживаемые движки синтеза (порядок — как в списке настроек).
-ENGINES = ("edge-tts", "openai", "system")
+ENGINES = ("edge-tts", "silero", "openai", "system")
 
 #: Модель OpenAI TTS по умолчанию (поддерживает десятки языков, включая русский).
 OPENAI_TTS_MODEL = "gpt-4o-mini-tts"
@@ -81,11 +84,35 @@ def resolve_openai_key(providers: Any) -> str:
 
 
 # --------------------------------------------------------------- синтез edge
-def _synthesize_edge(text: str, voice: str, rate: str, volume: str, out: Path) -> None:
+def _synthesize_edge(
+    text: str, voice: str, rate: str, volume: str, out: Path, pitch: str = "+0Hz"
+) -> None:
     import edge_tts
 
-    communicate = edge_tts.Communicate(text, voice, rate=rate, volume=volume)
-    asyncio.run(communicate.save(str(out)))
+    # edge-tts иногда отвечает «No audio received» на нормальный текст —
+    # это редкий сбой сервиса, и повтор через секунду обычно проходит.
+    last: Exception | None = None
+    base_pitch = pitch or "+0Hz"
+    for attempt in range(3):
+        # Повтор с точными теми же параметрами сервис иногда просто не отдаёт:
+        # сдвигаем высоту на незаметный 1 Гц, чтобы запрос был новым.
+        current_pitch = (
+            _shift_delta(base_pitch, attempt, "Hz") if attempt else base_pitch
+        )
+        try:
+            communicate = edge_tts.Communicate(
+                text, voice, rate=rate, volume=volume, pitch=current_pitch
+            )
+            asyncio.run(communicate.save(str(out)))
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            time.sleep(0.4 * (attempt + 1))
+            continue
+        if out.exists() and out.stat().st_size:
+            return
+        last = RuntimeError("edge-tts вернул пустое аудио")
+        time.sleep(0.4 * (attempt + 1))
+    raise last or RuntimeError("edge-tts не вернул аудио")
 
 
 # -------------------------------------------------------------- синтез openai
@@ -179,24 +206,154 @@ def synthesize_text(
     volume: str,
     model: str = "",
     api_key: str = "",
+    pitch: str = "+0Hz",
 ) -> Path:
     """Синтезирует текст указанным движком и возвращает путь к файлу.
 
     ``edge-tts``/``openai`` → mp3, ``system`` → wav. Неизвестный движок — ValueError.
+    ``pitch`` понимает только edge-tts; остальные движки его игнорируют.
     """
     engine = (engine or "").strip()
+    if engine == "silero":
+        from nemus.voice import silero
+
+        out = Path(tempfile.gettempdir()) / f"nemus_tts_{uuid.uuid4().hex}.wav"
+        return silero.synthesize(text, voice, rate, volume, out, pitch=pitch)
     if engine == "system":
         out = Path(tempfile.gettempdir()) / f"nemus_tts_{uuid.uuid4().hex}.wav"
         _synthesize_system(text, voice, rate, volume, out)
         return out
     out = Path(tempfile.gettempdir()) / f"nemus_tts_{uuid.uuid4().hex}.mp3"
     if engine == "edge-tts":
-        _synthesize_edge(text, voice, rate, volume, out)
+        _synthesize_edge(text, voice, rate, volume, out, pitch)
         return out
     if engine == "openai":
         _synthesize_openai(text, voice, rate, model, api_key, out)
         return out
     raise ValueError(f"Неизвестный движок синтеза: {engine!r} (доступны: {', '.join(ENGINES)})")
+
+
+#: разброс интонации по фразам: без него голос читает всё одной ровной волной
+_PHRASE_PITCH = (0, 6, -5, 4, -4, 7, -6, 3, -2, 5)
+_PHRASE_RATE = (0, 3, -2, 2, -3, 4, -3, 1, -1, 2)
+#: сколько символов собираем в одну фразу, чтобы не звать сеть на каждое слово
+_PHRASE_CHARS = 80
+
+
+def _shift_delta(raw: Any, delta: int, unit: str) -> str:
+    """«+0Hz» + 6 → «+6Hz»; мусор считаем нулём."""
+    try:
+        base = int(str(raw or 0).strip().rstrip(unit).replace("+", ""))
+    except (TypeError, ValueError):
+        base = 0
+    return f"{base + delta:+d}{unit}"
+
+
+def _speech_phrases(text: str) -> list[str]:
+    """Фразы для живой речи: не длиннее абзаца, но и не по одному слову."""
+    phrases: list[str] = []
+    buffer = ""
+    for sentence in split_sentences(text):
+        candidate = f"{buffer} {sentence}".strip()
+        if buffer and len(candidate) > _PHRASE_CHARS:
+            phrases.append(buffer)
+            buffer = sentence
+        else:
+            buffer = candidate
+    if buffer:
+        phrases.append(buffer)
+    return phrases
+
+
+def _concat_mp3(parts: list[Path], out: Path, gap: float = 0.14) -> Path | None:
+    """Склеивает фразы с короткой паузой; None — если ffmpeg недоступен."""
+    exe = shutil.which("ffmpeg")
+    if not exe or len(parts) < 2:
+        return None
+    silence = out.with_name(f"{out.stem}_gap.mp3")
+    listing = out.with_name(f"{out.stem}_list.txt")
+    try:
+        subprocess.run(
+            [
+                exe, "-y", "-loglevel", "error", "-f", "lavfi",
+                "-i", "anullsrc=r=24000:cl=mono", "-t", f"{gap:.2f}",
+                str(silence),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+        lines: list[str] = []
+        for index, part in enumerate(parts):
+            lines.append(f"file '{part.as_posix()}'")
+            if index < len(parts) - 1:
+                lines.append(f"file '{silence.as_posix()}'")
+        listing.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        subprocess.run(
+            [
+                exe, "-y", "-loglevel", "error", "-f", "concat",
+                "-safe", "0", "-i", str(listing), "-c", "copy", str(out),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug(f"Склейка речи не удалась: {exc}")
+        return None
+    finally:
+        silence.unlink(missing_ok=True)
+        listing.unlink(missing_ok=True)
+    return out if out.is_file() and out.stat().st_size else None
+
+
+def synthesize_lively(
+    engine: str,
+    text: str,
+    voice: str,
+    rate: str,
+    volume: str,
+    model: str = "",
+    api_key: str = "",
+    pitch: str = "+0Hz",
+) -> Path:
+    """Живая речь: каждая фраза читается со своим оттенком интонации.
+
+    edge-tts на одном вызове читает весь текст ровно, и это слышно как
+    робота. Поэтому текст режется на фразы, каждая синтезируется с небольшой
+    разницей в высоте и скорости, а паузы между ними склеивает ffmpeg.
+    Остальные движки и любой сбой — обычный цельный синтез.
+    """
+    if (engine or "").strip() != "edge-tts":
+        return synthesize_text(engine, text, voice, rate, volume, model, api_key, pitch)
+    phrases = _speech_phrases(text)
+    if len(phrases) < 2:
+        return synthesize_text(engine, text, voice, rate, volume, model, api_key, pitch)
+    parts: list[Path] = []
+    try:
+        for index, phrase in enumerate(phrases):
+            parts.append(
+                synthesize_text(
+                    "edge-tts",
+                    phrase,
+                    voice,
+                    _shift_delta(rate, _PHRASE_RATE[index % len(_PHRASE_RATE)], "%"),
+                    volume,
+                    model,
+                    api_key,
+                    _shift_delta(pitch, _PHRASE_PITCH[index % len(_PHRASE_PITCH)], "Hz"),
+                )
+            )
+        out = Path(tempfile.gettempdir()) / f"nemus_tts_{uuid.uuid4().hex}.mp3"
+        merged = _concat_mp3(parts, out)
+        if merged is not None:
+            return merged
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"Живая речь не собралась ({exc}) — читаю целиком")
+    finally:
+        for part in parts:
+            part.unlink(missing_ok=True)
+    return synthesize_text(engine, text, voice, rate, volume, model, api_key, pitch)
 
 
 def list_engine_voices(engine: str, api_key: str = "") -> list[dict[str, str]]:
@@ -212,6 +369,10 @@ def list_engine_voices(engine: str, api_key: str = "") -> list[dict[str, str]]:
         return list(asyncio.run(edge_tts.list_voices()))
     if engine == "openai":
         return [dict(v) for v in OPENAI_VOICES]
+    if engine == "silero":
+        from nemus.voice.silero import VOICES
+
+        return [dict(v) for v in VOICES]
     if engine == "system":
         if not _system_supported():
             return []
@@ -267,6 +428,8 @@ class TTSEngine:
         self.engine = engine
         self.model = model
         self.api_key = api_key
+        #: высота от эмоций: обида и усталость ниже, радость выше
+        self.pitch = "+0Hz"
 
         self._queue: queue.Queue[str | None] = queue.Queue()
         self._worker: threading.Thread | None = None
@@ -293,13 +456,16 @@ class TTSEngine:
         )
         rate = max(-30, min(30, rate))
         volume = max(-30, min(30, volume))
+        pitch = round(mood_delta * 12 + energy_delta * 8 - hurt_delta * 10)
         self.rate = f"{rate:+d}%"
         self.volume = f"{volume:+d}%"
+        self.pitch = f"{max(-30, min(30, pitch)):+d}Hz"
 
     def reset_emotion(self) -> None:
         """Возвращает голос к базовым настройкам."""
         self.rate = f"{self.base_rate:+d}%"
         self.volume = f"{self.base_volume:+d}%"
+        self.pitch = "+0Hz"
 
     # ------------------------------------------------------------- synthesize
     def synthesize(self, text: str) -> Path:
@@ -312,6 +478,7 @@ class TTSEngine:
             self.volume,
             model=self.model,
             api_key=self.api_key,
+            pitch=self.pitch,
         )
 
     # ---------------------------------------------------------------- playback
@@ -400,6 +567,11 @@ class TTSEngine:
     @property
     def is_speaking(self) -> bool:
         return self._speaking.is_set()
+
+    @property
+    def busy(self) -> bool:
+        """Есть текущая или ожидающая озвучка (включая синтез)."""
+        return self._speaking.is_set() or not self._queue.empty()
 
     # ------------------------------------------------------------------ speak
     def speak(self, text: str, block: bool = False) -> None:

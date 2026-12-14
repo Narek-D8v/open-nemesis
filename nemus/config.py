@@ -30,7 +30,15 @@ CONFIG_DIR = PROJECT_ROOT / "config"
 DATA_DIR = PROJECT_ROOT / "data"
 
 ProviderName = Literal[
-    "openrouter", "gemini", "anthropic", "openai", "ollama", "llama_cpp"
+    "openrouter",
+    "gemini",
+    "anthropic",
+    "openai",
+    "groq",
+    "cerebras",
+    "nvidia_nim",
+    "ollama",
+    "llama_cpp",
 ]
 PermissionMode = Literal["full-auto", "smart", "confirm-all"]
 
@@ -78,6 +86,8 @@ class CharacterConfig(BaseModel):
     base_hurt: int = Field(default=0, ge=0, le=100)
     #: сама написать первой, если соскучилась
     proactive_enabled: bool = True
+    #: тихие часы для проактивных сообщений; false — писать первой круглосуточно
+    quiet_hours_enabled: bool = True
     quiet_hours_start: str = "23:00"
     quiet_hours_end: str = "08:00"
     #: расширенный режим: свободное описание характера поверх ползунков
@@ -146,6 +156,11 @@ class LLMConfig(BaseModel):
     request_timeout: int = 120
     #: бюджет рассуждений Gemini 3+: low ощутимо экономит токены и лимиты
     reasoning_effort: Literal["none", "minimal", "low", "medium", "high"] = "low"
+    #: при лимитах пробовать новые бесплатные модели провайдера (с
+    #: сообщением в чат, какую модель выбрала)
+    auto_free_fallback: bool = True
+    #: сколько таких моделей максимум пробовать за один запрос
+    auto_free_limit: int = 3
     #: модель для коротких светских ответов; пусто — default_model
     fast_model: str = ""
     #: потолок ответа быстрого пути: короткая реплика, а не простыня
@@ -232,7 +247,8 @@ class STTConfig(BaseModel):
 
 
 class TTSConfig(BaseModel):
-    # edge-tts (облачный, бесплатный) | openai (нужен ключ) | system (Windows SAPI)
+    # edge-tts (облачный, бесплатный) | silero (локальный, офлайн) |
+    # openai (нужен ключ) | system (Windows SAPI)
     engine: str = "edge-tts"
     voice: str = "ru-RU-DmitryNeural"
     rate: str = "+0%"
@@ -261,6 +277,9 @@ class RealtimeConfig(BaseModel):
     audio: bool = True
     # Эхоподавление WebRTC AEC3: динамик не должен попадать в микрофон
     aec: bool = True
+    # Подсказка AEC3 о задержке «динамик → микрофон», мс.
+    # 0 — AEC3 оценивает задержку сам (рекомендуется).
+    aec_delay_ms: int = 0
     # Слово активации запускает диалог реального времени
     wake_activates: bool = True
     # Без интернета/ключа — переключаться на локальный аналог
@@ -289,6 +308,8 @@ class CompanionConfig(BaseModel):
     follow_up_seconds: int = 25
     #: озвучивать события автопилота в комнате
     speak_events: bool = True
+    #: тихие часы для голосовых объявлений; false — объявлять круглосуточно
+    quiet_hours_enabled: bool = True
     #: тихие часы для голосовых объявлений (HH:MM); пусто — не ограничивать
     quiet_hours_start: str = "23:00"
     quiet_hours_end: str = "08:00"
@@ -378,6 +399,8 @@ class AutopilotConfig(BaseModel):
     enabled: bool = False
     poll_seconds: int = 10
     max_notifications_per_hour: int = 12
+    #: тихие часы автопилота; false — уведомления приходят круглосуточно
+    quiet_hours_enabled: bool = True
     quiet_hours_start: str = "23:00"
     quiet_hours_end: str = "08:00"
     #: SQLite с событиями, cooldown'ами и позициями чтения
@@ -504,6 +527,9 @@ class TelegramConfig(BaseModel):
     token: str = ""
     #: ID пользователей, которым разрешено писать боту
     allowed_users: list[int] = Field(default_factory=list)
+    #: главный администратор: только он видит чужие чаты. Задаётся в GUI,
+    #: а не в WebApp, чтобы обычный разрешённый пользователь не мог себя повысить.
+    admin_user_id: int = 0
     #: отвечать в группах (по умолчанию только личные сообщения)
     allow_groups: bool = False
     #: распознавать голосовые сообщения локальным STT
@@ -512,8 +538,18 @@ class TelegramConfig(BaseModel):
     hints_enabled: bool = True
     #: drafts, rich-сообщения, виджеты и ephemeral-ответы (Bot API 10.3+)
     advanced_ui: bool = True
+    #: озвучивать финальные ответы голосовым сообщением (TTS), кроме кода и
+    #: очень длинных текстов; голос и скорость берутся из ``voice.tts``
+    voice_replies: bool = False
+    #: длиннее этого голосовой ответ не отправляется — остаётся текстом
+    voice_reply_max_chars: int = 2000
+    #: шагов на один запрос в чате: 100 — это до 3,7 млн токенов на задачу
+    max_steps: int = 30
     #: максимальный размер скачиваемого файла, МБ (Bot API отдаёт до 20)
     max_download_mb: int = 20
+    #: потолок файла для страницы /files, ГБ: там Telegram не участвует,
+    #: поэтому размер ограничен только диском и этим предохранителем
+    max_upload_gb: int = 20
     #: публичный HTTPS-адрес Mini App (например, Cloudflare/ngrok-туннель)
     web_app_url: str = ""
     #: локальный адрес, на котором Web App слушает внутри процесса бота
@@ -552,13 +588,65 @@ class TelegramConfig(BaseModel):
         return value
 
 
+class RitualsConfig(BaseModel):
+    """Ритуалы дня и ночной режим.
+
+    Утром — короткое приветствие с планом, вечером — итог дня. Ночью она не
+    пишет первой и может записать сон в дневник; утренний ритуал может этот
+    сон упомянуть. Время — локальное, формат ``ЧЧ:ММ``.
+    """
+
+    enabled: bool = True
+    morning: str = "09:30"
+    evening: str = "22:30"
+    #: автоматический ночной режим; false — по night_start она не засыпает
+    #: (явное «спокойной ночи» всё равно усыпляет до утреннего ритуала)
+    quiet_hours_enabled: bool = True
+    #: окно сна: сообщения не отправляются, сон пишется один раз за ночь
+    night_start: str = "23:30"
+    night_end: str = "07:30"
+    #: писать сны в дневник
+    dreams: bool = True
+    state_file: str = "data/rituals.json"
+
+
+class StickersConfig(BaseModel):
+    """Свой стикерпак Немуси по референсу внешности.
+
+    ``reference`` — картинка, по которой генератор держит её вид. Все стикеры
+    складываются в один набор; имя набора должно заканчиваться на
+    ``_by_<bot_username>``, поэтому полное имя собирается на месте.
+    """
+
+    enabled: bool = False
+    #: префикс имени набора без ``_by_...`` — латиница, цифры, подчёркивания
+    pack_name: str = "nemus"
+    pack_title: str = "Немуся"
+    reference: str = "Nemo.jpg"
+    #: чужие наборы: ссылки ``t.me/addstickers/...`` или имена — из них
+    #: Немуся берёт готовые стикеры по эмодзи
+    packs: list[str] = Field(default_factory=list)
+    #: брать ли стикеры ещё и из своего набора (сгенерированного по референсу)
+    use_own: bool = True
+    #: эмодзи по умолчанию для новых стикеров
+    emoji: str = "🙂"
+    #: сколько стикеров разрешаем в наборе
+    max_per_pack: int = 30
+    #: если провайдеры картинок недоступны, собрать стикер из референса
+    #: (круглый портрет — заметно проще настоящего стикера)
+    local_fallback: bool = False
+
+
 class GUIConfig(BaseModel):
+    #: dark | light | tokyonight | имя файла из data/themes/*.json
     theme: str = "dark"
     #: держать окно поверх других окон
     always_on_top: bool = False
     start_minimized: bool = False
     #: язык интерфейса: ru | en (применяется при следующем запуске)
     language: str = "ru"
+    #: переопределение горячих клавиш: действие → последовательность
+    keybinds: dict[str, str] = Field(default_factory=dict)
 
 
 class LoggingConfig(BaseModel):
@@ -606,6 +694,66 @@ class SkillsConfig(BaseModel):
     always: list[str] = Field(default_factory=list)
 
 
+class ModuleItemConfig(BaseModel):
+    """Настройки одного модуля в ``modules.items.<id>``."""
+
+    enabled: bool = False
+    #: None — взять значение из манифеста (для тяжёлых модулей обычно false)
+    auto_start: bool | None = None
+    #: свободные параметры модуля; передаются воркеру как есть
+    config: dict[str, Any] = Field(default_factory=dict)
+
+
+class ModulesConfig(BaseModel):
+    """Тяжёлые опциональные подсистемы (``modules/<id>/module.yaml``)."""
+
+    enabled: bool = True
+    #: папка модулей; относительный путь считается от корня проекта
+    dir: str = "modules"
+    items: dict[str, ModuleItemConfig] = Field(default_factory=dict)
+
+
+class TelemetryConfig(BaseModel):
+    """Замеры работы агента: токены, TTFT, время шагов и инструментов."""
+
+    enabled: bool = True
+    #: JSONL-файл с прогонами (по строке на задачу)
+    path: str = "data/telemetry.jsonl"
+
+
+class SecurityConfig(BaseModel):
+    """Системный слой безопасности поверх подтверждений инструментов.
+
+    ``approval_ttl_minutes`` — сколько действует однажды выданное согласие
+    на такое же действие (например, повторная установка того же пакета).
+    0 — спрашивать каждый раз.
+    """
+
+    enabled: bool = True
+    approvals_file: str = "data/approvals.json"
+    approval_ttl_minutes: int = 120
+    #: вычищать ключи/токены из окружения, которое получают дочерние процессы
+    strip_env_secrets: bool = True
+    #: файл с событиями безопасности (блокировки, согласия)
+    audit_file: str = "data/security.log"
+
+
+class SchedulerConfig(BaseModel):
+    """Фоновый планировщик задач (cron-подобные и интервальные)."""
+
+    enabled: bool = True
+    state_file: str = "data/scheduler.json"
+    #: как часто проверять расписание, секунд
+    poll_seconds: int = 20
+    #: одновременно выполняемых фоновых задач
+    max_parallel: int = 1
+    #: предел длительности одной фоновой задачи, минут (0 — без предела)
+    max_minutes: int = 30
+    #: повторять упавшую задачу: сколько раз и через сколько минут
+    retry_attempts: int = 1
+    retry_delay_minutes: int = 10
+
+
 class Config(BaseModel):
     assistant: AssistantConfig = Field(default_factory=AssistantConfig)
     character: CharacterConfig = Field(default_factory=CharacterConfig)
@@ -617,12 +765,18 @@ class Config(BaseModel):
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     spotify: SpotifyConfig = Field(default_factory=SpotifyConfig)
     telegram: TelegramConfig = Field(default_factory=TelegramConfig)
+    rituals: RitualsConfig = Field(default_factory=RitualsConfig)
+    stickers: StickersConfig = Field(default_factory=StickersConfig)
     gui: GUIConfig = Field(default_factory=GUIConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     autopilot: AutopilotConfig = Field(default_factory=AutopilotConfig)
     healing: HealingConfig = Field(default_factory=HealingConfig)
     mcp: MCPConfig = Field(default_factory=MCPConfig)
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
+    modules: ModulesConfig = Field(default_factory=ModulesConfig)
+    telemetry: TelemetryConfig = Field(default_factory=TelemetryConfig)
+    security: SecurityConfig = Field(default_factory=SecurityConfig)
+    scheduler: SchedulerConfig = Field(default_factory=SchedulerConfig)
 
 
 # --------------------------------------------------------------------------
@@ -709,6 +863,7 @@ PATH_FIELDS: tuple[tuple[str, ...], ...] = (
     ("spotify", "cache_path"),
     ("tools", "workspace"),
     ("skills", "dir"),
+    ("modules", "dir"),
     ("autopilot", "state_db"),
     ("healing", "state_dir"),
     ("character", "state_file"),
@@ -767,10 +922,12 @@ def load_config(config_path: Path | None = None) -> Config:
     cfg.spotify.cache_path = _resolve_path(cfg.spotify.cache_path)
     cfg.tools.workspace = _resolve_path(cfg.tools.workspace)
     cfg.skills.dir = _resolve_path(cfg.skills.dir)
+    cfg.modules.dir = _resolve_path(cfg.modules.dir)
     cfg.autopilot.state_db = _resolve_path(cfg.autopilot.state_db)
     cfg.healing.state_dir = _resolve_path(cfg.healing.state_dir)
     cfg.character.diary_file = _resolve_path(cfg.character.diary_file)
     cfg.character.state_file = _resolve_path(cfg.character.state_file)
+    cfg.rituals.state_file = _resolve_path(cfg.rituals.state_file)
 
     _inject_keys_from_keyring(cfg)
     return cfg
@@ -814,3 +971,84 @@ def get_config(reload: bool = False) -> Config:
     if _cached is None or reload:
         _cached = load_config()
     return _cached
+
+
+def apply_config_in_place(target: Config, source: Config) -> list[str]:
+    """Переносит значения ``source`` в ``target``, не подменяя объекты.
+
+    Нужен для горячей перезагрузки: планировщики, агент и эмоции держат
+    ссылку на ``config`` и его вложенные модели. Если просто присвоить новый
+    объект, часть кода продолжит видеть старые значения, пока остальной уже
+    переключился.
+
+    Возвращает список изменённых полей в виде ``section.field``.
+    """
+    return _apply_model_in_place(target, source, "")
+
+
+def _apply_model_in_place(target: Any, source: Any, prefix: str) -> list[str]:
+    changed: list[str] = []
+    for name in type(source).model_fields:
+        new = getattr(source, name)
+        old = getattr(target, name, None)
+        path = f"{prefix}{name}"
+        if (
+            isinstance(new, BaseModel)
+            and isinstance(old, BaseModel)
+            and type(new) is type(old)
+        ):
+            changed.extend(_apply_model_in_place(old, new, f"{path}."))
+        elif old != new:
+            setattr(target, name, new)
+            changed.append(path)
+    return changed
+
+
+def reload_config(target: Config, path: Path | None = None) -> list[str]:
+    """Перечитывает YAML (а также env и keyring) и применяет на месте."""
+    fresh = load_config(path)
+    return apply_config_in_place(target, fresh)
+
+
+def config_changes(
+    baseline: Config, edited: Config
+) -> list[tuple[str, Any]]:
+    """Плоский список отличий ``edited`` от ``baseline``: пары путь/значение.
+
+    Нужен, чтобы записать из GUI только то, что человек действительно менял:
+    настройки, изменённые за это время другим процессом (Telegram-демоном),
+    не затираются устаревшим снимком.
+    """
+    changes: list[tuple[str, Any]] = []
+    _collect_config_changes(baseline, edited, "", changes)
+    return changes
+
+
+def _collect_config_changes(
+    baseline: Any, edited: Any, prefix: str, out: list[tuple[str, Any]]
+) -> None:
+    for name in type(edited).model_fields:
+        before = getattr(baseline, name)
+        after = getattr(edited, name)
+        path = f"{prefix}{name}"
+        if (
+            isinstance(before, BaseModel)
+            and isinstance(after, BaseModel)
+            and type(before) is type(after)
+        ):
+            _collect_config_changes(before, after, f"{path}.", out)
+        elif before != after:
+            out.append((path, after))
+
+
+def apply_config_changes(
+    target: Config, changes: list[tuple[str, Any]]
+) -> list[str]:
+    """Записывает плоские изменения (см. :func:`config_changes`) в конфиг."""
+    for path, value in changes:
+        parts = path.split(".")
+        node: Any = target
+        for part in parts[:-1]:
+            node = getattr(node, part)
+        setattr(node, parts[-1], value)
+    return [path for path, _ in changes]

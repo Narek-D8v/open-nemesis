@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
+import time
 from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass
@@ -31,6 +33,14 @@ def pcm16_rms(chunk: bytes) -> float:
         return 0.0
     samples = memoryview(chunk)[:usable].cast("h")
     return (sum(s * s for s in samples) / len(samples)) ** 0.5
+
+
+_WORD_RE = re.compile(r"[\w']+", re.UNICODE)
+
+
+def _word_set(text: str) -> set[str]:
+    """Слова длиной от 3 символов — для сравнения реплик без пунктуации."""
+    return {word for word in _WORD_RE.findall(text.lower()) if len(word) >= 3}
 
 
 class RealtimeState(str, Enum):
@@ -78,6 +88,10 @@ class BaseRealtimeSession(ABC):
     ECHO_RATIO: float = 0.5
     #: сколько секунд держать громкий звук, прежде чем счесть это перебиванием
     BARGE_HOLD_S: float = 0.2
+    #: сколько секунд помнить сказанное ассистентом для отсева эха в расшифровке
+    ECHO_TEXT_WINDOW_S: float = 12.0
+    #: доля слов «реплики пользователя», встречающихся в недавнем ответе
+    ECHO_TEXT_OVERLAP: float = 0.7
 
     def __init__(
         self,
@@ -90,6 +104,7 @@ class BaseRealtimeSession(ABC):
         noise_reducer: Any = None,
         reply_language: str = REPLY_AUTO,
         aec: bool = True,
+        aec_delay_ms: int = 0,
     ) -> None:
         self.cb = callbacks
         self.registry = registry
@@ -100,6 +115,8 @@ class BaseRealtimeSession(ABC):
         self.noise_reducer = noise_reducer
         #: запрошено ли аппаратное/программное эхоподавление
         self.aec = aec
+        #: подсказка AEC3 о задержке «динамик → микрофон» (0 — автооценка)
+        self.aec_delay_ms = max(0, int(aec_delay_ms or 0))
         #: язык ответов: auto — язык собеседника, либо фиксированный тег
         self.reply_language = normalize(reply_language)
         #: последний момент с ненулевой громкостью (гейт тишины, см. _gate_audio)
@@ -108,6 +125,12 @@ class BaseRealtimeSession(ABC):
         self._barge_since: float | None = None
         self._barge_buf: deque[bytes] = deque(maxlen=8)
         self._barge_active = False
+        #: приложение может временно заглушить микрофон (например, на время
+        #: озвучки через отдельный TTS, который не попадает в AEC-опору)
+        self._mic_muted = threading.Event()
+        #: недавний текст ассистента — чтобы не принять его эхо за реплику
+        self._recent_asst_text = ""
+        self._recent_asst_ts = 0.0
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
@@ -196,13 +219,10 @@ class BaseRealtimeSession(ABC):
 
         Возвращает чанки для отправки или ``None``, если это эхо/тишина.
         """
-        if aec_active:
-            # AEC уже вычел эхо — микрофон можно не глушить, чтобы сохранить
-            # естественное перебивание.
-            self._barge_since = None
-            self._barge_buf.clear()
-            self._barge_active = False
-            return [chunk]
+        # Пока приложение играет звук через отдельный TTS, микрофон не нужен:
+        # этот звук не попадает в AEC-опору и был бы принят за речь.
+        if self._mic_muted.is_set():
+            return None
 
         if speaker is None or not speaker.is_playing:
             self._barge_since = None
@@ -240,6 +260,68 @@ class BaseRealtimeSession(ABC):
         chunks = list(self._barge_buf)
         self._barge_buf.clear()
         return chunks
+
+    # --------------------------------------------------------- echo by text
+    def _remember_assistant_text(self, text: str) -> None:
+        """Запоминает, что ассистент только что произнёс (для отсева эха)."""
+        text = (text or "").strip()
+        if not text:
+            return
+        now = time.monotonic()
+        if now - self._recent_asst_ts > self.ECHO_TEXT_WINDOW_S:
+            self._recent_asst_text = ""
+        self._recent_asst_text = f"{self._recent_asst_text} {text}"[-2000:]
+        self._recent_asst_ts = now
+
+    def _is_self_echo(self, text: str) -> bool:
+        """Похожа ли расшифровка входа на недавно произнесённый ответ.
+
+        Серверный VAD иногда «слышит» остаточное эхо ассистента и отдаёт его
+        как ``inputTranscription``. Если слова реплики почти целиком совпадают
+        с недавним ответом — это эхо, а не пользователь.
+        """
+        text = (text or "").strip()
+        if not text or not self._recent_asst_text:
+            return False
+        if time.monotonic() - self._recent_asst_ts > self.ECHO_TEXT_WINDOW_S:
+            return False
+        words = _word_set(text)
+        if len(words) < 3:
+            return False
+        assistant_words = _word_set(self._recent_asst_text)
+        if not assistant_words:
+            return False
+        overlap = len(words & assistant_words) / len(words)
+        return overlap >= self.ECHO_TEXT_OVERLAP
+
+    def set_mic_muted(self, muted: bool) -> None:
+        """Заглушает/возобновляет отправку микрофона (потокобезопасно)."""
+        if muted:
+            self._mic_muted.set()
+            self._drain_mic_queue()
+        else:
+            self._mic_muted.clear()
+
+    def _drain_mic_queue(self) -> None:
+        """Выбрасывает уже захваченные чанки, чтобы они не ушли после mute."""
+        queue = getattr(self, "_mic_queue", None)
+        loop = self._loop
+        if queue is None or loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self._clear_mic_queue_now)
+        except RuntimeError:
+            pass
+
+    def _clear_mic_queue_now(self) -> None:
+        queue = getattr(self, "_mic_queue", None)
+        if queue is None:
+            return
+        try:
+            while True:
+                queue.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
 
     def _schedule(self, coro) -> None:
         """Запускает корутину в потоке сессии."""

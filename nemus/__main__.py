@@ -17,6 +17,11 @@ def main() -> int:
 
         runpy.run_module("llama_cpp.server", run_name="__main__")
         return 0
+    if "--modules" in sys.argv[1:]:
+        argv = [arg for arg in sys.argv[1:] if arg != "--modules"]
+        from nemus.core.modules.cli import main as modules_main
+
+        return modules_main(argv)
     if "--telegram" in sys.argv[1:]:
         argv = [arg for arg in sys.argv[1:] if arg != "--telegram"]
         from nemus.telegram_main import main as telegram_main

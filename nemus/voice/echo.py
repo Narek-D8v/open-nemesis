@@ -83,8 +83,13 @@ class PlaybackReference:
             self._filled = 0
 
 
-def create_echo_canceller(sample_rate: int, delay_ms: int = 40) -> Any | None:
-    """Создаёт WebRTC AEC3 или возвращает ``None``, если пакет недоступен."""
+def create_echo_canceller(sample_rate: int, delay_ms: int = 0) -> Any | None:
+    """Создаёт WebRTC AEC3 или возвращает ``None``, если пакет недоступен.
+
+    ``delay_ms`` — подсказка о задержке «запись в буфер динамика → эхо в
+    микрофоне». ``0`` (по умолчанию) отдаёт оценку задержки самому AEC3:
+    он умеет находить её адаптивно, а неверная подсказка только мешает.
+    """
     global _warned
 
     try:

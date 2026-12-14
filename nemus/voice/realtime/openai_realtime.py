@@ -103,7 +103,11 @@ class OpenAIRealtimeSession(BaseRealtimeSession):
                         self._audio = False
                     else:
                         echo = (
-                            create_echo_canceller(self.mic_rate) if self.aec else None
+                            create_echo_canceller(
+                                self.mic_rate, delay_ms=self.aec_delay_ms
+                            )
+                            if self.aec
+                            else None
                         )
                         self._mic = MicStreamer(
                             self.mic_rate,
@@ -266,6 +270,13 @@ class OpenAIRealtimeSession(BaseRealtimeSession):
         elif etype == "conversation.item.input_audio_transcription.completed":
             text = event.get("transcript", "") or self._user_buf
             text = text.strip()
+            self._user_buf = ""
+            # Остаточное эхо ассистента серверный VAD иногда принимает за речь.
+            if text and self._is_self_echo(text):
+                logger.debug(
+                    f"OpenAI Realtime: эхо ассистента в расшифровке отброшено: {text!r}"
+                )
+                return
             if text and getattr(self, "reply_language", REPLY_AUTO) == REPLY_AUTO:
                 detected = detect_language(text)
                 if detected and getattr(self, "_detected_lang_cache", "") != detected:
@@ -291,7 +302,9 @@ class OpenAIRealtimeSession(BaseRealtimeSession):
             self._emit_user_text(text)
             self._user_buf = ""
         elif etype == "response.audio_transcript.delta":
-            self._asst_buf += event.get("delta", "")
+            delta = event.get("delta", "")
+            self._asst_buf += delta
+            self._remember_assistant_text(delta)
             self._emit_state(RealtimeState.SPEAKING)
         elif etype == "response.audio.delta":
             delta = event.get("delta")
@@ -303,7 +316,9 @@ class OpenAIRealtimeSession(BaseRealtimeSession):
             self._emit_assistant_text(text.strip())
             self._asst_buf = ""
         elif etype == "response.output_text.delta":
-            self._asst_buf += event.get("delta", "")
+            delta = event.get("delta", "")
+            self._asst_buf += delta
+            self._remember_assistant_text(delta)
         elif etype == "response.output_text.done":
             text = event.get("text", "") or self._asst_buf
             if text:

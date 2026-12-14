@@ -11,6 +11,22 @@ import sounddevice as sd
 from nemus.voice.params import BLOCK_MS, SAMPLE_RATE
 
 
+def block_rms(block: np.ndarray) -> float:
+    """RMS блока в нормализованном диапазоне [-1, 1].
+
+    Записи приходят как ``int16`` (амплитуда до 32768), а пороги VAD заданы
+    в долях единицы. Без нормализации порог ``0.012`` оказывался ниже любого
+    шума — VAD считал речью всё подряд. Функция принимает и int16, и float.
+    """
+    array = np.asarray(block)
+    if array.size == 0:
+        return 0.0
+    x = array.astype(np.float32)
+    if np.issubdtype(array.dtype, np.integer) or float(np.max(np.abs(x))) > 1.5:
+        x = x / 32768.0
+    return float(np.sqrt(np.mean(x * x)))
+
+
 @dataclass
 class AudioConfig:
     sample_rate: int = SAMPLE_RATE
@@ -45,7 +61,7 @@ class EnergyVAD:
 
     def feed(self, block: np.ndarray, block_ms: int) -> str | None:
         """Обрабатывает блок, возвращает событие: 'start'|'end'|None."""
-        energy = float(np.sqrt(np.mean(block.astype(np.float32) ** 2)))
+        energy = block_rms(block)
         is_speech = energy >= self.threshold
 
         if is_speech:

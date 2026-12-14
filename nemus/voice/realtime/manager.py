@@ -67,6 +67,7 @@ class RealtimeManager:
                 "system_prompt": self.system_prompt,
                 "barge_in": self.config.voice.barge_in,
                 "aec": getattr(rc, "aec", True),
+                "aec_delay_ms": getattr(rc, "aec_delay_ms", 0),
                 "noise_reducer": self._noise_reducer(),
                 "reply_language": getattr(
                     self.config.assistant, "reply_language", "auto"
@@ -120,6 +121,11 @@ class RealtimeManager:
     def send_text(self, text: str) -> None:
         if self.session is not None:
             self.session.send_text(text)
+
+    def set_mic_muted(self, muted: bool) -> None:
+        """Глушит микрофон сессии на время внешней озвучки (AEC-эхо)."""
+        if self.session is not None:
+            self.session.set_mic_muted(muted)
 
     # --------------------------------------------------------------- helpers
     def _language_code(self) -> str:

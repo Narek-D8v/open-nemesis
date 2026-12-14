@@ -19,19 +19,27 @@ from nemus.core.permissions import PermissionManager
 from nemus.core.tools.base import Tool
 from nemus.core.tools.registry import ToolRegistry
 from nemus.utils.logger import logger
-from nemus.voice.audio import AudioConfig, EnergyVAD, Recorder
+from nemus.voice.audio import AudioConfig, EnergyVAD, Recorder, block_rms
 from nemus.voice.noise import create_noise_reducer
 from nemus.voice.params import SAMPLE_RATE, VAD_SILENCE_MS, VAD_THRESHOLD
 from nemus.voice.realtime.base import RealtimeCallbacks, RealtimeState
 from nemus.voice.stt import STTEngine, build_hotwords
 from nemus.voice.tts import TTSEngine, resolve_openai_key
 
-#: порог RMS для перебивания речи ассистента (заметно выше порога VAD)
-_BARGE_RMS = 0.05
+#: порог нормализованного RMS для перебивания речи ассистента (выше VAD)
+_BARGE_RMS = 0.12
+#: сколько блоков подряд нужно превысить порог (защита от щелчков/эха)
+_BARGE_HOLD_BLOCKS = 3
+#: сколько секунд после окончания TTS не слушать — дать эху затихнуть
+_TTS_SETTLE_S = 0.3
 
 
-def _rms(block: np.ndarray) -> float:
-    return float(np.sqrt(np.mean(block.astype(np.float32) ** 2)))
+def _tts_busy(tts: Any) -> bool:
+    """Занят ли синтез/воспроизведением (терпимо к заглушкам в тестах)."""
+    busy = getattr(tts, "busy", None)
+    if busy is not None:
+        return bool(busy)
+    return bool(getattr(tts, "is_speaking", False))
 
 
 class LocalLiveSession:
@@ -52,18 +60,22 @@ class LocalLiveSession:
         registry: ToolRegistry,
         permissions: PermissionManager,
         confirm: Callable[[Tool, dict[str, Any]], bool] | None = None,
+        ask: Callable[[str, list[str]], str] | None = None,
         system_prompt: str = "",
         barge_in: bool = True,
         llm: Any = None,
         memory: Any = None,
+        modules: Any = None,
         ack: str = "",
         idle_timeout: float = 0.0,
     ) -> None:
         self.config = config
+        self.modules = modules
         self.cb = callbacks
         self.registry = registry
         self.permissions = permissions
         self.confirm = confirm
+        self.ask = ask
         self.system_prompt = system_prompt
         self.barge_in = barge_in
         self.llm = llm
@@ -80,6 +92,8 @@ class LocalLiveSession:
         self._stt: STTEngine | None = None
         self._tts: TTSEngine | None = None
         self._agent: Agent | None = None
+        #: приложение заглушило микрофон (например, озвучивает напоминание)
+        self._mic_muted = False
 
     # ------------------------------------------------------------- lifecycle
     def start(self) -> bool:
@@ -112,6 +126,10 @@ class LocalLiveSession:
             target=self._respond, args=(text,), daemon=True, name="local-live-respond"
         ).start()
 
+    def set_mic_muted(self, muted: bool) -> None:
+        """Пауза захвата на время внешней озвучки (без AEC-опоры)."""
+        self._mic_muted = bool(muted)
+
     # ------------------------------------------------------------------ loop
     def _loop(self) -> None:
         cfg = self.config
@@ -141,7 +159,9 @@ class LocalLiveSession:
             registry=self.registry,
             permissions=self.permissions,
             confirm=self.confirm,
+            ask=self.ask,
             memory=self.memory,
+            modules=self.modules,
         )
 
         try:
@@ -211,16 +231,38 @@ class LocalLiveSession:
         blocks: list[np.ndarray] = []
         block_ms = self._recorder.config.block_ms
         max_wait_blocks = max(1, int(4000 / block_ms))  # ждём начала речи до 4 с
+        barge_blocks = 0
+        seen_tts = False
+        settle_until = 0.0
         while self._running:
             block = self._recorder.read_block()
             block = self._cleaner.clean(block)
-            # пока ассистент говорит — только следим за перебиванием
-            if self._tts is not None and self._tts.is_speaking:
-                if self.barge_in and _rms(block) >= _BARGE_RMS:
-                    self._tts.stop()
-                    vad.reset()
-                    blocks = []
+            # внешняя озвучка (напоминание и т.п.): микрофон не слушаем
+            if self._mic_muted:
+                vad.reset()
+                blocks = []
                 continue
+            # пока ассистент говорит — только следим за перебиванием
+            if self._tts is not None and _tts_busy(self._tts):
+                seen_tts = True
+                settle_until = 0.0
+                if self.barge_in and block_rms(block) >= _BARGE_RMS:
+                    barge_blocks += 1
+                    if barge_blocks >= _BARGE_HOLD_BLOCKS:
+                        self._tts.stop()
+                        vad.reset()
+                        blocks = []
+                        barge_blocks = 0
+                else:
+                    barge_blocks = 0
+                continue
+            # ассистент только что закончил: не записываем хвост его эха
+            if seen_tts:
+                if settle_until == 0.0:
+                    settle_until = time.monotonic() + _TTS_SETTLE_S
+                if time.monotonic() < settle_until:
+                    continue
+                seen_tts = False
             blocks.append(block)
             event = vad.feed(block, block_ms)
             if event == "end":

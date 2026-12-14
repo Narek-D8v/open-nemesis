@@ -9,18 +9,20 @@ import time
 from typing import Any
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QInputDialog
 
 from nemus import __version__
 from nemus.config import get_config
 from nemus.core.agent import build_system_prompt
+from nemus.core.config_watch import WATCH_SECONDS, config_stamp, reload_if_changed
 from nemus.core.factory import GUI_AGENT_SUFFIX, Core, build_core
 from nemus.core.state import AssistState
 from nemus.core.tools.base import Tool
-from nemus.gui import i18n
+from nemus.gui import i18n, theme
 from nemus.gui.dialogs import ConfirmDialog
 from nemus.gui.main_window import MainWindow
 from nemus.gui.tray import Tray
+from nemus.utils.instance_lock import acquire_gui_lock, release_gui_lock
 from nemus.utils.logger import logger, setup_logging
 from nemus.voice.realtime import RealtimeCallbacks, RealtimeState
 from nemus.voice.wake_skills import WakeSkill, build_skills, match_skill
@@ -84,6 +86,12 @@ class EmotionBridge(QObject):
     message = Signal(str)
 
 
+class ModuleBridge(QObject):
+    """Мост событий модулей: фоновая шина → главный поток Qt."""
+
+    event = Signal(str, object)
+
+
 def _quiet_hours(start: str, end: str) -> bool:
     """Тихие часы для голосовых объявлений."""
     from nemus.core.autopilot import in_quiet_hours
@@ -110,6 +118,7 @@ class RealtimeBridge(QObject):
     state_changed = Signal(object)
     error = Signal(str)
     confirm_requested = Signal(object)
+    ask_requested = Signal(object)
     #: вызов инструмента realtime-сессией: (имя, аргументы, фаза, детали)
     tool = Signal(str, object, str, str)
 
@@ -119,7 +128,10 @@ class RealtimeBridge(QObject):
         self._ready = threading.Event()
         self._value = False
         self._confirm_args: dict[str, Any] | None = None
+        self._ask_ready = threading.Event()
+        self._ask_value = ""
         self.confirm_requested.connect(self._on_confirm_requested)
+        self.ask_requested.connect(self._on_ask_requested)
 
     def confirm(self, tool: Tool, args: dict[str, Any]) -> bool:
         """Вызывается из потока realtime-сессии (блокирует его до ответа GUI)."""
@@ -141,6 +153,26 @@ class RealtimeBridge(QObject):
         self._value = allowed
         self._ready.set()
 
+    def ask(self, question: str, options: list[str]) -> str:
+        """Ответ на ask_user из фонового потока (блокирует до выбора в GUI)."""
+        self._ask_ready.clear()
+        self._ask_value = ""
+        self.ask_requested.emit((str(question), [str(item) for item in options]))
+        self._ask_ready.wait()
+        return self._ask_value
+
+    def _on_ask_requested(self, payload: Any) -> None:
+        question, options = payload
+        answer, accepted = QInputDialog.getItem(
+            self.window,
+            i18n.tr("confirm.window"),
+            str(question),
+            [str(item) for item in options],
+            0,
+            True,
+        )
+        self._ask_value = answer if accepted else ""
+        self._ask_ready.set()
 
 
 class NemusApp:
@@ -154,6 +186,8 @@ class NemusApp:
         self.config = get_config()
         i18n.set_language(self.config.gui.language)
         self._ui_language = i18n.current_language()
+        # палитра применяется до создания виджетов: цвета берутся при сборке
+        theme.apply_theme(self.config.gui.theme)
         self.qapp = QApplication(argv if argv is not None else sys.argv)
         self.qapp.setApplicationName(self.config.assistant.name)
         self.qapp.setApplicationVersion(__version__)
@@ -163,11 +197,22 @@ class NemusApp:
         # MCP подключается в фоне: окно не должно ждать stdio-серверы.
         self.core: Core = build_core(self.config, mcp_async=True)
         self.window = MainWindow(self.core, self.config.assistant.name)
+        #: горячая синхронизация с Telegram-демоном: файл настроек общий,
+        #: поэтому права, сделанные в демоне, видны здесь без перезапуска
+        self._config_stamp = config_stamp()
+        self._config_timer = QTimer(self.window)
+        self._config_timer.setInterval(max(1000, int(WATCH_SECONDS * 1000)))
+        self._config_timer.timeout.connect(self._check_external_config)
+        self._config_timer.start()
         self._apply_window_flags()
         self.window.listen_toggled.connect(self._handle_listen_toggle)
         self.window.settings_saved.connect(self._on_settings_saved)
+        self.window.restart_requested.connect(self._restart_app)
         self.window.speak_request.connect(self._handle_speak_request)
         self.window.stop_speech.connect(self._handle_stop_speech)
+        self.window.text_entered.connect(self._on_realtime_text)
+        self._tts_guard = 0
+        self._tts_guard_lock = threading.Lock()
 
         # --- напоминания ---
         self.reminder_bridge = ReminderBridge(self.window)
@@ -207,6 +252,15 @@ class NemusApp:
         self.rt_bridge.state_changed.connect(self._on_realtime_state)
         self.rt_bridge.error.connect(self._on_realtime_error)
         self.window.realtime_toggled.connect(self._handle_realtime_toggle)
+
+        # --- события модулей ---
+        self.module_bridge = ModuleBridge(self.window)
+        self.module_bridge.event.connect(self._on_module_event)
+        #: не даём игровому чату генерировать инициативу чаще, чем раз в 2 мин
+        self._module_initiative_at = 0.0
+        if self.core.modules is not None:
+            # подписчик живёт в потоке шины модулей: только emit, без виджетов
+            self.core.modules.subscribe(self._forward_module_event)
         self._companion_last = time.monotonic()
         self._companion_timer = QTimer(self.window)
         self._companion_timer.setInterval(3000)
@@ -236,6 +290,9 @@ class NemusApp:
             from nemus.core.telegram_bot import TelegramBot
 
             self.telegram = TelegramBot(self.config, self.core)
+            # Mini App просит перезапуск → перезапускаем окно в его потоке,
+            # а не пытаемся убить процесс из HTTP-потока
+            self.telegram.restart_hook = self.window.restart_requested.emit
         except Exception:  # noqa: BLE001
             logger.exception("Telegram: не удалось создать бота")
 
@@ -340,7 +397,10 @@ class NemusApp:
             logger.debug("Эмоции GUI: не удалось записать инициативу", exc_info=True)
         companion = self.config.voice.companion
         if companion.enabled and companion.speak_events:
-            if not _quiet_hours(companion.quiet_hours_start, companion.quiet_hours_end):
+            quiet = companion.quiet_hours_enabled and _quiet_hours(
+                companion.quiet_hours_start, companion.quiet_hours_end
+            )
+            if not quiet:
                 self._handle_speak_request(body)
 
     def _on_autopilot_event(self, event: Any) -> None:
@@ -371,14 +431,16 @@ class NemusApp:
                 f"🤖 Автопилот: {message}", self.config.assistant.name
             )
         if companion.enabled and companion.speak_events:
-            quiet = _quiet_hours(
+            quiet = companion.quiet_hours_enabled and _quiet_hours(
                 companion.quiet_hours_start, companion.quiet_hours_end
             )
             if not quiet:
                 self._handle_speak_request(message)
         prompt = str(getattr(event, "prompt", "") or "").strip()
         if not autonomy and bool(getattr(event, "auto_run", False)) and prompt:
-            logger.info("Автопилот: запускаю задачу %s", getattr(event, "rule_id", "?"))
+            logger.info(
+                f"Автопилот: запускаю задачу {getattr(event, 'rule_id', '?')}"
+            )
             self.window.submit_text(prompt)
 
     def _autonomy_message(self, context: dict[str, Any]) -> str:
@@ -400,21 +462,110 @@ class NemusApp:
             api_key=resolve_openai_key(self.config.llm.providers),
         )
 
-    def _handle_speak_request(self, text: str) -> None:
-        if self.tts is not None:
-            # голос тоже живой: обида и усталость звучат иначе, чем радость
-            try:
-                from nemus.core.emotions import EmotionStore
+    def _active_tts(self) -> Any:
+        """TTS, который сейчас озвучивает ответы GUI.
 
-                state = EmotionStore(self.config.character.state_file).snapshot()
-                self.tts.apply_emotion(
-                    mood=state.mood,
-                    energy=state.energy,
-                    hurt=state.hurt,
-                )
-            except Exception:  # noqa: BLE001
-                pass
-            self.tts.speak(text, block=False)
+        В классическом режиме «Слушать» это движок VoiceManager: именно его
+        останавливает запись команды. В остальных случаях — глобальный TTS.
+        """
+        voice = self.voice
+        if voice is not None and not getattr(voice, "wake_only", False):
+            tts = getattr(voice, "tts", None)
+            if tts is not None:
+                return tts
+        return self.tts
+
+    def _handle_speak_request(self, text: str) -> None:
+        tts = self._active_tts()
+        if tts is None:
+            return
+        # голос тоже живой: обида и усталость звучат иначе, чем радость
+        try:
+            from nemus.core.emotions import EmotionStore
+
+            state = EmotionStore(self.config.character.state_file).snapshot()
+            tts.apply_emotion(
+                mood=state.mood,
+                energy=state.energy,
+                hurt=state.hurt,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        if self.realtime is not None:
+            # Realtime-микрофон слышит этот TTS, но его звук не попадает в
+            # AEC-опору. Глушим микрофон, пока речь не закончится.
+            self._mute_realtime_for_tts(tts)
+        tts.speak(text, block=False)
+
+    def _voice_busy(self) -> bool:
+        """True, пока агент занят — VoiceManager не должен записывать ответ."""
+        return bool(getattr(self.window, "agent_busy", False))
+
+    def _mute_realtime_for_tts(self, tts: Any) -> None:
+        # номер поколения: озвучка, остановленная или перекрытая новой,
+        # не должна снять mute, поставленный более поздним запросом
+        with self._tts_guard_lock:
+            self._tts_guard += 1
+            epoch = self._tts_guard
+        self._set_realtime_mic_muted(True)
+        threading.Thread(
+            target=self._unmute_realtime_after_tts,
+            args=(tts, epoch),
+            daemon=True,
+            name="tts-mic-guard",
+        ).start()
+
+    def _unmute_realtime_after_tts(self, tts: Any, epoch: int) -> None:
+        # ждём, пока TTS-очередь опустеет и текущая фраза договорит; тишина
+        # должна продержаться непрерывно — иначе можно снять mute в паузе
+        # между очередью и синтезом следующей фразы.
+        deadline = time.monotonic() + 180.0
+        quiet_since: float | None = None
+        while time.monotonic() < deadline:
+            if self._tts_busy(tts):
+                quiet_since = None
+            else:
+                now = time.monotonic()
+                if quiet_since is None:
+                    quiet_since = now
+                elif now - quiet_since >= 0.3:
+                    break
+            time.sleep(0.05)
+        with self._tts_guard_lock:
+            if self._tts_guard != epoch:
+                return  # речь остановили или поставили новую — mute не трогаем
+        self._set_realtime_mic_muted(False)
+
+    @staticmethod
+    def _tts_busy(tts: Any) -> bool:
+        busy = getattr(tts, "busy", None)
+        if busy is not None:
+            return bool(busy)
+        return bool(getattr(tts, "is_speaking", False))
+
+    def _set_realtime_mic_muted(self, muted: bool) -> None:
+        rt = self.realtime
+        setter = getattr(rt, "set_mic_muted", None)
+        if not callable(setter):
+            return
+        try:
+            setter(muted)
+        except Exception:  # noqa: BLE001
+            logger.debug("Не удалось переключить mute realtime-микрофона", exc_info=True)
+
+    def _on_realtime_text(self, text: str) -> None:
+        """Текст из поля ввода во время Realtime — в ту же сессию, без TTS."""
+        if not text.strip():
+            return
+        if self.realtime is None:
+            self.window.submit_text(text)
+            return
+        self.window.show_realtime_user(text)
+        try:
+            self.realtime.send_text(text)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Realtime: не удалось отправить текст")
+            self.window.chat.add_error(str(exc))
 
     def _on_reminder_fired(self, text: str) -> None:
         """Напоминание сработало: реплика в чате, озвучка и Telegram."""
@@ -466,8 +617,15 @@ class NemusApp:
         return True
 
     def _handle_stop_speech(self) -> None:
-        if self.tts is not None:
-            self.tts.stop()
+        tts = self._active_tts()
+        if tts is not None:
+            tts.stop()
+        # если остановили речь, микрофон Realtime больше не нужно глушить;
+        # смена поколения не даст старым watchdog-потокам снять mute позже
+        with self._tts_guard_lock:
+            self._tts_guard += 1
+        if self.realtime is not None:
+            self._set_realtime_mic_muted(False)
 
     # ------------------------------------------------------------------ tray
     def _setup_tray(self) -> None:
@@ -495,8 +653,147 @@ class NemusApp:
             self.tray.hide()
         self.qapp.quit()
 
+    def _forward_module_event(self, event: Any) -> None:
+        """Вызывается из потока шины модулей: только сигнал в Qt."""
+        self.module_bridge.event.emit(getattr(event, "module_id", "?"), event)
+
+    def _on_module_event(self, module_id: str, event: Any) -> None:
+        """Главный поток Qt: в чат — только chat_events модуля.
+
+        Служебные события (``memory_indexed``, healthcheck, подключение)
+        остаются в логе и не засоряют переписку.
+        """
+        name = getattr(event, "name", "?")
+        manager = getattr(getattr(self, "core", None), "modules", None)
+        try:
+            manifest = manager.manifest(module_id) if manager is not None else None
+        except Exception:  # noqa: BLE001
+            manifest = None
+        if manifest is None or name not in set(manifest.agent.chat_events):
+            return
+        data = getattr(event, "data", {}) or {}
+        text = str(data.get("text") or data.get("message") or "").strip()
+        line = f"🔌 {module_id}: {name}"
+        if text:
+            line += f" — {text[:300]}"
+        self.window.chat.add_system(line)
+        if name == "player_mention":
+            self._maybe_module_initiative(module_id, data)
+
+    def _maybe_module_initiative(
+        self, module_id: str, data: dict[str, Any]
+    ) -> None:
+        """Упоминание в среде модуля → короткая инициатива в чате Немуси.
+
+        Только генерация текста: в среду модуля ничего не отправляется без
+        отдельного решения агента и подтверждения. Частота ограничена, чтобы
+        болтовня в модуле не превращалась в поток запросов к LLM.
+        """
+        if not self.config.character.proactive_enabled:
+            return
+        text = str(data.get("text") or "").strip()
+        player = str(data.get("player") or "игрок").strip()
+        if not text:
+            return
+        now = time.monotonic()
+        if now - self._module_initiative_at < 120:
+            return
+        self._module_initiative_at = now
+        threading.Thread(
+            target=self._module_initiative_worker,
+            args=(module_id, player, text[:500]),
+            daemon=True,
+            name="module-initiative",
+        ).start()
+
+    def _module_initiative_worker(
+        self, module_id: str, player: str, text: str
+    ) -> None:
+        """Фоновый LLM-вызов; результат уходит в GUI через Qt-сигнал."""
+        from nemus.core.emotions import EmotionStore
+        from nemus.core.proactive import compose_proactive_message, history_excerpt
+
+        try:
+            state = EmotionStore(self.config.character.state_file).snapshot()
+            history = history_excerpt(getattr(self.core.agent, "history", []), 8)
+            module_name = module_id
+            manifest = getattr(self.core.modules, "manifest", None)
+            if callable(manifest):
+                found = manifest(module_id)
+                module_name = getattr(found, "name", module_id) or module_id
+            prompt = (
+                f"В модуле «{module_name}» участник {player} обратился к тебе: "
+                f"«{text}». Ответь коротко и по-человечески; если просят "
+                "помочь — предложи, что можешь сделать."
+            )
+            reply = compose_proactive_message(
+                self.config, self.core.llm, history, state, prompt
+            )
+            if reply:
+                self.emotion_bridge.message.emit(reply)
+        except Exception:  # noqa: BLE001
+            logger.debug("Модуль: не удалось сгенерировать инициативу", exc_info=True)
+
+    def _check_external_config(self) -> None:
+        """Подхватывает правки config.yaml, сделанные демоном или другим окном.
+
+        Ядро, эмоции и автопилот держат ссылку на тот же объект конфига,
+        поэтому значения меняются на месте и не требуют пересборки.
+        """
+        try:
+            changed, stamp = reload_if_changed(self.config, self._config_stamp)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"GUI: config.yaml изменился, но не прочитался: {exc}")
+            return
+        if stamp == self._config_stamp:
+            return
+        self._config_stamp = stamp
+        if not changed:
+            return
+        core_config = getattr(self.core, "config", None)
+        if core_config is not None and core_config is not self.config:
+            self.core.config = self.config
+        if any(path.startswith("gui.") for path in changed):
+            self._apply_window_flags()
+        self.window.model_label.setText(self.window._model_text())
+        shown = ", ".join(changed[:8])
+        if len(changed) > 8:
+            shown += f" и ещё {len(changed) - 8}"
+        logger.info(f"GUI: применила изменения config.yaml без перезапуска: {shown}")
+
+    def _restart_app(self) -> None:
+        """Перезапуск окна по кнопке: аккуратно всё гасим и стартуем заново.
+
+        Запускаем новую копию только после остановки сервисов и снятия
+        ``gui.lock``, иначе новая копия увидит замок старой и выйдет.
+        """
+        if getattr(self, "_restarting", False):
+            return
+        self._restarting = True
+        logger.info("GUI: перезапуск по кнопке")
+        self.window.setEnabled(False)
+        try:
+            self._shutdown()
+            release_gui_lock()
+            from nemus.core.restart import spawn_replacement
+
+            if not spawn_replacement():
+                raise RuntimeError("новая копия не запустилась")
+        except Exception as exc:  # noqa: BLE001
+            self._restarting = False
+            self.window.setEnabled(True)
+            self.window.chat.add_error(i18n.tr("restart.failed", msg=str(exc)))
+            return
+        self.qapp.quit()
+
     def _shutdown(self) -> None:
         """Гасит фоновые аудио-потоки при выходе (иначе падение при завершении)."""
+        if getattr(self, "_shutdown_done", False):
+            return
+        self._shutdown_done = True
+        timer = getattr(self, "_config_timer", None)
+        if timer is not None:
+            timer.stop()
         if self.core is not None and self.core.reminder is not None:
             try:
                 self.core.reminder.clear()
@@ -516,6 +813,11 @@ class NemusApp:
                 pass
             self.core.telegram_memory = None
         self._stop_autopilot()
+        if self.core is not None and self.core.modules is not None:
+            try:
+                self.core.modules.close()
+            except Exception:  # noqa: BLE001
+                logger.exception("Не удалось остановить модули")
         if self.core is not None:
             try:
                 self.core.llm.close()
@@ -565,6 +867,7 @@ class NemusApp:
             on_amplitude=self.bridge.amplitude_changed.emit,
             on_wake=on_wake,
             wake_only=True,
+            busy=self._voice_busy,
         )
         if not self.voice.start():
             self.voice = None
@@ -605,6 +908,7 @@ class NemusApp:
             on_amplitude=self.bridge.amplitude_changed.emit,
             on_wake=on_wake,
             wake_only=False,
+            busy=self._voice_busy,
         )
         if not self.voice.start():
             self.voice = None
@@ -733,6 +1037,7 @@ class NemusApp:
                 registry=self.core.registry,
                 permissions=self.core.permissions,
                 confirm=self.rt_bridge.confirm,
+                ask=self.rt_bridge.ask,
                 system_prompt=(
                     f"{build_system_prompt(self.config, self.core.registry)}"
                     f"\n\n{GUI_AGENT_SUFFIX}"
@@ -740,6 +1045,7 @@ class NemusApp:
                 barge_in=self.config.voice.barge_in,
                 llm=self.core.llm,
                 memory=self.core.memory,
+                modules=self.core.modules,
                 ack=(
                     self.config.voice.companion.wake_ack
                     if self.config.voice.companion.enabled
@@ -824,7 +1130,7 @@ class NemusApp:
         else:
             self.window.chat.add_error(i18n.tr("app.realtime_off_local"))
             self._session_from_wake = False
-            self._start_wake_only()
+            self._rearm_voice()
 
     def _realtime_available(self) -> bool:
         rc = self.config.voice.realtime
@@ -958,18 +1264,36 @@ class NemusApp:
 
 
 def main() -> int:
+    # Собранный exe: достраиваем папки и пример конфига, не трогая данные.
+    from nemus.core.bootstrap import ensure_layout
+
+    ensure_layout()
     config = get_config()
     setup_logging(config.logging.level, config.logging.file)
+    from nemus.core.diagnostics import log_startup_warnings
+
+    log_startup_warnings(config)
     _install_excepthook()
     gc.disable()
 
-    try:
-        app = NemusApp()
-    except Exception as exc:  # pragma: no cover
-        logger.exception("Не удалось запустить приложение")
-        print(f"Ошибка запуска: {exc}", file=sys.stderr)
+    # Один GUI на данные. Второе окно подняло бы второе ядро и второй
+    # экземпляр игрового модуля.
+    if not acquire_gui_lock():
+        print(
+            "Немуся уже открыта в другом окне. Закройте его и запустите снова.",
+            file=sys.stderr,
+        )
         return 1
-    return app.run()
+    try:
+        try:
+            app = NemusApp()
+        except Exception as exc:  # pragma: no cover
+            logger.exception("Не удалось запустить приложение")
+            print(f"Ошибка запуска: {exc}", file=sys.stderr)
+            return 1
+        return app.run()
+    finally:
+        release_gui_lock()
 
 
 if __name__ == "__main__":

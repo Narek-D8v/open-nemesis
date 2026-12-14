@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 
 from nemus.config import Config
 from nemus.core.state import AssistState
 from nemus.utils.logger import logger
-from nemus.voice.audio import AudioConfig, EnergyVAD, Recorder
+from nemus.voice.audio import AudioConfig, EnergyVAD, Recorder, block_rms
 from nemus.voice.audio_dsp import AudioCleaner  # noqa: F401 (реэкспорт)
 from nemus.voice.noise import create_noise_reducer
 from nemus.voice.params import SAMPLE_RATE, VAD_SILENCE_MS, VAD_THRESHOLD
@@ -28,6 +28,22 @@ OnText = Callable[[str], None]
 OnState = Callable[[AssistState], None]
 OnAmplitude = Callable[[float], None] | None
 OnWake = Callable[[], None] | None
+OnBusy = Callable[[], bool] | None
+
+#: порог нормализованного RMS для перебивания речи ассистента
+_BARGE_RMS = 0.12
+#: сколько блоков подряд нужно превысить порог (защита от щелчков/эха)
+_BARGE_HOLD_BLOCKS = 3
+#: сколько секунд после окончания TTS не слушать — дать эху затихнуть
+_TTS_SETTLE_S = 0.3
+
+
+def _tts_busy(tts: Any) -> bool:
+    """Занят ли синтез/воспроизведением (терпимо к заглушкам в тестах)."""
+    busy = getattr(tts, "busy", None)
+    if busy is not None:
+        return bool(busy)
+    return bool(getattr(tts, "is_speaking", False))
 
 
 class VoiceManager:
@@ -41,6 +57,7 @@ class VoiceManager:
         on_amplitude: OnAmplitude = None,
         on_wake: OnWake = None,
         wake_only: bool = False,
+        busy: OnBusy = None,
     ) -> None:
         self.config = config
         self.on_text = on_text
@@ -48,6 +65,9 @@ class VoiceManager:
         self.on_amplitude = on_amplitude
         self.on_wake = on_wake
         self._wake_only = wake_only
+        #: True, пока агент занят/озвучивает ответ — микрофон не записываем,
+        #: иначе собственный голос Немуси попадает в STT как новая команда
+        self._busy = busy
 
         audio_cfg = AudioConfig()
         self.recorder = Recorder(audio_cfg)
@@ -189,6 +209,10 @@ class VoiceManager:
                 # В wake_only режиме без wakeword нечего делать — просто ждём
                 if self._wake_only:
                     continue
+                # ответ ещё готовится/звучит: не записываем собственный голос
+                if self._busy is not None and self._busy():
+                    time.sleep(0.1)
+                    continue
                 self._record_command()
         except Exception:  # noqa: BLE001
             logger.exception("Сбой голосового цикла")
@@ -219,18 +243,47 @@ class VoiceManager:
 
     def _record_command(self) -> None:
         """Записывает речь до паузы, распознаёт и отдаёт текст."""
-        self.tts.stop()  # barge-in: прерываем ответ, если пользователь заговорил
         self.on_state(AssistState.LISTENING)
         self.vad.reset()
         audio_blocks: list[np.ndarray] = []
         block_ms = self.recorder.config.block_ms
         max_wait_blocks = max(1, int(3000 / block_ms))  # ждём начала речи до 3 с
         completed = False
+        aborted_busy = False
+        barge_blocks = 0
+        seen_tts = False
+        settle_until = 0.0
         try:
             while self._running:
+                # ассистент снова занят (или заговорил) — не пишем его голос
+                if self._busy is not None and self._busy():
+                    aborted_busy = True
+                    audio_blocks = []
+                    break
                 block = self.recorder.read_block()
                 self._report_amplitude(block)
                 block = self.cleaner.clean(block)
+                # пока ассистент говорит — только следим за перебиванием
+                if self.tts is not None and _tts_busy(self.tts):
+                    seen_tts = True
+                    settle_until = 0.0
+                    if self.barge_in and block_rms(block) >= _BARGE_RMS:
+                        barge_blocks += 1
+                        if barge_blocks >= _BARGE_HOLD_BLOCKS:
+                            self.tts.stop()
+                            self.vad.reset()
+                            audio_blocks = []
+                            barge_blocks = 0
+                    else:
+                        barge_blocks = 0
+                    continue
+                # только что закончили озвучку: хвост эха в STT не берём
+                if seen_tts:
+                    if settle_until == 0.0:
+                        settle_until = time.monotonic() + _TTS_SETTLE_S
+                    if time.monotonic() < settle_until:
+                        continue
+                    seen_tts = False
                 audio_blocks.append(block)
                 if self.vad.feed(block, block_ms) == "end":
                     break
@@ -244,7 +297,9 @@ class VoiceManager:
             completed = True
         finally:
             # THINKING ставим только если действительно поймали речь и ещё не остановлены
-            if completed and self._running and audio_blocks:
+            if aborted_busy:
+                pass
+            elif completed and self._running and audio_blocks:
                 self.on_state(AssistState.THINKING)
             else:
                 self.on_state(AssistState.IDLE)
@@ -268,5 +323,4 @@ class VoiceManager:
     def _report_amplitude(self, block: np.ndarray) -> None:
         if self.on_amplitude is None:
             return
-        rms = float(np.sqrt(np.mean(block.astype(np.float32) ** 2)))
-        self.on_amplitude(min(1.0, rms * 8.0))
+        self.on_amplitude(min(1.0, block_rms(block) * 8.0))

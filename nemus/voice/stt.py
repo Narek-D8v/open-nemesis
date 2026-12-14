@@ -28,6 +28,30 @@ if TYPE_CHECKING:  # numpy нужен только локальному Whisper:
 #: таймаут одной расшифровки, сек: голосовое в Telegram редко длиннее минуты
 CLOUD_TIMEOUT = 120.0
 
+#: расширение → MIME: угадывание по реестру Windows иногда отдаёт
+#: application/octet-stream, и Gemini пытается читать OGG как видео
+_AUDIO_MIME = {
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".mp4": "audio/mp4",
+    ".wav": "audio/wav",
+    ".flac": "audio/flac",
+    ".aac": "audio/aac",
+    ".webm": "audio/webm",
+    ".amr": "audio/amr",
+}
+
+
+def audio_mime(path: Path) -> str:
+    """Настоящий MIME аудиофайла: по расширению, а не по реестру ОС."""
+    known = _AUDIO_MIME.get(path.suffix.lower())
+    if known:
+        return known
+    return mimetypes.guess_type(path.name)[0] or "audio/ogg"
+
 
 def build_hotwords(config: Any) -> str:
     """Собирает подсказки-слова для STT: имя ассистента + частые команды."""
@@ -87,7 +111,7 @@ class GeminiTranscriber:
         audio = Path(path)
         if not audio.is_file():
             raise FileNotFoundError(f"аудиофайл не найден: {audio}")
-        mime = mimetypes.guess_type(audio.name)[0] or "application/octet-stream"
+        mime = audio_mime(audio)
         instruction = (
             "Распознай речь из аудио дословно и верни только текст, без "
             "комментариев и форматирования."
@@ -164,7 +188,7 @@ class OpenAITranscriber:
         audio = Path(path)
         if not audio.is_file():
             raise FileNotFoundError(f"аудиофайл не найден: {audio}")
-        mime = mimetypes.guess_type(audio.name)[0] or "application/octet-stream"
+        mime = audio_mime(audio)
         models = [self.model]
         if self.model != "whisper-1":
             # запасной вариант: новая модель может быть недоступна ключу

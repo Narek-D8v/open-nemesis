@@ -113,7 +113,11 @@ class GeminiLiveSession(BaseRealtimeSession):
                         self._audio = False
                     else:
                         echo = (
-                            create_echo_canceller(self.mic_rate) if self.aec else None
+                            create_echo_canceller(
+                                self.mic_rate, delay_ms=self.aec_delay_ms
+                            )
+                            if self.aec
+                            else None
                         )
                         self._mic = MicStreamer(
                             self.mic_rate,
@@ -355,39 +359,51 @@ class GeminiLiveSession(BaseRealtimeSession):
         user_text = content.get("inputTranscription", {}).get("text", "")
         if user_text:
             self._user_buf += user_text
-            # подстраиваемся под язык пользователя в режиме авто
-            if self.reply_language == REPLY_AUTO:
-                detected = detect_language(user_text)
-                if detected and detected != self._detected_lang:
-                    self._detected_lang = detected
-                    try:
-                        await self._send(
-                            {
-                                "clientContent": {
-                                    "turns": [
-                                        {
-                                            "role": "user",
-                                            "parts": [
-                                                {
-                                                    "text": f"[Языковая настройка] {reply_language_directive(REPLY_AUTO, detected)}"
-                                                }
-                                            ],
-                                        }
-                                    ],
-                                    "turnComplete": True,
+            if self._is_self_echo(self._user_buf):
+                # Остаточное эхо ассистента: серверный VAD принял его за речь.
+                # Не подстраиваем язык и не показываем это как реплику, а
+                # сбрасываем буфер — иначе эхо смешается со следующей настоящей
+                # репликой пользователя и утащит её за собой.
+                logger.debug(
+                    f"Gemini Live: эхо ассистента в расшифровке отброшено: {user_text!r}"
+                )
+                self._user_buf = ""
+            else:
+                # подстраиваемся под язык пользователя в режиме авто
+                if self.reply_language == REPLY_AUTO:
+                    detected = detect_language(user_text)
+                    if detected and detected != self._detected_lang:
+                        self._detected_lang = detected
+                        try:
+                            await self._send(
+                                {
+                                    "clientContent": {
+                                        "turns": [
+                                            {
+                                                "role": "user",
+                                                "parts": [
+                                                    {
+                                                        "text": f"[Языковая настройка] {reply_language_directive(REPLY_AUTO, detected)}"
+                                                    }
+                                                ],
+                                            }
+                                        ],
+                                        "turnComplete": True,
+                                    }
                                 }
-                            }
-                        )
-                    except Exception:  # noqa: BLE001
-                        pass
-            # финальная расшифровка приходит уже после паузы: не сбиваем
-            # «Думаю…» обратно на «Слушаю…»
-            if not self._awaiting_model:
-                self._emit_state(RealtimeState.LISTENING)
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
+                # финальная расшифровка приходит уже после паузы: не сбиваем
+                # «Думаю…» обратно на «Слушаю…»
+                if not self._awaiting_model:
+                    self._emit_state(RealtimeState.LISTENING)
 
         asst_text = content.get("outputTranscription", {}).get("text", "")
         if asst_text:
             self._asst_buf += asst_text
+            # запоминаем произнесённое: по нему отсеиваем эхо в микрофоне
+            self._remember_assistant_text(asst_text)
             self._emit_state(RealtimeState.SPEAKING)
 
         model_turn = content.get("modelTurn", {})
@@ -416,6 +432,7 @@ class GeminiLiveSession(BaseRealtimeSession):
                     self._emit_state(RealtimeState.SPEAKING)
             if part.get("text"):
                 self._asst_parts_buf += part["text"]
+                self._remember_assistant_text(part["text"])
 
         if content.get("interrupted"):
             self._asst_buf = ""
@@ -428,8 +445,11 @@ class GeminiLiveSession(BaseRealtimeSession):
 
         if content.get("turnComplete"):
             if self._user_buf:
-                self._emit_user_text(self._user_buf.strip())
+                user_text = self._user_buf.strip()
                 self._user_buf = ""
+                # последний рубеж: не показываем и не отдаём эхо как реплику
+                if not self._is_self_echo(user_text):
+                    self._emit_user_text(user_text)
             # расшифровка речи приоритетнее, чтобы не дублировать ответ текстом
             text = (self._asst_buf or self._asst_parts_buf).strip()
             self._asst_buf = ""
