@@ -83,6 +83,16 @@ INTERACTIVE_TIMEOUT = 45.0
 #: общий бюджет остаётся запасным предохранителем; реальный потолок
 #: задаёт связка «4 попытки × 45 с».
 INTERACTIVE_BUDGET = TARGET_BUDGET
+#: потолок на весь перебор моделей для одного ответа в чате, сек.
+#: 14.12.2026 перебор 3.5-flash → gemma → 3.8 → 3.7 → 3.6-flash шёл больше
+#: четырёх минут: каждая модель получала свои попытки и свой бюджет.
+#: Пользователь всё это время видел только «мысли» и ни одного ответа.
+INTERACTIVE_SWEEP_BUDGET = 150.0
+#: сколько не дёргать модель, которая отвергла запрос из-за размера
+#: (TPM меньше промпта Немуси). Такой модели хватит и получаса паузы:
+#: промпт за это время не уменьшится.
+TOO_LARGE_COOLDOWN = 1800.0
+
 #: бесплатный резерв из каталога: одна попытка и короткий таймаут. Здесь
 #: важнее быстро дойти до следующей модели, чем выжимать одну: 3.8-flash
 #: под нагрузкой может отдавать 503 и задерживать ответ на минуты.
@@ -350,6 +360,29 @@ def _is_own_rate_limit(text: str, model: str) -> bool:
         if name.lower() != short
     }
     return not others
+
+
+#: признаки того, что провайдер отверг сам запрос за размер
+_TOO_LARGE_MARKERS = (
+    "request too large",
+    "reduce your message size",
+    "tokens per minute",
+    "context_length_exceeded",
+    "maximum context length",
+    "too many tokens",
+)
+
+
+def _request_too_large(text: str) -> bool:
+    """Запрос больше лимита модели (TPM или окно контекста).
+
+    Повторять такую модель бессмысленно: промпт Немуси (системный текст,
+    схемы инструментов, история) не уменьшится к следующему шагу. Пример
+    14.12.2026: Groq gpt-oss-120b, лимит 8000 токенов в минуту, запрос —
+    27981 токенов; каждый шаг агента тратил на неё время впустую.
+    """
+    low = text.lower()
+    return any(marker in low for marker in _TOO_LARGE_MARKERS)
 
 
 def error_kind(exc: Exception) -> ErrorKind:
@@ -1388,6 +1421,7 @@ class LLMClient:
             targets = head + tail
 
         tried = {item.model for item in targets}
+        sweep_start = time.monotonic()
         index = 0
         spares_tried = False
         while True:
@@ -1411,6 +1445,16 @@ class LLMClient:
                 continue
             target = targets[index]
             index += 1
+            if (
+                target.provider != "llama_cpp"
+                and time.monotonic() - sweep_start > INTERACTIVE_SWEEP_BUDGET
+            ):
+                logger.warning(
+                    "LLM: перебор моделей идёт дольше "
+                    f"{INTERACTIVE_SWEEP_BUDGET:.0f} с — прекращаю, "
+                    "отдаю ошибку пользователю"
+                )
+                break
             rate_limited = False
             last_message = ""
             try:
@@ -1472,6 +1516,10 @@ class LLMClient:
                     last_message = message
                     if _is_own_rate_limit(message, target.model):
                         rate_limited = True
+                    if _request_too_large(message):
+                        self._cooldowns[target.model] = (
+                            time.monotonic() + TOO_LARGE_COOLDOWN
+                        )
                     kind = error_kind(exc)
                     kinds.append(kind)
                     self._mark_failure(target.model, kind, message)
@@ -1527,6 +1575,10 @@ class LLMClient:
                     last_message = message
                     if _is_own_rate_limit(message, target.model):
                         rate_limited = True
+                    if _request_too_large(message):
+                        self._cooldowns[target.model] = (
+                            time.monotonic() + TOO_LARGE_COOLDOWN
+                        )
                     if emitted:
                         logger.info(
                             f"{target.model}: после частичного ответа сбрасываю "
