@@ -196,6 +196,7 @@ class SecurityLayer:
     def blocked_reason(self, tool: str, args: dict[str, Any] | None) -> str:
         if not self.enabled:
             return ""
+        args = args or {}
         text = " ".join(
             str(args.get(key) or "") for key in ("command", "code", "input")
         )

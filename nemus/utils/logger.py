@@ -70,7 +70,7 @@ _CONSOLE_FORMAT = (
 )
 
 
-def _redact_record(record: dict[str, Any]) -> bool:
+def _redact_record(record: Any) -> bool:
     """Маскирует секреты в сообщении и в трейсбеке исключения.
 
     Фильтр вызывается до форматирования, а трейсбек логурю рендерит из

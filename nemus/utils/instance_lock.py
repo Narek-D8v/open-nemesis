@@ -31,6 +31,14 @@ HEADLESS_LOCK = "headless.lock"
 LOCK_MAX_AGE = 7 * 24 * 3600.0
 
 
+def _as_number(value: object) -> float:
+    """Число из значения JSON-метки; мусор и ``None`` дают 0."""
+    try:
+        return float(str(value))
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _lock_path(name: str) -> Path:
     return Path(DATA_DIR) / name
 
@@ -69,8 +77,8 @@ def lock_pid(name: str) -> int | None:
     if not data:
         return None
     try:
-        pid = int(data.get("pid") or 0)
-        stamp = float(data.get("at") or 0)
+        pid = int(_as_number(data.get("pid")))
+        stamp = _as_number(data.get("at"))
     except (TypeError, ValueError):
         return None
     if not pid_alive(pid):
@@ -105,7 +113,7 @@ def remove_lock(name: str) -> None:
     data = read_lock(name)
     if data:
         try:
-            if int(data.get("pid") or 0) != os.getpid():
+            if int(_as_number(data.get("pid"))) != os.getpid():
                 return
         except (TypeError, ValueError):
             pass

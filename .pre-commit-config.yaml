@@ -9,6 +9,13 @@ repos:
 
   - repo: local
     hooks:
+      - id: mypy-soft
+        name: mypy (мягкий режим, файлы из pyproject.toml)
+        entry: venv/Scripts/python.exe -m mypy
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+
       - id: pytest-offline
         name: pytest (офлайн-тесты tests/)
         entry: venv/Scripts/python.exe -m pytest tests/ -q

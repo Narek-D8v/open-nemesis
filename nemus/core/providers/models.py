@@ -104,7 +104,13 @@ STATIC_MODELS: dict[str, list[tuple[str, bool]]] = {
 def sort_models(models: list[tuple[str, bool]]) -> list[tuple[str, bool]]:
     """Бесплатные сверху, внутри — по алфавиту; без дублей."""
     seen: set[str] = set()
-    unique = [m for m in models if m[0] and not (m[0] in seen or seen.add(m[0]))]
+    unique: list[tuple[str, bool]] = []
+    for item in models:
+        name = item[0]
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        unique.append(item)
     return sorted(unique, key=lambda m: (not m[1], m[0].lower()))
 
 

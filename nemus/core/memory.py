@@ -172,6 +172,7 @@ class Memory:
                             "VALUES (?, ?, ?)",
                             (DEFAULT_SESSION_TITLE, now, now),
                         ).lastrowid
+                        or 0
                     )
                     _set_current_id(self._conn, sid)
                     self._conn.commit()
@@ -235,6 +236,7 @@ class Memory:
                     "VALUES (?, ?, ?)",
                     (name, now, now),
                 ).lastrowid
+                or 0
             )
             _set_current_id(self._conn, sid)
         self._current_session_id = sid
@@ -311,6 +313,7 @@ class Memory:
                             "VALUES (?, ?, ?)",
                             (DEFAULT_SESSION_TITLE, now, now),
                         ).lastrowid
+                        or 0
                     )
                 else:
                     new_id = int(row["id"])
@@ -356,7 +359,7 @@ class Memory:
                 "UPDATE sessions SET updated_at = ? WHERE id = ?",
                 (ts, self._current_session_id),
             )
-            return int(rowid.lastrowid)
+            return int(rowid.lastrowid or 0)
 
     def recent_messages(self, limit: int = 40, after_id: int = 0) -> list[dict]:
         """Последние сообщения **текущего** диалога (в хронологии).

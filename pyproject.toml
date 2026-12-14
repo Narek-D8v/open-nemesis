@@ -55,6 +55,40 @@ ignore = ["E501"]  # длина строк контролируется форм
 # ---------------------------------------------------------------------------
 #  Pytest (тесты в tests/): сценарные прогоны и телеметрия
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+#  mypy (мягкий режим: пока только слой данных, безопасности и простых
+#  инструментов; список файлов растёт по мере разбора остального кода)
+# ---------------------------------------------------------------------------
+[tool.mypy]
+python_version = "3.13"
+files = [
+  "nemus/config.py",
+  "nemus/utils",
+  "nemus/core/permissions.py",
+  "nemus/core/security.py",
+  "nemus/core/telemetry.py",
+  "nemus/core/todo.py",
+  "nemus/core/memory.py",
+  "nemus/core/providers",
+  "nemus/core/tools/base.py",
+  "nemus/core/tools/registry.py",
+  "nemus/core/tools/sandbox.py",
+  "nemus/core/tools/files.py",
+  "nemus/core/tools/basic.py",
+  "nemus/core/tools/memory_tools.py",
+  "nemus/core/tools/notes_tools.py",
+  "nemus/core/tools/diary_tools.py",
+  "nemus/core/tools/todo_tool.py",
+]
+# Мягкий режим: без обязательных аннотаций и проверки тел без аннотаций.
+check_untyped_defs = false
+disallow_untyped_defs = false
+warn_unused_ignores = false
+warn_unused_configs = true
+no_implicit_optional = true
+ignore_missing_imports = true
+follow_imports = "silent"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"

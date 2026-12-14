@@ -364,8 +364,9 @@ realtime / noise), `images`, `tools` (разрешения, workspace), `screen`
 ## Разработка
 
 ```bat
-venv\Scripts\python.exe -m pip install ruff pytest pre-commit
+venv\Scripts\python.exe -m pip install ruff pytest mypy pre-commit
 venv\Scripts\python.exe -m ruff check .
+venv\Scripts\python.exe -m mypy            # мягкий режим, список файлов — в pyproject.toml
 venv\Scripts\python.exe -m compileall -q nemus scripts
 venv\Scripts\python.exe -m pytest tests\ -q      # телеметрия, безопасность, сценарии, планировщик
 venv\Scripts\python.exe scripts\run_scenarios.py  # сценарный прогон с таблицей замеров

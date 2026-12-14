@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import ast
 import operator
+from collections.abc import Callable
 from datetime import datetime
 
 from nemus.core.tools.base import RiskLevel, Tool, ToolResult
 
-_ALLOWED_OPS = {
+_ALLOWED_OPS: dict[type[ast.operator | ast.unaryop], Callable[..., float]] = {
     ast.Add: operator.add,
     ast.Sub: operator.sub,
     ast.Mult: operator.mul,
