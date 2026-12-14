@@ -27,6 +27,9 @@ class ChatSession:
     task_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     inbox_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     agent_lock: threading.Lock = field(default_factory=threading.Lock)
+    #: поток, который сейчас держит agent_lock: если он умер, замок
+    #: освобождается сам, иначе бот навсегда говорит «дождись задачи»
+    lock_owner: threading.Thread | None = None
     waiting: int = 0
     pending: dict[str, tuple[asyncio.Future, str]] = field(default_factory=dict)
     pending_asks: dict[str, tuple[asyncio.Future, str, list[str]]] = field(

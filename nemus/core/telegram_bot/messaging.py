@@ -1072,48 +1072,60 @@ class MessagingMixin:
                         # Зависшая задача не должна навсегда занимать агента:
                         # без таймаута следующая молча ждала бы её вечно.
                         if not agent_lock.acquire(timeout=AGENT_LOCK_WAIT):
-                            push(
-                                AgentEvent(
-                                    kind="error",
-                                    error=(
-                                        "Предыдущая задача всё ещё висит. "
-                                        "Отправь /stop или перезапусти бота."
-                                    ),
+                            if not self._break_stale_agent_lock(session, agent_lock):
+                                push(
+                                    AgentEvent(
+                                        kind="error",
+                                        error=(
+                                            "Предыдущая задача ещё идёт, поэтому "
+                                            "эту не начинаю. /stop — и повтори."
+                                        ),
+                                    )
                                 )
-                            )
-                            push(None)
-                            return
-                        from contextlib import nullcontext
-
-                        from nemus.core.notes import NoteBook
-                        from nemus.core.tools.notes_tools import note_context
-
-
+                                push(None)
+                                return
+                            if not agent_lock.acquire(timeout=5.0):
+                                push(
+                                    AgentEvent(
+                                        kind="error",
+                                        error=(
+                                            "Агент занят другой задачей. "
+                                            "Повтори через минуту."
+                                        ),
+                                    )
+                                )
+                                push(None)
+                                return
+                        session.lock_owner = threading.current_thread()
                         base_suffix = getattr(agent, "system_suffix", "")
-                        base_notes_file = getattr(
-                            agent, "notes_file_override", ""
-                        )
-                        session.base_system_suffix = base_suffix
-                        session.base_notes_file = base_notes_file
-                        notes_suffix = self._user_notes_suffix(user_id)
-                        notes_path = ""
-                        if user_id:
-                            try:
-                                notes_path = str(
-                                    self._user_store().notes_path(int(user_id))
-                                )
-                            except (OSError, ValueError):
-                                notes_path = ""
-                        if notes_suffix:
-                            agent.system_suffix = base_suffix + notes_suffix
-                        if notes_path:
-                            agent.notes_file_override = notes_path
-                        notebook_ctx = (
-                            note_context(NoteBook(notes_path))
-                            if notes_path
-                            else nullcontext()
-                        )
+                        base_notes_file = getattr(agent, "notes_file_override", "")
+                        notes_suffix = ""
                         try:
+                            from contextlib import nullcontext
+
+                            from nemus.core.notes import NoteBook
+                            from nemus.core.tools.notes_tools import note_context
+
+                            session.base_system_suffix = base_suffix
+                            session.base_notes_file = base_notes_file
+                            notes_suffix = self._user_notes_suffix(user_id)
+                            notes_path = ""
+                            if user_id:
+                                try:
+                                    notes_path = str(
+                                        self._user_store().notes_path(int(user_id))
+                                    )
+                                except (OSError, ValueError):
+                                    notes_path = ""
+                            if notes_suffix:
+                                agent.system_suffix = base_suffix + notes_suffix
+                            if notes_path:
+                                agent.notes_file_override = notes_path
+                            notebook_ctx = (
+                                note_context(NoteBook(notes_path))
+                                if notes_path
+                                else nullcontext()
+                            )
                             with notebook_ctx:
                                 for event in agent.run(
                                     text,
@@ -1125,14 +1137,17 @@ class MessagingMixin:
                         except Exception as exc:  # noqa: BLE001
                             push(AgentEvent(kind="error", error=str(exc)))
                         finally:
+                            # Замок отпускается в любом случае: раньше
+                            # исключение между acquire и запуском агента
+                            # оставляло его запертым навсегда.
                             if notes_suffix:
                                 agent.system_suffix = base_suffix
                             agent.notes_file_override = base_notes_file
+                            session.lock_owner = None
                             agent_lock.release()
                             push(None)
                     finally:
                         _current_session.reset(token)
-
 
                 ctx = copy_context()
                 ctx.run(_current_session.set, session)
@@ -1359,6 +1374,30 @@ class MessagingMixin:
 
 
     # -------------------------------------------------------------- отправка
+    def _break_stale_agent_lock(
+        self, session: Any, lock: threading.Lock
+    ) -> bool:
+        """Снимает замок агента, если поток-владелец уже умер.
+
+        Иначе зависшая когда-то задача навсегда блокирует чат, и бот
+        требует «дождаться» работы, которой нет.
+        """
+        holder = getattr(session, "lock_owner", None)
+        if holder is not None and holder.is_alive():
+            return False
+        if not lock.locked():
+            return False
+        try:
+            lock.release()
+        except RuntimeError:
+            return False
+        session.lock_owner = None
+        logger.warning(
+            "Telegram: замок агента остался от завершённой задачи — освободил"
+        )
+        return True
+
+
     async def _send_file(
         self, chat_id: int, path: Path, kind: str, caption: str
     ) -> tuple[bool, str]:
