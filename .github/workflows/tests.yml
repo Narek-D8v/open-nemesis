@@ -27,7 +27,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install ruff
+          pip install ruff pytest
           pip install -r requirements.txt
 
       - name: Lint with Ruff
@@ -37,6 +37,14 @@ jobs:
       - name: Run project compilation check
         run: |
           python -m compileall -q nemus scripts
+
+      - name: Run pytest (telemetry, security, scenarios)
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+        run: |
+          python -m pytest tests/ -q
 
       - name: Run offline test scripts
         env:
@@ -60,12 +68,14 @@ jobs:
           python scripts/test_memory_concurrency.py
           python scripts/test_headless.py
           python scripts/test_llm_fallback.py
+          python scripts/test_rate_limit_handling.py
           python scripts/test_model_catalog.py
           python scripts/test_llama_cpp.py
           python scripts/test_hf_download.py
           python scripts/test_reminders.py
           python scripts/test_notes.py
           python scripts/test_diary.py
+          python scripts/test_diary_guard.py
           python scripts/test_skills.py
           python scripts/test_software_install.py
           python scripts/test_skill_store.py
@@ -73,6 +83,32 @@ jobs:
           python scripts/test_context_budget.py
           python scripts/test_telegram.py
           python scripts/test_webapp.py
+          # Дополнительные офлайн-тесты: раньше не запускались в CI, хотя
+          # проходят без сети, ключей и GUI-оборудования.
+          python scripts/test_agent_latency.py
+          python scripts/test_audio_dsp.py
+          python scripts/test_autopilot_healing.py
+          python scripts/test_brainstorm.py
+          python scripts/test_cleanup.py
+          python scripts/test_context_summary.py
+          python scripts/test_download_events.py
+          python scripts/test_keyboard.py
+          python scripts/test_local_live.py
+          python scripts/test_memory_extending.py
+          python scripts/test_modules.py
+          python scripts/test_updates.py
+          python scripts/test_llm_rotation.py
+          python scripts/test_noise.py
+          python scripts/test_roadmap.py
+          python scripts/test_scan_file.py
+          python scripts/test_spotify.py
+          python scripts/test_stop_voice.py
+          python scripts/test_telegram_extras.py
+          python scripts/test_telegram_features.py
+          python scripts/test_tts_engines.py
+          python scripts/test_tts_tab.py
+          python scripts/test_wake_dialog.py
+          python scripts/test_wake_routing.py
           python scripts/smoke_agent.py
           python scripts/smoke_gui.py
           python scripts/smoke_realtime_app.py

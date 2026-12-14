@@ -4,9 +4,14 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = [('nemus/voice/_rnnoise/rnnoise.dll', 'nemus/voice/_rnnoise'),
          ('nemus/skills', 'nemus/skills'),
-         ('nemus/core/webapp/index.html', 'nemus/core/webapp')]
+         ('nemus/core/webapp/index.html', 'nemus/core/webapp'),
+         # образец конфига для первой установки (bootstrap ищет его рядом с exe
+         # и в _internal)
+         ('config/config.example.yaml', 'config')]
 binaries = []
-hiddenimports = ['nemus.core.emotions']
+hiddenimports = ['nemus.core.emotions', 'nemus.voice.silero',
+                 'nemus.core.bootstrap', 'nemus.core.diagnostics',
+                 'nemus.core.updates']
 hiddenimports += collect_submodules('keyring.backends')
 tmp_ret = collect_all('litellm')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
@@ -22,6 +27,15 @@ datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 # нативные библиотеки и сервер рядом с exe.
 try:
     tmp_ret = collect_all('llama_cpp')
+except Exception:
+    pass
+else:
+    datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+
+# Silero TTS импортируется динамически из nemus.voice.tts, поэтому его
+# зависимость (torch) нужно собрать явно: иначе локальный голос в exe не работает.
+try:
+    tmp_ret = collect_all('torch')
 except Exception:
     pass
 else:

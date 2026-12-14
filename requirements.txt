@@ -9,52 +9,56 @@
 -r requirements-core.txt
 
 # --- LLM провайдеры ---
-litellm>=1.40
-openai>=1.30
-anthropic>=0.30
+litellm>=1.40,<2
+openai>=1.30,<3
+anthropic>=0.30,<1
 
 # --- Голос: реальное время (Gemini Live / OpenAI Realtime) ---
-websockets>=12.0
+websockets>=12.0,<17
 # WebRTC AEC3: эхоподавление, чтобы динамик не попадал в микрофон
-pywebrtc-audio>=0.2.0
+pywebrtc-audio>=0.2.0,<1
 
 # --- Голос: речь в текст (локально) ---
-faster-whisper>=1.0
-sounddevice>=0.4.6
+faster-whisper>=1.0,<2
+sounddevice>=0.4.6,<2
 soundfile>=0.12
-numpy>=1.26
-vosk>=0.3.44
+numpy>=1.26,<3
+vosk>=0.3.44,<1
 
 # --- Голос: синтез речи ---
-edge-tts>=6.1
+edge-tts>=6.1,<8
+# Silero TTS (локальный, офлайн): модель скачивается при первом синтезе
+torch>=2.0,<3
+requests>=2.31
 
 # --- Инструменты: веб и браузер ---
 ddgs>=9.0
 beautifulsoup4>=4.12
 markdownify>=0.12
-playwright>=1.44
+playwright>=1.44,<2
 
 # --- Инструменты: система ---
-psutil>=5.9
+psutil>=5.9,<8
 pyautogui>=0.9.54
-Pillow>=10.0
+Pillow>=10.0,<13
+matplotlib>=3.8,<4
 # --- Презентации: pptx ---
-python-pptx>=1.0
+python-pptx>=1.0,<2
 # --- Документы: PDF (DOCX/PPTX/XLSX читаются стандартной библиотекой) ---
-pypdf>=4.0
+pypdf>=4.0,<7
 
 # --- Инструменты: музыка (Spotify Web API) ---
-spotipy>=2.23
+spotipy>=2.23,<3
 
 # --- MCP (Model Context Protocol): опционально, при отсутствии пакета
 #     интеграция полностью отключается ---
-mcp>=2.0
+mcp>=2.0,<3
 
 # --- Telegram-бот: управление Немучей из чата ---
-python-telegram-bot>=21.0
+python-telegram-bot>=21.0,<23
 
 # --- Экран: cv2 + локальный OCR для текстовых моделей ---
-opencv-python-headless>=4.9
+opencv-python-headless>=4.9,<5
 # Windows OCR (только Windows; пакеты вместо winrt/winsdk для Python 3.13)
 winrt-runtime>=1.0
 winrt-Windows.Media.Ocr>=1.0

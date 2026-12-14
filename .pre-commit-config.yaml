@@ -1,0 +1,17 @@
+# Локальные проверки перед коммитом.
+# Установка:  venv\Scripts\pip install pre-commit && venv\Scripts\pre-commit install
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.1
+    hooks:
+      - id: ruff
+        args: [--fix, --exit-non-zero-on-fix]
+
+  - repo: local
+    hooks:
+      - id: pytest-offline
+        name: pytest (офлайн-тесты tests/)
+        entry: venv/Scripts/python.exe -m pytest tests/ -q
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]

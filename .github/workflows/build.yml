@@ -35,9 +35,17 @@ jobs:
       - name: Copy runtime files next to exe
         run: |
           Copy-Item "config\config.example.yaml","LICENSE","README.md" "dist\Nemesis\" -Force
+          New-Item -ItemType Directory -Path "dist\Nemesis\config" -Force | Out-Null
+          Copy-Item "config\config.example.yaml" "dist\Nemesis\config\" -Force
           Copy-Item "plugins" "dist\Nemesis\plugins" -Recurse -Force
           Get-ChildItem "dist\Nemesis\plugins" -Recurse -Directory -Filter "__pycache__" |
             Remove-Item -Recurse -Force
+          # Модули едут рядом с exe: node_modules и данные в архив не кладём.
+          Copy-Item "modules" "dist\Nemesis\modules" -Recurse -Force
+          Get-ChildItem "dist\Nemesis\modules" -Recurse -Directory -Filter "__pycache__" |
+            Remove-Item -Recurse -Force
+          Remove-Item "dist\Nemesis\modules\*\node_modules" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "dist\Nemesis\modules\*\data" -Recurse -Force -ErrorAction SilentlyContinue
 
       - name: Compress artifact
         run: Compress-Archive -Path "dist\Nemesis\*" -DestinationPath "Nemesis-Windows.zip" -Force
