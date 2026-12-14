@@ -797,7 +797,9 @@ def test_install_verified_requires_confirmation(tmp_path: Path) -> None:
         argv = runner.call_args.args[0]
         assert "powershell" in argv[0].casefold(), argv
         assert "Start-Process" in argv[-1] and "-Wait" in argv[-1], argv
-        assert str(installer) in argv[-1], argv
+        # Инструмент запускает канонический путь: на Windows-раннерах TEMP
+        # бывает коротким (RUNNER~1), и resolve() его раскрывает.
+        assert str(installer.resolve()) in argv[-1], argv
 
     with (
         patch.object(
@@ -827,7 +829,7 @@ def test_install_verified_requires_confirmation(tmp_path: Path) -> None:
         assert installed_msi.ok, installed_msi.content
         argv = runner.call_args.args[0]
         assert "msiexec" in argv[0].casefold(), argv
-        assert "/i" in argv and str(msi) in argv, argv
+        assert "/i" in argv and str(msi.resolve()) in argv, argv
         assert "x" * system.INSTALL_OUTPUT_LIMIT in installed_msi.content
         assert "x" * (system.INSTALL_OUTPUT_LIMIT + 1) not in installed_msi.content
 
@@ -873,6 +875,39 @@ def test_install_verified_reports_installer_failure(tmp_path: Path) -> None:
     print("ok  install_verified: код ошибки установщика не маскируется")
 
 
+def test_ask_user_and_direct_install_policy() -> None:
+    """Прямая просьба установить — согласие; ask_user доступен агенту."""
+    from nemus.core.agent import Agent  # noqa: PLC0415
+    from nemus.core.tools.all import all_builtin_tools  # noqa: PLC0415
+
+    tools = {item.name: item for item in all_builtin_tools()}
+    assert "ask_user" in tools, tools.keys()
+    ask = tools["ask_user"]
+    assert ask.parameters["required"] == ["question", "options"]
+
+    agent = object.__new__(Agent)
+    agent.ask = lambda question, options: options[1]
+    result = agent._execute_tool(
+        ask, {"question": "Какой движок?", "options": ["Godot", "Unity"]}
+    )
+    assert result.ok, result.content
+    assert "Unity" in result.content, result.content
+
+    agent.ask = None
+    missing = agent._execute_tool(
+        ask, {"question": "Какой движок?", "options": ["Godot", "Unity"]}
+    )
+    assert not missing.ok, missing.content
+
+    prompt = build_system_prompt(Config(), ToolRegistry())
+    assert "ask_user" in prompt, prompt
+    assert "Прямое «установи" in prompt, prompt
+    skill = next(s for s in load_skills() if s.name == "software-install")
+    assert "прямая просьба — это согласие" in skill.body, skill.body
+    assert "Godot" in skill.body and "Unity" in skill.body, skill.body
+    print("ok  ask_user: ответ возвращается агенту; прямая установка — согласие")
+
+
 def test_install_tools_are_registered() -> None:
     """Оба инструмента доступны агенту через общий реестр."""
     from nemus.core.tools.all import all_builtin_tools  # noqa: PLC0415
@@ -889,7 +924,7 @@ def test_install_policy_text() -> None:
         assert phrase in skill.body, (phrase, skill.body)
 
     prompt = build_system_prompt(Config(), ToolRegistry())
-    for phrase in ("install_verified", "предупреждение", "Сам не ищи пиратские сборки"):
+    for phrase in ("install_verified", "Прямое «установи", "пиратские сборки сам не ищи"):
         assert phrase in prompt, (phrase, prompt)
     print("ok  policy: скилл и промпт описывают безопасную установку")
 
@@ -920,6 +955,7 @@ def main() -> None:
         test_install_verified_requires_confirmation(root / "install")
         test_install_verified_reports_installer_failure(root / "install-failure")
         test_install_tools_are_registered()
+        test_ask_user_and_direct_install_policy()
         test_install_policy_text()
     print("все тесты установки прошли")
 

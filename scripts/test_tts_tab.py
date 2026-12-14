@@ -33,10 +33,20 @@ def main() -> int:
     app = QApplication.instance() or QApplication([])  # noqa: F841 — держим ссылку
     dlg = SettingsDialog(None, core=None)
 
-    # --- три движка с машинными id
+    # --- четыре движка с машинными id
     ids = [dlg.cb_tts_engine.itemData(i) for i in range(dlg.cb_tts_engine.count())]
-    assert ids == ["edge-tts", "openai", "system"], ids
+    assert ids == ["edge-tts", "silero", "openai", "system"], ids
     print(f"  движки: {ids}")
+
+    # --- silero: локальный фиксированный список с человеческими подписями
+    dlg.cb_tts_engine.setCurrentIndex(ids.index("silero"))
+    app.processEvents()
+    voices = [dlg.cb_tts_voice.itemData(i) for i in range(dlg.cb_tts_voice.count())]
+    assert "ru-RU-baya" in voices and len(voices) >= 5, voices
+    assert "silero" in dlg._tts_full_by_engine
+    label = dlg.cb_tts_voice.itemText(dlg.cb_tts_voice.findData("ru-RU-baya"))
+    assert "бая" in label, label
+    print(f"  silero: {len(voices)} голосов, подпись {label!r}")
 
     # --- openai: фиксированный список, сеть не нужна
     dlg.cb_tts_engine.setCurrentIndex(ids.index("openai"))

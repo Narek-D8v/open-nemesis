@@ -32,16 +32,16 @@ def test_skill_router() -> None:
     cfg = get_config(reload=True)
     skills = load_skills(cfg.skills.dir)
     names = {skill.name for skill in skills}
-    assert "pptx-design-styles" in names, "скилл презентаций должен находиться"
+    assert "frontend-slides" in names, "скилл презентаций должен находиться"
     assert match_skills("создай презентацию о пшенице", skills)[0].name == (
-        "pptx-design-styles"
+        "frontend-slides"
     )
     assert match_skills("нарисуй чиби-версию по фото", skills)[0].name == (
         "superimage-generator"
     )
     assert match_skills("сделай видео про кота", skills)[0].name == "hyperframes"
-    command = explicit_skill("/pptx-design-styles сделай колоду", skills)
-    assert command is not None and command.name == "pptx-design-styles"
+    command = explicit_skill("/frontend-slides сделай колоду", skills)
+    assert command is not None and command.name == "frontend-slides"
     assert explicit_skill("обычный текст", skills) is None
     print("ok  скиллы: авто-выбор по теме и команда /имя")
 
@@ -125,7 +125,7 @@ def test_telegram_skill_route() -> None:
     bot.config = get_config(reload=True)
     bot._skill_names = None
     assert bot._is_skill_command("/i-have-adhd"), "команда скилла должна доходить"
-    assert bot._is_skill_command("/pptx-design-styles сделай колоду")
+    assert bot._is_skill_command("/frontend-slides сделай колоду")
     assert not bot._is_skill_command("/start")
     assert not bot._is_skill_command("обычный текст")
     print("ok  Telegram: /имя скилла маршрутизируется в агента")

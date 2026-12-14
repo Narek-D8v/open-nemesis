@@ -303,8 +303,9 @@ def test_time_budget_stops_hung_provider() -> None:
         return iter([_chunk("ответ из резерва", finish="stop")])
 
     # время идёт по 120 с на попытку: первая съедает 120 с из бюджета 600 с,
-    # вторая уходит за потолок — фолбэк раньше 11-й попытки
-    ticks = iter([0.0, 120.0, 610.0])
+    # вторая уходит за потолок — фолбэк раньше 11-й попытки. Первые два
+    # значения — deadline и замер начала попытки (он пишется для latency).
+    ticks = iter([0.0, 0.0, 120.0, 610.0])
     litellm.completion = fake_completion
     try:
         with mock.patch("nemus.core.llm.time.sleep"), mock.patch(
@@ -336,8 +337,9 @@ def test_slow_first_attempt_still_retries() -> None:
         return iter([_chunk("успех после повтора", finish="stop")])
 
     # первая попытка заняла почти весь бюджет (500 с из 600) — при бюджете
-    # в 180 с повторов не было бы вообще
-    ticks = iter([0.0, 500.0])
+    # в 180 с повторов не было бы вообще. Первые два значения — deadline и
+    # замер начала попытки; после повтора — успех.
+    ticks = iter([0.0, 0.0, 500.0, 501.0])
     litellm.completion = fake_completion
     try:
         with mock.patch("nemus.core.llm.time.sleep"), mock.patch(
@@ -564,11 +566,55 @@ def test_all_targets_fail() -> None:
     except ProviderError as exc:
         assert "Все провайдеры недоступны" in str(exc), exc
         assert "gemini/primary" in str(exc) and "openai/backup" in str(exc), exc
-        # в сводке — число попыток, а не 11 копий одной ошибки
-        assert str(exc).count("недоступен") == 2, exc
+        # в сводке — по строке на модель, а не 11 копий одной ошибки; после
+        # штатных моделей могут добавиться запасные провайдеры с ключом
+        lines = [line for line in str(exc).splitlines() if "недоступен" in line]
+        models = [line.split(":", 1)[0] for line in lines]
+        assert len(lines) >= 2, exc
+        assert len(models) == len(set(models)), exc
     finally:
         litellm.completion = original
     print("ok  все провайдеры недоступны → одна сводная ProviderError")
+
+
+def test_spare_provider_after_503() -> None:
+    """503 у всех штатных моделей → запрос уходит на Groq, а не падает.
+
+    Регресс к "долго думает и выдаёт ошибку": Gemini под нагрузкой отдавал
+    503 на весь список, а ключ Groq в настройках простаивал.
+    """
+    calls: list[str] = []
+    original = litellm.completion
+    cfg = get_config()
+    groq = cfg.llm.providers.get("groq")
+    if groq is None:
+        from nemus.config import ProviderConfig
+
+        groq = ProviderConfig()
+        cfg.llm.providers["groq"] = groq
+    old_key = groq.api_key
+    groq.api_key = "test-key"
+    client = _client()
+
+    def fake_completion(**kwargs):
+        calls.append(kwargs["model"])
+        if kwargs["model"].startswith("groq/"):
+            return iter([_chunk("ответ Groq", finish="stop")])
+        raise RuntimeError("503 Service Unavailable: high demand")
+
+    litellm.completion = fake_completion
+    try:
+        with mock.patch("nemus.core.llm.time.sleep"):
+            events = list(client.stream(_messages()))
+    finally:
+        litellm.completion = original
+        groq.api_key = old_key
+
+    assert calls[:2] == ["gemini/primary", "gemini/primary"], calls
+    assert any(model.startswith("groq/") for model in calls), calls
+    final = [e for e in events if e.kind == "final"]
+    assert final and final[-1].response.content == "ответ Groq", events
+    print("ok  503 у всех штатных моделей → ответ с запасного Groq")
 
 
 def test_complete_retries_then_falls_back() -> None:
@@ -689,6 +735,7 @@ def main() -> int:
     test_midstream_after_text_resets_and_retries()
     test_midstream_after_text_resets_before_fallback()
     test_all_targets_fail()
+    test_spare_provider_after_503()
     test_complete_retries_then_falls_back()
     test_complete_no_fallback_for_fast_path()
     test_redact_headers()

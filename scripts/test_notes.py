@@ -143,6 +143,50 @@ def test_factory_wiring() -> None:
     assert r.ok and "инъекции" in r.content
 
 
+def test_fast_reply_note_capture() -> None:
+    """Быстрый путь не даёт инструментов: новый факт выписывается отдельным запросом."""
+    from nemus.core.agent import Agent
+    from nemus.core.permissions import PermissionManager
+
+    tmp = Path(tempfile.mkdtemp(prefix="nemus_notes_")) / "notes.md"
+    cfg = Config()
+    cfg.memory.notes = True
+    cfg.memory.notes_file = str(tmp)
+
+    class _Resp:
+        def __init__(self, content: str) -> None:
+            self.content = content
+
+    class _LLM:
+        def __init__(self, content: str) -> None:
+            self.content = content
+            self.calls: list = []
+
+        def complete(self, messages, **kwargs):  # noqa: ANN001, ARG002
+            self.calls.append(messages)
+            return _Resp(self.content)
+
+    llm = _LLM("Любит кофе без сахара")
+    agent = Agent(
+        config=cfg,
+        llm=llm,
+        registry=ToolRegistry(),
+        permissions=PermissionManager(cfg),
+    )
+    agent._capture_note("Кстати, я люблю кофе без сахара", "Запомнила.")
+    notes = NoteBook(tmp).notes()
+    assert len(notes) == 1 and "кофе" in notes[0], notes
+    assert llm.calls, "выжимка должна спрашивать модель"
+
+    llm.content = "НЕТ"
+    agent._capture_note("Привет, как дела?", "Хорошо, а у тебя?")
+    assert len(NoteBook(tmp).notes()) == 1, "«НЕТ» — ничего не пишем"
+
+    llm.content = "Любит кофе без сахара"
+    agent._capture_note("Я люблю кофе без сахара", "Да, помню.")
+    assert len(NoteBook(tmp).notes()) == 1, "уже записанное не дублируется"
+
+
 def main() -> int:
     tests = [
         test_notebook_add_and_read,
@@ -151,6 +195,7 @@ def main() -> int:
         test_prompt_includes_notes,
         test_prompt_without_notes_config,
         test_factory_wiring,
+        test_fast_reply_note_capture,
     ]
     for fn in tests:
         fn()

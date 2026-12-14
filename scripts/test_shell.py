@@ -64,6 +64,13 @@ def test_shell_autodetect(tool) -> None:
         )
         if "оболочка: bash" in result.content:
             check("run: bash реально выполнил", "POSIX_OK" in result.content, result.content[:200])
+
+        # Скрипты скиллов запускаются как «bash scripts/init-artifact.sh»:
+        # такой вызов обязан идти в Git Bash, а не в cmd/WSL.
+        detected = tool._resolve_shell("bash scripts/init-artifact.sh", "")
+        check("run: bash-скрипт уходит в Git Bash", detected == "bash", detected)
+        detected = tool._resolve_shell("scripts/init-artifact.sh", "")
+        check("run: .sh-файл уходит в Git Bash", detected == "bash", detected)
     else:
         print("[skip] Git Bash не найден — автовыбор оболочки не проверяем")
 

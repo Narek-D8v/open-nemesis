@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -309,27 +310,36 @@ def test_fast_paths() -> None:
         def stream(self, *args: object, **kwargs: object):
             raise AssertionError("быстрый путь не должен запускать агентский стрим")
 
-    cfg = Config()
-    cfg.llm.fast_model = "gemini/gemini-3.5-flash-lite"
-    fake = _FakeFastLLM()
-    agent = Agent(
-        cfg,
-        llm=fake,  # type: ignore[arg-type]
-        registry=ToolRegistry(),
-        permissions=PermissionManager(cfg),
-        memory=None,
-    )
-    events = list(agent.run("Что ты умеешь?"))
-    assert [e.kind for e in events] == ["final"], [e.kind for e in events]
-    assert events[0].text.startswith("Я умею"), events[0].text
-    assert len(fake.calls) == 1, fake.calls
-    messages, tools, kwargs = fake.calls[0]
-    assert tools is None, "в быстром пути не должно быть схем инструментов"
-    assert kwargs.get("attempts") == 1, kwargs
-    assert kwargs.get("model") == "gemini/gemini-3.5-flash-lite", kwargs
-    assert sum(len(str(m.content or "")) for m in messages) < 2500, [
-        len(str(m.content or "")) for m in messages
-    ]
+    # Личные данные пользователя (дневник, заметки, обиды) не должны влиять
+    # на проверку бюджета: тест измеряет промпт, а не текущее состояние файлов.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as raw:
+        tmp = Path(raw)
+        cfg = Config()
+        cfg.llm.fast_model = "gemini/gemini-3.5-flash-lite"
+        cfg.character.state_file = str(tmp / "emotions.json")
+        cfg.character.diary_file = str(tmp / "diary.md")
+        cfg.memory.notes_file = str(tmp / "notes.md")
+        fake = _FakeFastLLM()
+        agent = Agent(
+            cfg,
+            llm=fake,  # type: ignore[arg-type]
+            registry=ToolRegistry(),
+            permissions=PermissionManager(cfg),
+            memory=None,
+        )
+        events = list(agent.run("Что ты умеешь?"))
+        assert [e.kind for e in events] == ["final"], [e.kind for e in events]
+        assert events[0].text.startswith("Я умею"), events[0].text
+        assert len(fake.calls) == 1, fake.calls
+        messages, tools, kwargs = fake.calls[0]
+        assert tools is None, "в быстром пути не должно быть схем инструментов"
+        assert kwargs.get("attempts") == 1, kwargs
+        assert kwargs.get("model") == "gemini/gemini-3.5-flash-lite", kwargs
+        # характер с чувтами занимает ~1.7k, но в быстрый путь не должны
+        # попадать скиллы и схемы инструментов (полный промпт ~38k).
+        assert sum(len(str(m.content or "")) for m in messages) < 4000, [
+            len(str(m.content or "")) for m in messages
+        ]
 
     class _NoLLM:
         def complete(self, *args: object, **kwargs: object):
@@ -365,6 +375,35 @@ def test_fast_paths() -> None:
     print("ok  быстрый путь: обращение живо при характере, без модели — только без него")
 
 
+def test_topic_rules_are_conditional() -> None:
+    """Тяжёлые предметные правила не тратят контекст без повода."""
+    from nemus.core.agent import build_system_prompt
+
+    cfg = Config()
+    plain = build_system_prompt(cfg, ToolRegistry(), user_text="Подключись к моему миру")
+    heavy = (
+        "ВИДЕО (CRITICAL)",
+        "БРЕЙНШТОРМ КОНТЕНТА",
+        "ИЗОБРАЖЕНИЯ (CRITICAL)",
+        "Автоматизация Windows",
+        "MCP (Model Context Protocol)",
+    )
+    for marker in heavy:
+        assert marker not in plain, marker
+
+    cases = {
+        "Сделай видео про блины": ("ВИДЕО (CRITICAL)", "БРЕЙНШТОРМ КОНТЕНТА"),
+        "Нарисуй кота в шляпе": ("ИЗОБРАЖЕНИЯ (CRITICAL)",),
+        "Сыграй в игру и проедь маршрут": ("Автоматизация Windows",),
+        "Что такое MCP?": ("MCP (Model Context Protocol)",),
+    }
+    for text, markers in cases.items():
+        prompt = build_system_prompt(cfg, ToolRegistry(), user_text=text)
+        for marker in markers:
+            assert marker in prompt, (text, marker)
+    print("ok  тяжёлые правила (видео/контент/картинки/окна/MCP) — только по теме")
+
+
 def test_defaults_are_frugal() -> None:
     """Дефолты не должны провоцировать расход лимитов."""
     cfg = Config()
@@ -385,6 +424,7 @@ def main() -> int:
     test_promise_is_not_final()
     test_access_denial_is_not_final()
     test_fast_paths()
+    test_topic_rules_are_conditional()
     test_defaults_are_frugal()
     print("\nCONTEXT BUDGET TESTS PASSED")
     return 0

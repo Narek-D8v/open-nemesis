@@ -32,8 +32,12 @@ from nemus.core.language import (  # noqa: E402
     anti_reasoning_directive,
     detect_language,
     hallucination_guard_directive,
+    is_creation_request,
+    is_longform_request,
+    is_presentation_request,
     normalize,
     reply_language_directive,
+    requested_chapters,
     speech_language_code,
 )
 
@@ -50,7 +54,10 @@ def test_detect_language() -> None:
     assert detect_language("não, por favor") == "pt"
     assert detect_language("ça va, merci") == "fr"
     assert detect_language("Grüße, beißt nicht!") == "de"
-    print("ok  detect_language: ru/en/es/pt/fr/de/неизвестный")
+    # армянский алфавит раньше не считался ни кириллицей, ни латиницей
+    assert detect_language("Պատրաստիր ինձ շնորհանդես ֆիզիկայից") == "hy"
+    assert detect_language("Բարև, ինչպես ես") == "hy"
+    print("ok  detect_language: ru/en/es/pt/fr/de/hy/неизвестный")
 
 
 def test_reply_directives() -> None:
@@ -67,6 +74,9 @@ def test_reply_directives() -> None:
     detected = reply_language_directive(REPLY_AUTO, "en")
     assert "английском" in detected, detected
 
+    armenian = reply_language_directive(REPLY_AUTO, "hy")
+    assert "армянском" in armenian, armenian
+
     assert "рассуждения" in anti_reasoning_directive()
 
     # антигаллюцинация: realtime-модель не должна начинать разговор на тишине
@@ -82,6 +92,7 @@ def test_speech_codes_and_normalize() -> None:
     assert speech_language_code("en") == "en-US"
     assert speech_language_code("ru-RU") == "ru-RU"
     assert speech_language_code(REPLY_AUTO) == "ru-RU"
+    assert speech_language_code("hy") == "hy-AM"
     assert normalize("RU-ru") == "ru"
     assert normalize(None) == REPLY_AUTO
     assert normalize("Auto") == REPLY_AUTO
@@ -464,6 +475,13 @@ def test_quick_replies_and_simple_requests() -> None:
     assert not is_simple_request("Произнеси эту фразу через динамик")
     assert not is_simple_request("Прочитай вслух последний абзац")
     assert not is_simple_request("Повтори то, что ты сказала")
+    # просьба повторить неудавшуюся попытку — не светская реплика: быстрый
+    # путь без инструментов отвечает «файл не появится» вместо реальной работы
+    assert not is_simple_request("Попробуй снова")
+    assert not is_simple_request("Попробуй ещё раз")
+    assert not is_simple_request("Давай ещё раз")
+    assert not is_simple_request("Try again")
+    assert not is_simple_request("Retry")
     assert not is_simple_request("Доработай функцию парсинга")
     assert not is_simple_request("Поправь тесты в проекте")
     assert not is_simple_request("Обнови зависимости")
@@ -482,12 +500,98 @@ def test_quick_replies_and_simple_requests() -> None:
     # быстрый путь без списка отвечает общими словами и может обрываться
     assert not is_simple_request("Какие у тебя есть скиллы?")
     assert not is_simple_request("What skills do you have?")
+    # Minecraft/заход в мир — задача с инструментами, а не светская реплика:
+    # быстрый путь ответил «буду наводить порядки» и не вызвал mc_connect
+    assert not is_simple_request("заходи в мой мир")
+    assert not is_simple_request("Зайди в мой майнкрафт")
+    assert not is_simple_request("Подключись к моему миру")
+    assert not is_simple_request("join my minecraft world")
+    # whitelist: быстрый путь только для явно разрешённых реплик
+    assert not is_simple_request("А давай разберёмся")
+    assert not is_simple_request("ну что, пошли")
+    assert not is_simple_request("ну наконец-то")
+    assert not is_simple_request("hi there")
     assert looks_like_skills_question("Какие у тебя есть скиллы?")
     assert looks_like_skills_question("Покажи список скиллов")
     assert looks_like_skills_question("What skills do you have?")
     assert not looks_like_skills_question("Загрузи скилл pdf-reader")
     assert not looks_like_skills_question("Создай скилл для отчётов")
     print("ok  короткие реплики и простые запросы: ru + en")
+
+
+def test_creation_request_forms() -> None:
+    """Просьба через инфинитив тоже включает research и брейншторм.
+
+    В живом запросе «Можешь мне создать … игру …» не было ни «создай»,
+    ни «сделай» — распознавание не срабатывало, и агент сразу начал
+    производство без вопросов.
+    """
+    from nemus.core.language import (
+        explicit_game_engine,
+        is_game_request,
+    )
+
+    # уже названный движок — это требование, а не тема для уточнения
+    assert explicit_game_engine("Сделай игру на Godot") == "godot"
+    assert explicit_game_engine("сделай игру на юнити") == "unity"
+    assert explicit_game_engine("игра в браузере, пожалуйста") == "html5"
+    assert explicit_game_engine("сделай игру для веб") == "html5"
+    assert explicit_game_engine("сделай игру на html5") == "html5"
+    # «вебкамера» — не движок: совпадение внутри слова не считается
+    assert explicit_game_engine("сделай игру с вебкамерой") == ""
+    assert explicit_game_engine("сделай игру про кота") == ""
+
+    assert is_game_request(
+        "Можешь мне создать суперстомосферную черно-белую игру "
+        "по стилю лимбо где наш персонаж просто бегает по 2D миру"
+    )
+    assert is_game_request("Сделай игру про кота")
+    assert not is_game_request("Напиши скрипт для отчёта")
+    assert not is_game_request("Установи игру из Steam")
+    assert is_creation_request(
+        "Можешь мне создать суперстомосферную черно-белую игру "
+        "по стилю лимбо где наш персонаж просто бегает по 2D миру"
+    )
+    assert is_creation_request("Можешь сделать мне игру про кота?")
+    assert is_creation_request("Сможешь написать скрипт для отчёта?")
+    assert is_creation_request("Хочу, чтобы ты нарисовал постер")
+    # отчёт о прошлой работе и бытовые действия — не создающая задача
+    assert not is_creation_request("Какую игру ты сделала?")
+    assert not is_creation_request("Сделай громче")
+    assert not is_creation_request("Создай папку projects")
+    # художественная проза — тоже создание артефакта, а не болтовня
+    assert is_creation_request("напиши фанфик на 135 глав")
+    assert is_creation_request("напиши роман")
+    assert is_creation_request("напиши повесть")
+    # «романтический» — не «роман», «notebook» — не книга
+    assert not is_creation_request("сделай романтический ужин")
+    assert not is_creation_request("напиши в notebook")
+    # армянский промпт: «պատրաստիր շնորհանդես» — тоже создающая задача
+    assert is_creation_request("Պատրաստիր շնորհանդես ֆիզիկայից")
+    assert is_presentation_request("Պատրաստիր շնորհանդես ֆիզիկայից")
+    assert is_presentation_request("сделай презентацию про физику")
+    assert is_presentation_request("make a slide deck about physics")
+    assert not is_presentation_request("напиши скрипт для отчёта")
+    print("ok  создающая задача: инфинитив («создать/сделать») тоже распознаётся")
+
+
+def test_longform_requests() -> None:
+    """Длинная проза не должна сдаваться коротким ответом или синопсисом."""
+    assert is_longform_request("напиши фанфик на 135 глав")
+    assert is_longform_request("напиши роман")
+    assert is_longform_request("напиши повесть")
+    assert is_longform_request("напиши рассказ на 10 страниц")
+    assert is_longform_request("write a 20 chapter story")
+    assert requested_chapters("напиши фанфик на 135 глав") == 135
+    assert requested_chapters("write 12 chapters") == 12
+    assert requested_chapters("напиши фанфик") == 0
+    # короткие формы — не длинная проза, файл им не обязателен
+    assert not is_longform_request("напиши стих")
+    assert not is_longform_request("напиши письмо")
+    assert not is_longform_request("напиши рассказ")
+    assert not is_longform_request("продолжи историю")
+    assert not is_longform_request("напиши романтическую записку")
+    print("ok  длинная проза: фанфик/роман/главы распознаются, стих и письмо — нет")
 
 
 def test_promise_and_deferral() -> None:
@@ -550,7 +654,64 @@ def test_access_denial_is_detected() -> None:
     )
     assert not looks_like_access_denial("Нет доступа к системному файлу.")
     assert not looks_like_access_denial("Готово: доступ к папке восстановлен.")
+    # отказ от голоса — тоже не ответ: озвучка включается сама
+    assert looks_like_access_denial(
+        "Я же текстовый ассистент, у меня лапки и клавиатура!"
+    )
+    assert looks_like_access_denial("У меня нет голосовых ответов в Telegram.")
+    assert looks_like_access_denial("Я умею только писать.")
+    assert looks_like_access_denial("Представляй мой голос сама.")
+    assert looks_like_access_denial(
+        "В Telegram у меня нет функции отправки реальных голосовых сообщений — "
+        "я пишу текст, а озвучивает его приложение на твоём конце. "
+        "Говорить я могу только буквами. Чем займёмся?"
+    )
+    assert looks_like_access_denial("Не могу отправить голосовое, извини.")
+    assert not looks_like_access_denial("Сейчас скажу это голосом.")
     print("ok  отказ «нет доступа к устройству» распознаётся отдельно")
+
+
+def test_task_substitution_is_detected() -> None:
+    """Запрос «открой игру» не должен завершаться отчётом о старом скрипте."""
+    from nemus.core.language import is_task_substitution
+
+    ask = "Запусти Роблокс, будем вместе учится водить машину"
+    stale = (
+        "Готово! Я написала и запустила анти-афк скрипт на Python (antiafk.py). "
+        "Он каждые 30 секунд двигает мышь. Путь: D:/Nemesis/data/ws/antiafk.py."
+    )
+    assert is_task_substitution(ask, stale), "ответ не по теме должен ловиться"
+    assert not is_task_substitution(
+        ask, "Запустила Roblox, окно уже открыто. Погнали водить машину!"
+    )
+    # про скрипт просили именно эту задачу — ответ по делу
+    assert not is_task_substitution("Напиши и запусти анти-афк скрипт", stale)
+    # просьба упомянута в ответе — подмены нет
+    assert not is_task_substitution(
+        "Открой ютуб", "Открыла ютуб. Кстати, анти-афк скрипт всё ещё работает."
+    )
+    assert not is_task_substitution("Как дела?", "Нормально, сижу тут.")
+    print("ok  подмена задачи прошлым скриптом распознаётся")
+
+
+def test_voice_request_skips_fast_path() -> None:
+    """Просьба сказать голосом не уходит в светской быстрый путь."""
+    from nemus.core.language import is_simple_request
+    from nemus.core.telegram_voice import asks_for_voice
+
+    for phrase in (
+        "скажи голосом",
+        "ответь голосовым",
+        "озвучь это",
+        "хочу услышать тебя",
+        "скажи своим голосом",
+        "поговори со мной голосом",
+    ):
+        assert asks_for_voice(phrase), phrase
+        # быстрый путь берётся только когда просьбы о голосе нет
+        assert not (is_simple_request(phrase) and not asks_for_voice(phrase))
+    assert not asks_for_voice("как дела?")
+    print("ok  просьба голосом обходит быстрый путь")
 
 
 def test_agent_stop_after_delta() -> None:
@@ -661,8 +822,12 @@ def main() -> int:
         test_i18n,
         test_gui_language_switch,
         test_quick_replies_and_simple_requests,
+        test_creation_request_forms,
+        test_longform_requests,
         test_promise_and_deferral,
         test_access_denial_is_detected,
+        test_task_substitution_is_detected,
+        test_voice_request_skips_fast_path,
         test_agent_stop_after_delta,
         test_agent_stop_finalizes_tool_calls,
     )

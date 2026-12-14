@@ -11,7 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -31,6 +31,9 @@ from nemus.core.providers.hf_catalog import (  # noqa: E402
     group_hf_files,
     parse_hf_search,
 )
+from nemus.core.telegram_admin_chat import AdminChatService  # noqa: E402
+from nemus.core.telegram_files import TelegramFiles  # noqa: E402
+from nemus.core.telegram_users import TelegramUserData  # noqa: E402
 from nemus.core.telegram_webapp import WebAppServer, validate_init_data  # noqa: E402
 from nemus.core.webapp_tunnel import (  # noqa: E402
     CloudflaredTunnel,
@@ -60,19 +63,25 @@ def _request(
     init_data: str = "",
     method: str = "GET",
     payload: dict | None = None,
+    raw: bytes | None = None,
+    extra: dict[str, str] | None = None,
+    binary: bool = False,
 ) -> tuple[int, dict | str]:
     headers = {"X-Telegram-Init-Data": init_data}
-    body = None
+    body = raw
     if payload is not None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
+    headers.update(extra or {})
     request = Request(url, data=body, headers=headers, method=method)
     try:
         with urlopen(request, timeout=5) as response:
-            raw = response.read().decode("utf-8")
+            if binary:
+                return response.status, response.read()
+            body_text = response.read().decode("utf-8")
             if "application/json" in (response.headers.get("Content-Type") or ""):
-                return response.status, json.loads(raw)
-            return response.status, raw
+                return response.status, json.loads(body_text)
+            return response.status, body_text
     except Exception as exc:  # noqa: BLE001
         status = getattr(exc, "code", 0)
         raw = getattr(exc, "read", lambda: b"")().decode("utf-8")
@@ -188,6 +197,24 @@ def test_http() -> None:
         assert any(field["id"] == "ch_playfulness" for field in character["fields"])
         assert any(field["id"] == "ch_advanced" for field in character["fields"])
         assert any(field["id"] == "ch_prompt" for field in character["fields"])
+        assert any(field["id"] == "ch_quiet_enabled" for field in character["fields"])
+        rituals = next(
+            section for section in payload["sections"] if section["id"] == "rituals"
+        )
+        assert any(field["id"] == "rit_quiet_enabled" for field in rituals["fields"])
+        assert any(field["id"] == "rit_dreams" for field in rituals["fields"])
+        status, payload = _request(
+            base + "/api/settings",
+            init_data=init,
+            method="POST",
+            payload={
+                "section": "rituals",
+                "field": "rit_dreams",
+                "value": "false",
+            },
+        )
+        assert status == 200 and payload["ok"] is True, payload
+        assert cfg.rituals.dreams is False
         status, payload = _request(
             base + "/api/settings",
             init_data=init,
@@ -632,10 +659,218 @@ def test_gguf_split() -> None:
     print("ok  GGUF: разбитые шарды проверяются и склеиваются")
 
 
+def test_admin_chat_polling_is_resilient() -> None:
+    """Админ-чат не должен залипать на одном запросе и возвращении в таб."""
+    webapp = Path(__file__).resolve().parent.parent / "nemus" / "core" / "webapp"
+    page = (webapp / "chats.html").read_text(encoding="utf-8")
+    script = (webapp / "chats.js").read_text(encoding="utf-8")
+    assert "/webapp/chats.js" in page, "JS админ-чата не подключён"
+    assert "AbortController" in script, "запросы админ-чата висят без таймаута"
+    assert "visibilitychange" in script, "нет мгновенного обновления при возврате в таб"
+    assert "setInterval" in script, "периодический опрос отключён"
+    print("ok  админ-чат: опрос с таймаутом и обновлением при возврате в таб")
+
+
+def test_files_transfer() -> None:
+    """Большие файлы: куски, докачка, Range, ссылки и запись в историю."""
+    cfg = Config()
+    cfg.telegram.token = "123:secret"
+    cfg.telegram.allowed_users = [7]
+    cfg.telegram.admin_user_id = 7
+    cfg.telegram.web_app_url = "https://example.test"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        store = TelegramUserData(root)
+        store.ensure(7, chat_id=7)
+        chat = AdminChatService(cfg, store=store)
+        server = WebAppServer(cfg, port=0, admin_chat=chat)
+        server.files = TelegramFiles(cfg, root=root)
+        assert server.start(), "сервер должен подняться на свободном порту"
+        base = f"http://127.0.0.1:{server.bound_port}"
+        key = server.settings.admin_chat_key()
+        assert key, "ключ админки не выведен — страницу не открыть"
+        auth = {"X-Nemus-Admin-Key": key}
+        upload = (
+            base
+            + "/api/admin/upload?user=7&box=incoming&name="
+            + quote("big.bin")
+        )
+        try:
+            status, page = _request(base + "/files")
+            assert status == 200 and "/webapp/files.js" in str(page)
+            for asset in ("files.css", "files.js"):
+                status, _ = _request(base + "/webapp/" + asset)
+                assert status == 200, asset
+
+            # Запрос снаружи (через туннель) без ключа не должен видеть файлы;
+            # с 127.0.0.1 админка пускает без ключа намеренно.
+            status, _ = _request(
+                base + "/api/admin/files?user=7",
+                extra={"X-Forwarded-For": "203.0.113.9"},
+            )
+            assert status == 403, "список файлов открыт без ключа"
+            status, payload = _request(base + "/api/admin/files?user=7", extra=auth)
+            assert status == 200 and payload["incoming"] == []
+            assert payload["limit"] > 0
+
+            status, payload = _request(
+                upload + "&offset=0", method="PUT", raw=b"12345", extra=auth
+            )
+            assert status == 200 and payload["offset"] == 5, payload
+            # Повтор куска не задваивает данные: сервер возвращает своё смещение.
+            status, payload = _request(
+                upload + "&offset=0", method="PUT", raw=b"12345", extra=auth
+            )
+            assert status == 409 and payload["offset"] == 5, payload
+            status, payload = _request(upload, extra=auth)
+            assert payload["offset"] == 5 and not payload["done"]
+            status, payload = _request(
+                upload + "&offset=5", method="PUT", raw=b"67890", extra=auth
+            )
+            assert status == 200 and payload["offset"] == 10
+
+            status, payload = _request(
+                base + "/api/admin/upload/finish",
+                method="POST",
+                payload={"user": 7, "box": "incoming", "name": "big.bin", "size": 10},
+                extra=auth,
+            )
+            assert status == 200 and payload["file"]["size"] == 10, payload
+            target = root / "7" / "incoming" / "big.bin"
+            assert target.read_bytes() == b"1234567890"
+            assert not (root / "7" / "incoming" / "big.bin.part").exists()
+            # Немуся должна узнать о файле без напоминания владельца.
+            history = store.messages(7)
+            assert "big.bin" in history[-1]["text"] and history[-1]["role"] == "user"
+
+            status, payload = _request(base + "/api/admin/files?user=7", extra=auth)
+            assert [item["name"] for item in payload["incoming"]] == ["big.bin"]
+
+            status, body = _request(
+                base + "/api/admin/file?user=7&box=incoming&name=big.bin",
+                extra=auth,
+                binary=True,
+            )
+            assert status == 200 and body == b"1234567890"
+            status, body = _request(
+                base + "/api/admin/file?user=7&box=incoming&name=big.bin",
+                extra={**auth, "Range": "bytes=2-4"},
+                binary=True,
+            )
+            assert status == 206 and body == b"345", (status, body)
+
+            # Личная ссылка из /files: своя папка без админского ключа.
+            outside = {"X-Forwarded-For": "203.0.113.9"}
+            personal = server.files.user_token(7)
+            status, payload = _request(
+                base + "/api/admin/files?u=" + personal, extra=outside
+            )
+            assert status == 200 and payload["user"] == 7, payload
+            status, _ = _request(
+                base + "/api/admin/files?u=" + personal + "&user=8", extra=outside
+            )
+            assert status == 403, "личная ссылка открыла чужую папку"
+            status, _ = _request(
+                base + "/api/admin/files?u=" + personal[:-1] + "0", extra=outside
+            )
+            assert status == 403, "подделанный личный токен пустил к файлам"
+            personal_upload = (
+                base + "/api/admin/upload?box=outbox&name=" + quote("from-her.bin")
+            )
+            personal_headers = {**outside, "X-Nemus-Files-Token": personal}
+            status, payload = _request(
+                personal_upload + "&offset=0",
+                method="PUT",
+                raw=b"hello",
+                extra=personal_headers,
+            )
+            assert status == 200 and payload["offset"] == 5, payload
+            status, payload = _request(
+                base + "/api/admin/upload/finish",
+                method="POST",
+                payload={"box": "outbox", "name": "from-her.bin", "size": 5},
+                extra=personal_headers,
+            )
+            assert status == 200 and payload["file"]["size"] == 5, payload
+            assert (root / "7" / "outbox" / "from-her.bin").read_bytes() == b"hello"
+            status, body = _request(
+                base + "/api/admin/file?box=outbox&name=from-her.bin",
+                extra=personal_headers,
+                binary=True,
+            )
+            assert status == 200 and body == b"hello"
+            status, payload = _request(
+                base + "/api/admin/files/delete",
+                method="POST",
+                payload={"box": "outbox", "name": "from-her.bin"},
+                extra=personal_headers,
+            )
+            assert status == 200 and payload["deleted"] is True
+            assert not (root / "7" / "outbox" / "from-her.bin").exists()
+
+            token = server.files.share_token(target)
+            status, body = _request(base + "/f/" + token, binary=True)
+            assert status == 200 and body == b"1234567890"
+            # последний символ обязан отличаться, иначе «подделка» == токен
+            forged = token[:-1] + ("0" if token[-1] != "0" else "1")
+            status, _ = _request(base + "/f/" + forged, binary=True)
+            assert status == 404, "подделанный токен отдал файл"
+
+            status, payload = _request(
+                base + "/api/admin/files/delete",
+                method="POST",
+                payload={"user": 7, "box": "incoming", "name": "big.bin"},
+                extra=auth,
+            )
+            assert status == 200 and payload["deleted"] is True
+            assert not target.exists()
+            assert not server.files.resolve_token(token)
+        finally:
+            server.stop()
+    print("ok  страница файлов: куски, докачка, Range и ссылки")
+
+
+def test_restart_endpoint() -> None:
+    """Кнопка перезапуска: только админ, ответ до остановки процесса."""
+    cfg = Config()
+    cfg.telegram.token = "123:secret"
+    cfg.telegram.allowed_users = [7, 8]
+    cfg.telegram.admin_user_id = 7
+    calls: list[bool] = []
+    server = WebAppServer(cfg, port=0, restart_func=lambda: calls.append(True))
+    assert server.start(), "сервер должен подняться на свободном порту"
+    base = f"http://127.0.0.1:{server.bound_port}"
+    try:
+        status, html = _request(base + "/")
+        assert status == 200 and 'id="restart-btn"' in str(html)
+        status, _ = _request(
+            base + "/api/restart",
+            init_data=_init_data(cfg.telegram.token, 8),
+            method="POST",
+            payload={},
+        )
+        assert status == 403, status
+        assert calls == []
+        status, payload = _request(
+            base + "/api/restart",
+            init_data=_init_data(cfg.telegram.token, 7),
+            method="POST",
+            payload={},
+        )
+        assert status == 202 and payload["ok"] is True, payload
+        assert calls == [True]
+    finally:
+        server.stop()
+    print("ok  перезапуск: только админ, ответ до остановки")
+
+
 def main() -> None:
+    test_admin_chat_polling_is_resilient()
+    test_files_transfer()
     test_signature()
     test_tunnel_helpers()
     test_http()
+    test_restart_endpoint()
     test_download_manager()
     test_local_management()
     test_gguf_split()

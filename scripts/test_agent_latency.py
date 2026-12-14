@@ -12,13 +12,22 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from bench_agent_latency import (  # noqa: E402
+    test_minecraft_join_request_uses_full_cycle,
+    test_retry_request_uses_full_cycle,
     test_simple_request_uses_fast_path_with_character_enabled,
+    test_user_name_rule_reaches_both_prompts,
 )
 
 
 def main() -> int:
     test_simple_request_uses_fast_path_with_character_enabled()
     print("ok  простая реплика: final без tool_call, быстрый путь, характер включён")
+    test_retry_request_uses_full_cycle()
+    print("ok  повтор попытки: полный цикл, а не быстрый ответ без инструментов")
+    test_minecraft_join_request_uses_full_cycle()
+    print("ok  заход в Minecraft: полный цикл с инструментами")
+    test_user_name_rule_reaches_both_prompts()
+    print("ok  имя из заметок: обязательное правило в полном и быстром промпте")
     return 0
 
 

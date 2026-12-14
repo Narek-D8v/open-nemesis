@@ -39,7 +39,58 @@ class FakeStream:
         return x, None
 
 
+def test_ask_callback_reaches_agent() -> None:
+    """LOCAL LIVE обязан пробрасывать ask_user в агента, иначе вопрос висит."""
+    from unittest import mock
+
+    from nemus.config import get_config
+    from nemus.core.permissions import PermissionManager
+    from nemus.core.tools.registry import ToolRegistry
+    from nemus.voice import local_live as ll
+    from nemus.voice.realtime.base import RealtimeCallbacks
+
+    seen: dict[str, object] = {}
+
+    def answer(question: str, options: list[str]) -> str:
+        return options[0]
+
+    def fake_agent(**kwargs: object) -> mock.Mock:
+        seen.update(kwargs)
+        return mock.Mock()
+
+    cfg = get_config()
+    callbacks = RealtimeCallbacks(
+        on_state=lambda s: None,
+        on_user_text=lambda t: None,
+        on_assistant_text=lambda t: None,
+        on_error=lambda m: None,
+    )
+    with (
+        mock.patch.object(ll, "Agent", side_effect=fake_agent),
+        mock.patch.object(ll, "Recorder"),
+        mock.patch.object(ll, "TTSEngine"),
+        mock.patch.object(ll, "STTEngine"),
+        mock.patch.object(ll, "create_noise_reducer"),
+    ):
+        session = ll.LocalLiveSession(
+            config=cfg,
+            callbacks=callbacks,
+            registry=ToolRegistry(),
+            permissions=PermissionManager(cfg),
+            confirm=None,
+            ask=answer,
+            llm=None,
+            memory=None,
+        )
+        session._running = False  # запустить _loop без микрофона и бесконечного цикла
+        session._loop()
+
+    assert seen.get("ask") is answer, f"ask не дошёл до Agent: {list(seen)}"
+    print("ok  LOCAL LIVE: ask_user доходит до Agent")
+
+
 def main() -> None:
+    test_ask_callback_reaches_agent()
     import nemus.voice.audio as audio_mod
 
     audio_mod.sd.InputStream = FakeStream

@@ -107,6 +107,8 @@ class FakeGitHub(GitHubClient):
         self.found = found or {}
         self.read_calls: list[str] = []
         self.fail_on: str = ""
+        #: ответы публичного индекса skills.sh (по умолчанию пусто — без сети)
+        self.index_results: list[dict[str, object]] = []
 
     def repo_info(self, repo: str) -> dict[str, object]:
         if repo not in self.repos:
@@ -133,6 +135,11 @@ class FakeGitHub(GitHubClient):
             if query.startswith(key):
                 return repos[:limit]
         return []
+
+    def search_skills_index(
+        self, query: str, limit: int = 40
+    ) -> list[dict[str, object]]:
+        return self.index_results[:limit]
 
 
 def _client() -> FakeGitHub:
@@ -233,6 +240,35 @@ def test_search_and_recommended() -> None:
     except StoreError:
         pass
     print("ok  поиск по репозиториям и случайные рекомендуемые")
+
+
+def test_search_index(tmp: Path) -> None:
+    """Скилл из репозитория без тем GitHub находится через индекс skills.sh."""
+    client = _client()
+    client.index_results = [
+        {
+            "source": "acme/skills",
+            "skillId": "excel",
+            "name": "excel-report",
+            "installs": 10,
+        },
+        # не-GitHub источник индекс тоже отдаёт, но ставить его мы не умеем
+        {"source": "skills.volces.com/story-cog", "skillId": "story-cog"},
+    ]
+    found = search(client, "fanfiction")
+    assert [skill.name for skill in found] == ["excel-report"], found
+    card = found[0]
+    assert card.repo == "acme/skills" and card.path == "excel"
+    assert card.files == (), "карточка индекса не должна читать GitHub заранее"
+    assert not is_installed(card, tmp)
+
+    # при установке папка и файлы находятся по имени скилла
+    installed = install(card, tmp, client)
+    assert installed.name == "excel-report", installed.name
+    assert (tmp / "excel-report" / "SKILL.md").is_file()
+    assert (tmp / "excel-report" / "reference.md").is_file()
+    assert is_installed(card, tmp), "установленный скилл из индекса не отмечен"
+    print("ok  индекс skills.sh: поиск без тем GitHub и установка по имени")
 
 
 def test_install(tmp: Path) -> None:
@@ -1342,11 +1378,83 @@ def test_gui(tmp: Path) -> None:
     )
 
 
+def test_install_command(tmp: Path) -> None:
+    """Установка командой Claude/npx: разбор, --skill, --plugin, повторы."""
+    from nemus.core.skill_install import (
+        install_from_command,
+        looks_like_install_command,
+        parse_install_command,
+    )
+
+    # ровно команда из запроса: запускатор, флаги и глобальный профиль
+    request = parse_install_command(
+        "npx -y skills add serejaris/kimi-skills --skill fanfiction "
+        "--agent claude-code -g"
+    )
+    assert request.repo == "serejaris/kimi-skills", request
+    assert request.skills == ("fanfiction",), request.skills
+    assert request.ref == "" and request.path == "" and request.plugin == ""
+
+    # ссылка на GitHub, подпапка и ветка
+    request = parse_install_command(
+        "https://github.com/acme/skills/tree/main/skills/pdf"
+    )
+    assert (request.repo, request.ref, request.path) == (
+        "acme/skills",
+        "main",
+        "skills/pdf",
+    ), request
+    # короткая форма через /skills add и имена позиционно
+    request = parse_install_command("/skills add acme/skills pdf-tools")
+    assert request.repo == "acme/skills" and request.skills == ("pdf-tools",), request
+
+    # обычная просьба не должна выполняться вслепую
+    assert looks_like_install_command(
+        "npx -y skills add acme/skills --skill pdf-tools"
+    )
+    assert looks_like_install_command("skills add acme/skills")
+    assert not looks_like_install_command("поставь скилл для фанфиков")
+
+    client = _client()
+    result = install_from_command(
+        "npx -y skills add acme/skills --skill pdf-tools --agent claude-code -g",
+        tmp,
+        client,
+    )
+    assert [skill.name for skill in result.skills] == ["pdf-tools"], result
+    assert (tmp / "pdf-tools" / "scripts" / "merge.py").is_file(), "файлы не скачались"
+
+    # повтор не перезаписывает свою версию
+    again = install_from_command("skills add acme/skills -s pdf-tools", tmp, client)
+    assert again.skipped == ["pdf-tools"] and not again.skills, again
+
+    # неизвестное имя — ошибка со списком доступных
+    try:
+        install_from_command("skills add acme/skills --skill nope", tmp, client)
+        raise AssertionError("неизвестный скилл должен давать StoreError")
+    except StoreError as exc:
+        assert "nope" in str(exc) and "pdf-tools" in str(exc), exc
+
+    # плагин целиком: скиллы и команды в одной папке
+    plugins_dir = tmp.parent / "install_plugins"
+    installed = install_from_command(
+        "npx -y skills add acme/pack --plugin tools", plugins_dir, client
+    )
+    assert installed.plugins == ["tools"], installed
+    assert (plugins_dir / "tools" / ".claude-plugin" / "plugin.json").is_file()
+    assert "tools:hello" in {
+        skill.name for skill in load_skills(plugins_dir, builtin=False)
+    }
+    print("ok  команда Claude/npx: разбор, --skill, --plugin, повтор и ошибки")
+
+
 def main() -> None:
     tmp = Path(tempfile.mkdtemp(prefix="nemus_store_"))
     try:
+        test_install_command(tmp / "commands")
         test_catalog()
         test_search_and_recommended()
+        test_search_index(tmp / "skills_index")
         test_install(tmp / "skills1")
         test_remove(tmp / "skills_rm")
         test_update(tmp / "skills_upd")

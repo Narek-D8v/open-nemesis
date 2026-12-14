@@ -128,6 +128,56 @@ def test_simple_request_uses_fast_path_with_character_enabled() -> None:
     )
 
 
+def test_retry_request_uses_full_cycle() -> None:
+    """«Попробуй снова» обязано идти в полный цикл с инструментами."""
+    cfg = _isolated_config()
+    llm = StubLLM()
+    agent = build_agent(cfg, llm)
+    events = list(agent.run("Попробуй снова", stop=None))
+    finals = [event.text for event in events if event.kind == "final"]
+    assert finals, "агент не вернул финальный ответ"
+    assert llm.stream_calls >= 1, (
+        "просьба повторить ушла в быстрый путь без инструментов"
+    )
+    assert finals[-1] == FULL_REPLY, finals
+
+
+def test_minecraft_join_request_uses_full_cycle() -> None:
+    """«Заходи в мой мир» должно вызывать инструменты, а не болтать."""
+    cfg = _isolated_config()
+    llm = StubLLM()
+    agent = build_agent(cfg, llm)
+    events = list(agent.run("заходи в мой мир", stop=None))
+    finals = [event.text for event in events if event.kind == "final"]
+    assert finals and llm.stream_calls >= 1, (
+        "просьба зайти в мир ушла в быстрый путь без инструментов"
+    )
+
+
+def test_user_name_rule_reaches_both_prompts() -> None:
+    """Имя из заметок должно быть обязательным правилом, а не просто фактом."""
+    cfg = _isolated_config()
+    notes = Path(tempfile.gettempdir()) / f"nemus_names_{uuid.uuid4().hex}.md"
+    notes.write_text(
+        "# Заметки о пользователе\n\n"
+        "- 2026-11-10 00:00 — Пользователя зовут Нарек, можно называть Нар.\n",
+        encoding="utf-8",
+    )
+    cfg.memory.notes = True
+    cfg.memory.notes_file = str(notes)
+    llm = StubLLM()
+    agent = build_agent(cfg, llm)
+
+    for prompt in (agent._compose_system(), agent._fast_messages()[0].content):
+        assert "ИМЯ ПОЛЬЗОВАТЕЛЯ" in str(prompt), prompt
+        assert "«Нарек»" in str(prompt), prompt
+        assert "«Нар»" in str(prompt), prompt
+
+    list(agent.run("Привет", stop=None))
+    assert llm.last_messages is not None
+    assert "«Нарек»" in str(llm.last_messages[0].content)
+
+
 def _instrument(agent: Agent) -> dict[str, float]:
     """Подсчитать время фаз полного цикла, не меняя код агента."""
     timings = dict.fromkeys(_PHASES, 0.0)

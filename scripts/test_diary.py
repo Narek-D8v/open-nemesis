@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -24,6 +26,22 @@ from nemus.core.tools.registry import ToolRegistry  # noqa: E402
 def _book() -> tuple[DiaryBook, Path]:
     path = Path(tempfile.mkdtemp(prefix="nemus_diary_")) / "diary.md"
     return DiaryBook(path), path
+
+
+def _open_state(cfg: Config, path: Path, **values) -> None:
+    """Состояние с открытым доступом: доверие и привязанность высокие."""
+    cfg.character.state_file = str(path)
+    data = {
+        "mood": 20,
+        "energy": 60,
+        "trust": 95,
+        "hurt": 0,
+        "warmth": 80,
+        "attachment": 95,
+        "updated_at": time.time(),
+    }
+    data.update(values)
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
 
 def test_diary_add_and_read() -> None:
@@ -114,6 +132,15 @@ def test_diary_tools() -> None:
     assert r.ok and "одиноко" in r.content
     r = tools["read_diary"].execute(query="счастье")
     assert r.ok and "нет" in r.content.lower()
+
+    class ClosedBoundary:
+        def access_now(self) -> str:
+            return "refuse"
+
+    tools["read_diary"].boundary = ClosedBoundary()
+    r = tools["read_diary"].execute()
+    assert not r.ok and "закрыт" in r.content.lower()
+    tools["read_diary"].boundary = None
     for tool in tools.values():
         tool.diary = None
     assert not tools["write_diary"].execute(text="тест").ok
@@ -126,6 +153,7 @@ def test_diary_in_prompt() -> None:
     cfg = Config()
     cfg.character.diary = True
     cfg.character.diary_file = str(path)
+    _open_state(cfg, path.with_name("emotions.json"))
     registry = ToolRegistry()
     registry.register_many(diary_tools())
     for tool in registry:
@@ -145,12 +173,29 @@ def test_empty_diary_is_noticed_in_prompt() -> None:
     cfg = Config()
     cfg.character.diary = True
     cfg.character.diary_file = str(path)
+    _open_state(cfg, path.with_name("emotions.json"))
     registry = ToolRegistry()
     registry.register_many(diary_tools())
     prompt = build_system_prompt(cfg, registry)
     assert "пока нет записей" in prompt
     assert "write_diary" in prompt
     print("ok  дневник: пустой дневник виден в промпте и его можно начать")
+
+
+def test_closed_diary_does_not_enter_prompt() -> None:
+    book, path = _book()
+    book.add("Это секрет, который не должен попасть в чат.")
+    cfg = Config()
+    cfg.character.diary = True
+    cfg.character.diary_file = str(path)
+    _open_state(cfg, path.with_name("emotions.json"), trust=40, attachment=40)
+    registry = ToolRegistry()
+    registry.register_many(diary_tools())
+    prompt = build_system_prompt(cfg, registry)
+    assert "Это секрет" not in prompt
+    assert "закрыт" in prompt.lower()
+    assert "тот же отказ" in prompt
+    print("ok  дневник: при закрытом доступе записи не попадают в промпт")
 
 
 def test_diary_generation_can_stay_silent() -> None:
@@ -222,6 +267,7 @@ def main() -> int:
     test_diary_tools()
     test_diary_in_prompt()
     test_empty_diary_is_noticed_in_prompt()
+    test_closed_diary_does_not_enter_prompt()
     test_diary_generation_can_stay_silent()
     test_manager_writes_diary_on_strong_feeling()
     print("\nDIARY TESTS PASSED")

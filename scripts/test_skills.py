@@ -20,6 +20,7 @@ from nemus.core.factory import _apply_skills, _inject_settings, build_core  # no
 from nemus.core.skills import (  # noqa: E402
     get_skill,
     load_skills,
+    match_skills,
     parse_skill,
     remove_skill,
     save_skill,
@@ -112,12 +113,42 @@ def test_save_and_load(tmp: Path) -> None:
     print("ok  save/load: запись, файлы, отключение, валидация")
 
 
+def test_fiction_skill_routing() -> None:
+    """«Напиши фанфик» находит fanfiction, а не code-craft."""
+    root = Path(tempfile.mkdtemp(prefix="nemus_fiction_"))
+    try:
+        save_skill(
+            "fanfiction",
+            "Fanfiction and derivative creative writing",
+            "Пиши главы в файл.",
+            root,
+        )
+        save_skill(
+            "code-craft",
+            "Инженерное написание кода",
+            "Пиши код и тесты.",
+            root,
+        )
+        skills = load_skills(root, builtin=False)
+        assert [
+            s.name for s in match_skills("напиши фанфик на 135 глав", skills)
+        ] == ["fanfiction"]
+        assert [s.name for s in match_skills("напиши код", skills)] == ["code-craft"]
+        assert match_skills("напиши романтическую записку", skills) == []
+        found = [s.name for s in search_skills("фанфик", skills)]
+        assert found and found[0] == "fanfiction", found
+        print("ok  фанфик: авто-загрузка fanfiction, code-craft только для кода")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def test_prompt_block(tmp: Path) -> None:
     save_skill("pdf-tools", "Склейка PDF-файлов", "Инструкция.", tmp)
     cfg = _cfg_for(tmp)
     prompt = build_system_prompt(cfg, ToolRegistry())
     assert "Скиллы (формат Claude Agent Skills" in prompt, prompt
-    assert "- pdf-tools: Склейка PDF-файлов" in prompt, prompt
+    assert "- pdf-tools\n" in prompt, prompt
+    assert "Здесь только имена" in prompt, prompt
     assert "load_skill" in prompt
 
     # отключённый скилл из промпта уходит
@@ -238,7 +269,7 @@ def test_builtin_skills(tmp: Path) -> None:
     assert "аргументированно критикует" in arbiter, arbiter[:400]
 
     prompt = build_system_prompt(_cfg_for(tmp), ToolRegistry())
-    assert "- code-craft:" in prompt, prompt
+    assert "- code-craft\n" in prompt, prompt
     print("ok  встроенный скилл: подхват, отключение, перекрытие своим")
 
 
@@ -292,6 +323,7 @@ def test_factory(tmp: Path) -> None:
     assert "load_skill" in core.registry.names, core.registry.names
     assert "create_skill" in core.registry.names
     assert "find_skills" in core.registry.names, core.registry.names
+    assert "install_skill" in core.registry.names, core.registry.names
     tool = core.registry.get("load_skill")
     assert getattr(tool, "skills_dir", None) == cfg.skills.dir
     finder = core.registry.get("find_skills")
@@ -300,7 +332,7 @@ def test_factory(tmp: Path) -> None:
     assert res.ok and "Инструкция." in res.content, res.content
 
     prompt = build_system_prompt(cfg, core.registry)
-    assert "- pdf-tools:" in prompt
+    assert "- pdf-tools\n" in prompt
 
     # skills.enabled: false снимает инструменты
     cfg.skills.enabled = False
@@ -311,8 +343,46 @@ def test_factory(tmp: Path) -> None:
         "find_skills" not in registry
         and "load_skill" not in registry
         and "create_skill" not in registry
+        and "install_skill" not in registry
     )
     print("ok  фабрика: регистрация, инъекция папки, отключение")
+
+
+def test_agent_keeps_skill_active(tmp: Path) -> None:
+    """Скилл остаётся в системном промпте после загрузки и на следующем ходу.
+
+    Жалоба «часто читает, но не использует»: load_skill кладёт инструкцию в
+    tool-сообщение, а к работе после ответов на брейншторм она уже теряется.
+    """
+    from nemus.core.agent import Agent
+    from nemus.core.permissions import PermissionManager
+
+    folder = tmp / "agent_skills"
+    save_skill("pdf-tools", "Склейка PDF", "ШАГ-1: сделать PDF.", folder)
+    cfg = _cfg_for(folder)
+    agent = Agent(
+        cfg,
+        llm=None,
+        registry=ToolRegistry(),
+        permissions=PermissionManager(cfg),
+    )
+
+    agent._activate_loaded_skill({"name": "pdf-tools"})
+    assert "Скилл активирован и обязателен: pdf-tools" in agent.history[0].content
+    assert "ШАГ-1: сделать PDF." in agent.history[0].content
+
+    # новый ход: ответ на брейншторм не должен сбрасывать активный скилл
+    agent._refresh_system_prompt()
+    agent.history[0].content = agent._base_system
+    agent._apply_skill_context("1A, 2B")
+    assert "Скилл активен: pdf-tools" in agent.history[0].content
+
+    # совсем другая задача без совпадений — скилл больше не навязывается
+    agent._refresh_system_prompt()
+    agent.history[0].content = agent._base_system
+    agent._apply_skill_context("расскажи анекдот")
+    assert "Скилл активен: pdf-tools" not in agent.history[0].content
+    print("ok  агент: скилл закреплён и переживает ответы брейншторма")
 
 
 def test_gui_tab(tmp: Path) -> None:
@@ -488,9 +558,10 @@ def test_nested_repo_layout() -> None:
         assert "captions-overlay" not in names, names
         assert len(names) == len(set(names)), names
 
-        # промпт показывает вложенный скилл и его можно загрузить
+        # промпт показывает вложенный скилл (имена без описаний) и его можно загрузить
         prompt = build_system_prompt(_cfg_for(root), ToolRegistry())
-        assert "- hyperframes:" in prompt, prompt
+        assert "- hyperframes\n" in prompt, prompt
+        assert "Здесь только имена" in prompt, prompt
         print("ok  вложенный репозиторий скиллов найден, скрытые копии отсеяны")
     finally:
         shutil.rmtree(root, ignore_errors=True)
@@ -558,7 +629,7 @@ def test_plugin_commands() -> None:
 
         # справка по команде идёт тем же «/имя»
         cfg = _cfg_for(root)
-        assert "- kit-tools:hello:" in build_system_prompt(cfg, ToolRegistry())
+        assert "- kit-tools:hello\n" in build_system_prompt(cfg, ToolRegistry())
         print("ok  команды плагинов: «/плагин:команда», $ARGUMENTS, без удаления как скилл")
     finally:
         shutil.rmtree(root, ignore_errors=True)
@@ -570,6 +641,7 @@ def main() -> int:
         test_slugify()
         test_parse_skill()
         test_save_and_load(tmp)
+        test_fiction_skill_routing()
         test_nested_repo_layout()
         test_plugin_commands()
         test_builtin_skills(tmp)
@@ -579,6 +651,7 @@ def main() -> int:
         test_prompt_block(tmp)
         test_tools(tmp)
         test_factory(tmp)
+        test_agent_keeps_skill_active(tmp)
         test_gui_tab(tmp)
         # реальный конфиг не должен ломаться
         assert get_config().skills.dir

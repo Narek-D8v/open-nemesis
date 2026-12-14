@@ -1,7 +1,7 @@
-"""Тест движков синтеза речи: диспетчер, openai-голоса, системный Windows SAPI.
+"""Тест движков синтеза речи: диспетчер, openai-голоса, Silero, Windows SAPI.
 
-Без сети и API-ключей: openai проверяется на уровне диспетчера, системный —
-реальным (офлайн) синтезом через PowerShell.
+Без сети и API-ключей: openai проверяется на уровне диспетчера, Silero и
+системный — реальным (офлайн) синтезом (модель Silero должна быть скачана).
 
 Запуск:  venv\\Scripts\\python.exe scripts\\test_tts_engines.py
 """
@@ -65,6 +65,82 @@ def test_resolve_openai_key() -> None:
     print("  resolve_openai_key: ок")
 
 
+def test_silero_voices() -> None:
+    from nemus.voice.silero import DEFAULT_SPEAKER, VOICES, speaker_name
+
+    voices = list_engine_voices("silero")
+    assert len(voices) == len(VOICES) >= 5
+    assert all(v.get("ShortName") for v in voices)
+    assert all(v.get("Label") for v in voices)
+    assert speaker_name("ru-RU-baya") == "baya"
+    assert speaker_name("baya") == "baya"
+    assert speaker_name("ru-RU-nope") == DEFAULT_SPEAKER
+    assert speaker_name("") == DEFAULT_SPEAKER
+    print(f"  silero: {len(voices)} локальных голосов")
+
+
+def test_silero_phrase_tones() -> None:
+    from nemus.voice import silero
+
+    # знак в конце фразы задаёт оттенок: ! выше, ? с паузой, … тише
+    assert silero._phrase_tone("Привет!", 0)[1] > 1.5
+    assert silero._phrase_tone("Ты где?", 0)[2] == 0.17
+    assert silero._phrase_tone("Не знаю…", 0)[1] < 0
+    assert silero._phrase_tone("Хорошо.", 0)[2] == 0.20
+    # чередование высоты живое, но не выходит за предел оттенка
+    pitches = [silero._phrase_tone("Текст.", i)[1] for i in range(8)]
+    assert max(pitches) <= silero._PITCH_LIMIT
+    assert min(pitches) >= -silero._PITCH_LIMIT
+    assert len({round(p, 2) for p in pitches}) > 3
+    print("  silero: оттенки по знаку фразы и чередование высоты")
+
+
+def test_silero_emotion_per_phrase() -> None:
+    from nemus.voice import silero
+
+    if not silero.MODEL_PATH.is_file():
+        print("  silero-оттенки: пропущено (модель не скачана)")
+        return
+    calls: list[tuple[float, float]] = []
+    original = silero._shape
+
+    def spy(src, out, tempo, pitch):  # noqa: ANN001, ANN202 — тестовая обёртка
+        calls.append((tempo, pitch))
+        return original(src, out, tempo, pitch)
+
+    silero._shape = spy
+    try:
+        wav = synthesize_text(
+            "silero", "Привет! Как дела? Не знаю…", "ru-RU-baya", "+0%", "+0%"
+        )
+    finally:
+        silero._shape = original
+    try:
+        assert calls, "фразы не прошли через эмоциональную обработку"
+        pitches = [pitch for _, pitch in calls]
+        assert any(p > 0.5 for p in pitches), pitches
+        assert any(p < -0.5 for p in pitches), pitches
+        print(f"  silero: высота по фразам {[round(p, 1) for p in pitches]}")
+    finally:
+        wav.unlink(missing_ok=True)
+
+
+def test_silero_synth() -> None:
+    from nemus.voice.silero import MODEL_PATH
+
+    if not MODEL_PATH.is_file():
+        print("  silero-синтез: пропущено (модель не скачана)")
+        return
+    import soundfile as sf
+
+    wav = synthesize_text("silero", "Привет! Я Немуся, как твои дела?", "ru-RU-baya", "+0%", "+0%")
+    data, rate = sf.read(str(wav), dtype="float32")
+    print(f"  silero WAV: {round(len(data) / rate, 2)} с, {rate} Гц")
+    assert rate == 48000
+    assert len(data) / rate > 0.8, "Silero вернул слишком короткий звук"
+    wav.unlink(missing_ok=True)
+
+
 def test_system_voices_and_synth() -> None:
     if not sys.platform.startswith("win"):
         print("  системный движок: пропущено (не Windows)")
@@ -97,22 +173,38 @@ def test_emotional_voice() -> None:
     engine = TTSEngine(rate="+0%", volume="+0%")
     engine.apply_emotion(mood=80, energy=90, hurt=0)
     happy_rate = int(engine.rate.rstrip("%"))
+    happy_pitch = int(engine.pitch.rstrip("Hz"))
     engine.apply_emotion(mood=-80, energy=20, hurt=90)
     tired_rate = int(engine.rate.rstrip("%"))
+    tired_pitch = int(engine.pitch.rstrip("Hz"))
     assert tired_rate < happy_rate, (happy_rate, tired_rate)
     assert int(engine.volume.rstrip("%")) < 0
+    # чувства звучат и высотой голоса, а не только темпом
+    assert tired_pitch < happy_pitch, (happy_pitch, tired_pitch)
     engine.reset_emotion()
     assert engine.rate == "+0%" and engine.volume == "+0%"
+    assert engine.pitch == "+0Hz"
+
+    from nemus.voice.silero import _MOOD_PITCH_LIMIT, mood_pitch
+
+    assert mood_pitch("+20Hz") > 0
+    assert mood_pitch("-20Hz") < 0
+    assert abs(mood_pitch("+90Hz")) <= _MOOD_PITCH_LIMIT
+    assert mood_pitch("мусор") == 0.0
     print("  эмоциональный голос: обида и усталость замедляют речь")
 
 
 def main() -> int:
-    assert ENGINES == ("edge-tts", "openai", "system")
+    assert ENGINES == ("edge-tts", "silero", "openai", "system")
     tests = [
         test_dispatch_unknown_engine,
         test_openai_no_key,
         test_openai_voices_static,
         test_resolve_openai_key,
+        test_silero_voices,
+        test_silero_phrase_tones,
+        test_silero_emotion_per_phrase,
+        test_silero_synth,
         test_system_voices_and_synth,
         test_system_engine_normalizes,
         test_split_sentences,

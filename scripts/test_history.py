@@ -687,6 +687,20 @@ def test_quality_gate_forces_missing_steps() -> None:
 
     forced = [e.tool_name for e in events if e.kind == "tool_call"]
     assert forced[:2] == ["find_skills", "todo_write"], forced
+    # у каждого результата инструмента есть парный assistant.tool_calls —
+    # иначе Gemini отклоняет запрос «Missing corresponding tool call»
+    call_ids = {
+        call.id
+        for message in agent.history
+        if message.tool_calls
+        for call in message.tool_calls
+    }
+    tool_ids = {
+        message.tool_call_id
+        for message in agent.history
+        if message.role == "tool"
+    }
+    assert tool_ids <= call_ids, tool_ids - call_ids
     assert _WriteTool.executions == 1, _WriteTool.executions
     assert llm.calls == 4, llm.calls
     assert [e.text for e in events if e.kind == "final"] == [
@@ -695,6 +709,39 @@ def test_quality_gate_forces_missing_steps() -> None:
     errors = [e.error for e in events if e.kind == "error"]
     assert not any("Не сдаю результат" in str(error) for error in errors), errors
     print("ok  quality gate: пропущенные research/план выполнены принудительно")
+
+
+def test_quality_gate_exhausted_gives_questions() -> None:
+    """Две подсказки исчерпаны — пользователь получает вопросы, а не ошибку."""
+    from nemus.core.brainstorm import parse_choices
+
+    cfg = get_config()
+    _WriteTool.executions = 0
+    registry = ToolRegistry()
+    registry.register_many([FindSkillsTool(), TodoWriteTool(), _WriteTool()])
+    llm = _FakeLLM(
+        [
+            LLMResponse(content="Готово, скрипт написан"),
+            LLMResponse(content="Готово, всё сделано"),
+            LLMResponse(content="Готово, правда всё"),
+        ]
+    )
+    agent = Agent(
+        config=cfg,
+        llm=llm,  # type: ignore[arg-type]
+        registry=registry,
+        permissions=PermissionManager(cfg),
+    )
+    events = list(agent.run("напиши скрипт для отчёта"))
+
+    errors = [e.error for e in events if e.kind == "error"]
+    assert not errors, errors
+    finals = [e.text for e in events if e.kind == "final"]
+    assert len(finals) == 1, finals
+    groups = parse_choices(finals[0])
+    assert len(groups) >= 2, finals[0]
+    assert llm.calls == 3, llm.calls
+    print("ok  quality gate: после двух подсказок отдаёт вопросы, а не ошибку")
 
 
 def test_quality_choice_is_not_ordinary_thought() -> None:
@@ -787,6 +834,62 @@ def test_website_requires_verification() -> None:
     assert not code_gate.needs_verify
     assert code_gate.final_reason("Готово") == ""
     print("ok  quality gate: сайт требует verify_website, код — нет")
+
+
+def test_longform_requires_real_chapter() -> None:
+    """Фанфик нельзя сдать планом или синопсисом — нужна реальная глава."""
+    registry = ToolRegistry()
+    registry.register_many([FindSkillsTool(), TodoWriteTool(), _WriteTool()])
+    gate = QualityGate(registry, "напиши фанфик на 135 глав")
+    gate.research_done = gate.plan_done = True
+    gate.production_done = True
+    # каркас и заметки не считаются главой
+    gate.observe(
+        "write_file", True, {"path": "fanfiction/x/outline.md", "content": "план " * 500}
+    )
+    assert "каркас" in gate.final_reason("Готово"), gate.final_reason("Готово")
+    # настоящая глава снимает запрет
+    gate.observe(
+        "write_file",
+        True,
+        {
+            "path": "fanfiction/x/chapters/ch001.md",
+            "content": "# Глава 1\n" + "текст " * 400,
+        },
+    )
+    assert gate.longform and gate.chapters_requested == 135
+    assert gate.final_reason("Готово") == "", gate.final_reason("Готово")
+    print("ok  длинная проза: план не сдаётся, настоящая глава принимается")
+
+
+def test_presentation_gate_blocks_manual_pptx() -> None:
+    """Слайды, собранные вручную через python-pptx, не отправляются пользователю."""
+    registry = ToolRegistry()
+    registry.register_many([FindSkillsTool(), TodoWriteTool(), _WriteTool()])
+    # армянская просьба тоже распознаётся как задача на презентацию
+    gate = QualityGate(registry, "Պատրաստիր շնորհանդես ֆիզիկայից")
+    assert gate.presentation_task
+    gate.research_done = gate.plan_done = True
+    gate.observe(
+        "run_python", True, {"code": "from pptx import Presentation\nprs = Presentation()"}
+    )
+    gate.production_done = True
+    reason = gate.final_reason("Готово, вот слайды")
+    assert "create_presentation" in reason, reason
+    assert "python-pptx" in reason, reason
+    # такой файл не уйдёт в Telegram
+    blocked = gate.block_reason("send_telegram", {"file": "data/workspace/fizika.pptx"})
+    assert "create_presentation" in blocked, blocked
+    # оформленная колода снимает запрет
+    gate.observe(
+        "create_presentation",
+        True,
+        {"topic": "Свободное падение", "slides": [{"title": f"Слайд {i}"} for i in range(1, 9)]},
+    )
+    assert gate.presentation_done
+    assert gate.final_reason("Готово") == ""
+    assert gate.block_reason("send_telegram", {"file": "data/workspace/fizika.pptx"}) == ""
+    print("ok  презентация: ручной python-pptx блокируется, create_presentation — нет")
 
 
 def test_telegram_gate_requires_brainstorm_answers() -> None:
@@ -911,6 +1014,196 @@ def test_telegram_gate_requires_brainstorm_answers() -> None:
     print(
         "ok  Telegram: production заблокирован до ответов на брейншторм"
     )
+
+
+def test_brainstorm_without_question_mark_is_accepted() -> None:
+    """Вопросы-заголовки с A/B/C/D без «?» — валидный брейншторм.
+
+    Модель часто пишет «1. Метод:» и варианты A/B/C/D в конце с точкой, а не
+    вопросом. Гейт принимал это за сдачу работы и дважды отклонял ответ,
+    заканчивая ошибкой «не прошла обязательные этапы качества».
+    """
+    registry = ToolRegistry()
+    registry.register_many([FindSkillsTool(), TodoWriteTool()])
+    questions = (
+        "Поняла задачу: пишем анти-афк скрипт. Выберите по каждому пункту:\n\n"
+        "1. Метод имитации активности:\n"
+        "A) Двигать курсор мыши на 1 пиксель (рекомендую)\n"
+        "B) Нажимать безопасную клавишу Shift\n"
+        "C) Эмулировать клавишу F15\n"
+        "D) Свой вариант: _________\n\n"
+        "2. Интервал между действиями:\n"
+        "A) Каждые 60 секунд (рекомендую)\n"
+        "B) Каждые 30 секунд\n"
+        "C) Каждые 5 минут\n"
+        "D) Свой вариант: _________"
+    )
+    gate = QualityGate(registry, "напиши и запусти анти-афк скрипт", needs_brief=True)
+    gate.research_done = gate.plan_done = True
+    assert gate.final_reason(questions) == "", gate.final_reason(questions)
+    print("ok  quality gate: вопросы без «?» не блокируют брейншторм")
+
+
+def test_explicit_engine_skips_question() -> None:
+    """Названный движок не переспрашивают — и не подменяют другим."""
+    registry = ToolRegistry()
+    registry.register_many([FindSkillsTool(), TodoWriteTool()])
+    gate = QualityGate(registry, "сделай игру на Godot", needs_brief=True)
+    gate.research_done = gate.plan_done = True
+    assert gate.engine_choice == "godot", gate.engine_choice
+    assert not gate.needs_engine and gate.engine_done
+    assert "движок" not in gate.block_reason("write_file", {}), gate.block_reason(
+        "write_file", {}
+    )
+    # готовая игра собирается инструментом godot — это производство, а не
+    # болтовня: иначе гейт отбрасывает честный финал и просит вопросы
+    gate.brief_done = True
+    gate.observe("godot", True, {"action": "create"})
+    assert gate.production_done
+    final = "Игра на Godot создана и запущена: стрелки и пробел работают."
+    assert gate.final_reason(final) == "", gate.final_reason(final)
+    print("ok  quality gate: названный движок не требует вопроса")
+
+
+def test_game_requires_engine_question() -> None:
+    """Игру нельзя начать, пока не выбран движок или платформа."""
+    registry = ToolRegistry()
+    registry.register_many([FindSkillsTool(), TodoWriteTool()])
+    gate = QualityGate(registry, "создай игру про кота", needs_brief=True)
+    gate.research_done = gate.plan_done = True
+    gate.observe(
+        "ask_user",
+        True,
+        {
+            "question": "Какой геймплей?",
+            "options": ["Платформер", "Головоломка", "Оба"],
+        },
+    )
+    blocked = gate.block_reason("write_file", {})
+    assert "движок" in blocked, blocked
+    gate.observe(
+        "ask_user",
+        True,
+        {
+            "question": "На чём делаем игру?",
+            "options": ["Godot", "Unity", "HTML5/JS"],
+        },
+    )
+    assert gate.engine_done
+    assert gate.block_reason("write_file", {}) == "", gate.block_reason(
+        "write_file", {}
+    )
+
+    text_gate = QualityGate(registry, "сделай игру", needs_brief=True)
+    text_gate.research_done = text_gate.plan_done = True
+    no_engine = (
+        "1. Какой жанр?\n"
+        "A) Платформер (рекомендую)\nB) Головоломка\nC) Аркада\n"
+        "D) Свой вариант: _________\n\n"
+        "2. Какой визуал?\n"
+        "A) Чёрно-белый (рекомендую)\nB) Цветной\nC) Пиксельный\n"
+        "D) Свой вариант: ________"
+    )
+    assert "движок" in text_gate.final_reason(no_engine), no_engine
+    with_engine = no_engine.replace(
+        "1. Какой жанр?", "1. На каком движке делаем игру — Godot или Unity?"
+    )
+    assert text_gate.final_reason(with_engine) == "", with_engine
+    print("ok  игра: без вопроса о движке/платформе работа не начинается")
+
+
+def test_gui_requires_brainstorm() -> None:
+    """В GUI тоже нельзя начинать артефакт без вопросов и ответа на них."""
+    cfg = get_config()
+    _WriteTool.executions = 0
+    registry = ToolRegistry()
+    from nemus.core.tools.ask import AskUserTool
+
+    registry.register_many(
+        [FindSkillsTool(), TodoWriteTool(), _WriteTool(), AskUserTool()]
+    )
+    asked: list[str] = []
+
+    def ask(question: str, options: list[str]) -> str:
+        asked.append(question)
+        return options[0]
+
+    llm = _FakeLLM(
+        [
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="f1", name="find_skills", arguments={"query": "2D игра"}
+                    )
+                ]
+            ),
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="p1",
+                        name="todo_write",
+                        arguments={
+                            "items": [
+                                {"title": "research", "status": "completed"},
+                                {"title": "реализация", "status": "in_progress"},
+                            ]
+                        },
+                    )
+                ]
+            ),
+            LLMResponse(
+                tool_calls=[ToolCall(id="w1", name="write_file", arguments={})]
+            ),
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="q1",
+                        name="ask_user",
+                        arguments={
+                            "question": "На каком движке делаем игру?",
+                            "options": ["Godot", "Unity", "HTML5/JS"],
+                        },
+                    )
+                ]
+            ),
+            LLMResponse(
+                tool_calls=[ToolCall(id="w2", name="write_file", arguments={})]
+            ),
+            LLMResponse(content="Готово: игра сделана."),
+        ]
+    )
+    agent = Agent(
+        config=cfg,
+        llm=llm,  # type: ignore[arg-type]
+        registry=registry,
+        permissions=PermissionManager(cfg),
+        ask=ask,
+    )
+    events = list(agent.run("Можешь мне создать игру про кота?"))
+    assert agent._quality_gate is not None
+    assert agent._quality_gate.needs_brief
+    assert asked == ["На каком движке делаем игру?"], asked
+    assert _WriteTool.executions == 1, _WriteTool.executions
+    assert [e.text for e in events if e.kind == "final"] == [
+        "Готово: игра сделана."
+    ], [(e.kind, e.text) for e in events]
+    print("ok  GUI: артефакт создаётся только после вопроса и ответа")
+
+
+def test_ask_user_counts_as_brainstorm() -> None:
+    """Ответ на ask_user разблокирует производство, как и текстовый брейншторм."""
+    registry = ToolRegistry()
+    registry.register_many([FindSkillsTool(), TodoWriteTool()])
+    gate = QualityGate(registry, "напиши скрипт для отчёта", needs_brief=True)
+    gate.research_done = gate.plan_done = True
+    blocked = gate.block_reason("write_file", {})
+    assert "брейншторм" in blocked, blocked
+    gate.observe("ask_user", True)
+    assert gate.brief_done
+    assert gate.block_reason("write_file", {}) == "", gate.block_reason(
+        "write_file", {}
+    )
+    print("ok  ask_user: ответ кнопками считается пройденным брейнштормом")
 
 
 def test_old_internal_rows_dropped() -> None:
@@ -1104,11 +1397,19 @@ def main() -> int:
     test_error_directives_sequence()
     test_quality_gate_blocks_shortcuts()
     test_quality_gate_forces_missing_steps()
+    test_quality_gate_exhausted_gives_questions()
     test_quality_choice_is_not_ordinary_thought()
     test_plain_thought_after_creation_does_not_require_todo()
     test_website_requires_verification()
+    test_longform_requires_real_chapter()
+    test_presentation_gate_blocks_manual_pptx()
     test_telegram_gate_requires_brainstorm_answers()
     test_telegram_open_brief_answers_unlock()
+    test_brainstorm_without_question_mark_is_accepted()
+    test_ask_user_counts_as_brainstorm()
+    test_gui_requires_brainstorm()
+    test_explicit_engine_skips_question()
+    test_game_requires_engine_question()
     test_internal_directives_not_saved_as_user()
     test_old_internal_rows_dropped()
     test_polling_is_not_deadlock()

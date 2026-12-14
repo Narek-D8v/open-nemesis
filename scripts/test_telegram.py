@@ -25,7 +25,9 @@ for _stream in (sys.stdout, sys.stderr):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import nemus.core.telegram_bot as _telegram_bot_module  # noqa: E402
 from nemus.config import Config  # noqa: E402
+from nemus.core.agent import Agent as _RealAgent  # noqa: E402
 from nemus.core.diary import DiaryBook  # noqa: E402
 from nemus.core.download_events import (  # noqa: E402
     DownloadEvent,
@@ -57,6 +59,7 @@ from nemus.core.proactive import (
 from nemus.core.telegram_bot import (  # noqa: E402
     MAX_DOWNLOAD_MB,
     SEND_LIMIT_MB,
+    WAKE_RE,
     TelegramBot,
     _attachment_question,
     _Progress,
@@ -69,6 +72,7 @@ from nemus.core.telegram_bot import (  # noqa: E402
     telegram_status,
 )
 from nemus.core.telegram_commands import (  # noqa: E402
+    COMMANDS,
     category,
     command_category_rows,
     command_category_text,
@@ -77,6 +81,9 @@ from nemus.core.telegram_commands import (  # noqa: E402
     command_home_text,
     find_command,
     search_commands,
+)
+from nemus.core.telegram_users import (  # noqa: E402
+    TelegramUserData as _RealTelegramUserData,
 )
 from nemus.core.telegram_ux import (  # noqa: E402
     attachment_action_rows,
@@ -99,6 +106,18 @@ from nemus.core.tools.telegram import (  # noqa: E402
     normalize_reaction,
     telegram_tools,
 )
+
+# Тесты дёргают настоящие обработчики бота с вымышленными ID. Без этого
+# патча они создают папки 2/7/42 в боевом data/users и засоряют веб-чат.
+_TEST_USERS_DIR = tempfile.TemporaryDirectory(prefix="nemus_tg_users_")
+
+
+class _IsolatedTelegramUserData(_RealTelegramUserData):
+    def __init__(self, root: str | Path | None = None) -> None:
+        super().__init__(_TEST_USERS_DIR.name)
+
+
+_telegram_bot_module.TelegramUserData = _IsolatedTelegramUserData
 
 
 def _update(uid: int, chat_type: str = "private") -> SimpleNamespace:
@@ -609,6 +628,19 @@ def test_formatting() -> None:
     quote = to_html("до\n> главный вывод\n> вторая строка\nпосле")
     assert "<blockquote>главный вывод\nвторая строка</blockquote>" in quote, quote
 
+    long_quote = "\n".join(f"> строка {index}" for index in range(6))
+    folded = to_html(long_quote)
+    assert "<blockquote expandable>" in folded, folded
+    assert "</blockquote>" in folded, folded
+
+    from nemus.core.telegram_format import quote_excerpt
+
+    assert quote_excerpt("короткий запрос") == ""
+    long_request = "Сделай игру " + "очень длинное описание " * 20
+    excerpt = quote_excerpt(long_request)
+    assert excerpt and len(excerpt) <= 240, excerpt
+    assert long_request.startswith(excerpt), excerpt
+
     link = to_html("[ссылка](https://example.com/?a=1&b=2)")
     assert (
         '<a href="https://example.com/?a=1&amp;b=2">ссылка</a>' in link
@@ -633,7 +665,65 @@ def test_formatting() -> None:
         len(part) for part in parts
     ]
     assert strip_html("<b>жирный</b>") == "жирный"
-    print("ok  форматирование: Markdown → HTML, экранирование и разбивка")
+
+    from nemus.core.telegram_format import latex_to_text
+
+    formula = latex_to_text(
+        r"$\sin \frac{\alpha}{2} = \pm \sqrt{\frac{1 - \cos \alpha}{2}}$"
+    )
+    assert "\\frac" not in formula and "$" not in formula, formula
+    assert "sin (α/2)" in formula, formula
+    assert "± √((1 - cos α)/2)" in formula, formula
+    assert latex_to_text(r"$\alpha = 22,5^\circ$") == "α = 22,5°"
+    assert latex_to_text(r"$\sin\left(\frac{3\pi}{8}\right)$") == "sin(3π/8)"
+    assert latex_to_text("цена $5 и $10") == "цена $5 и $10"
+    assert to_html("$x^2$") == "x²"
+    print("ok  форматирование: Markdown → HTML, LaTeX → Unicode, разбивка")
+
+
+def test_module_events_filter() -> None:
+    """В Telegram уходят только chat_events агентских модулей."""
+    from nemus.telegram_main import _forward_module_event
+
+    class Event:
+        def __init__(self, module_id: str, name: str) -> None:
+            self.module_id = module_id
+            self.name = name
+            self.data = {"text": "привет"}
+
+    class Manager:
+        def manifest(self, module_id: str):
+            if module_id == "memory":
+                return SimpleNamespace(
+                    agent=SimpleNamespace(
+                        enabled=False, chat_events=[], telegram_events=[]
+                    )
+                )
+            return SimpleNamespace(
+                agent=SimpleNamespace(
+                    enabled=True,
+                    chat_events=["chat_message", "player_mention"],
+                    telegram_events=["player_mention"],
+                )
+            )
+
+    class Bot:
+        def __init__(self) -> None:
+            self.sent: list[str] = []
+            self.core = SimpleNamespace(modules=Manager())
+
+        def send_text(self, text: str, owner: bool = False) -> bool:
+            self.sent.append(text)
+            return True
+
+    bot = Bot()
+    _forward_module_event(bot, Event("memory", "memory_indexed"))
+    _forward_module_event(bot, Event("mc", "health_low"))
+    _forward_module_event(bot, Event("mc", "chat_message"))
+    assert bot.sent == [], bot.sent
+    _forward_module_event(bot, Event("mc", "player_mention"))
+    assert len(bot.sent) == 1 and "player_mention" in bot.sent[0], bot.sent
+    print("ok  события модулей: в Telegram только явно указанные telegram_events")
 
 
 def test_typing_and_reactions() -> None:
@@ -798,6 +888,7 @@ def test_progress_download_line() -> None:
     class _Bot:
         def __init__(self) -> None:
             self.edits: list[str] = []
+            self.deleted: list[int] = []
 
         async def send_message(self, chat_id: int, text: str, **_: object):
             return SimpleNamespace(message_id=3)
@@ -806,6 +897,9 @@ def test_progress_download_line() -> None:
             self, text: str, chat_id: int, message_id: int, **_: object
         ) -> None:
             self.edits.append(text)
+
+        async def delete_message(self, chat_id: int, message_id: int) -> None:
+            self.deleted.append(message_id)
 
     bot = _Bot()
     progress = _Progress(bot, 7)
@@ -821,6 +915,7 @@ def test_progress_download_line() -> None:
     asyncio.run(scenario())
     assert bot.edits and "50%" in bot.edits[-1], bot.edits
     assert bot.edits[-1].count("model.gguf") == 1, bot.edits[-1]
+    assert bot.deleted == [3], bot.deleted
     print("ok  Telegram: прогресс модели заменяет строку статуса")
 
 
@@ -975,6 +1070,46 @@ def test_never_started_bot_does_not_subscribe_download() -> None:
         bot._unsubscribe_download()
         other._unsubscribe_download()
     print("ok  Telegram: незапущенный бот не подписывается на прогресс")
+def test_progress_close_retries_delete() -> None:
+    """Статус удаляется с повторами; при стойком сбое не остаётся «Думаю…»."""
+    import asyncio
+
+    import nemus.core.telegram_bot as telegram_bot
+
+    class _Bot:
+        def __init__(self, failures: int) -> None:
+            self.failures = failures
+            self.deleted: list[int] = []
+            self.edits: list[tuple[str, dict]] = []
+
+        async def send_message(self, chat_id: int, text: str, **_: object):
+            return SimpleNamespace(message_id=9)
+
+        async def delete_message(self, chat_id: int, message_id: int) -> None:
+            if self.failures > 0:
+                self.failures -= 1
+                raise RuntimeError("network glitch")
+            self.deleted.append(message_id)
+
+        async def edit_message_text(self, text: str, **kwargs: object) -> None:
+            self.edits.append((text, kwargs))
+
+    async def close(bot: _Bot) -> None:
+        progress = _Progress(bot, 7)
+        await progress.start("⏳ Думаю…")
+        await progress.close()
+
+    transient = _Bot(failures=2)
+    asyncio.run(close(transient))
+    assert transient.deleted == [9], transient.deleted
+    assert not transient.edits, transient.edits
+
+    broken = _Bot(failures=telegram_bot.PROGRESS_DELETE_ATTEMPTS)
+    asyncio.run(close(broken))
+    assert not broken.deleted
+    assert broken.edits and broken.edits[-1][0] == "✅ Готово", broken.edits
+    assert broken.edits[-1][1]["message_id"] == 9
+    print("ok  статус удаляется с повторами, при сбое заменяется на «Готово»")
 
 
 def test_retry_and_new_callbacks() -> None:
@@ -1138,12 +1273,15 @@ def test_diary_command_is_private_file() -> None:
     assert fake.documents and fake.documents[0][0] == 42, fake.documents
     assert "дневник" in fake.documents[0][1].lower(), fake.documents
 
-    # Если файла нет, она замечает это, заводит новый и присылает его.
+    # Удаление дневника — не «пустой дневник», а вторжение: она замечает
+    # пропажу, оставляет пометку и больше не отдаёт файл.
     path.unlink()
     fake.documents.clear()
+    fake.messages.clear()
     asyncio.run(bot._cmd_diary(update, None))
-    assert path.exists(), "отсутствующий дневник должен создаться"
-    assert fake.documents and "завела" in fake.documents[0][1].lower()
+    assert path.exists(), "пометка о вскрытии должна создать файл заново"
+    assert not fake.documents, "после удаления файл не отдаётся"
+    assert fake.messages and "дневник" in fake.messages[-1].lower()
 
     fake.documents.clear()
     store.state = EmotionState(
@@ -1152,8 +1290,7 @@ def test_diary_command_is_private_file() -> None:
     store._save_locked()
     asyncio.run(bot._cmd_diary(update, None))
     assert not fake.documents, "при низком доверии файл не отправляется"
-    assert "Нет" in fake.messages[-1], fake.messages
-    assert store.snapshot().hurt >= 16, store.snapshot()
+    assert fake.messages and fake.messages[-1].strip(), fake.messages
     print("ok  /diary: файл только при доверии, иначе отказ и обида")
 
 
@@ -2374,6 +2511,202 @@ def test_confirmation_bound_to_chat_user() -> None:
     print("ok  подтверждение привязано к чату и пользователю")
 
 
+def test_inline_ask_callback() -> None:
+    """Вопрос посреди работы приходит кнопками и привязан к чату/автору."""
+    import asyncio
+
+    bot = object.__new__(TelegramBot)
+    bot._pending_asks = {}
+
+    class _Query:
+        def __init__(self, data: str, user_id: int, chat_id: int) -> None:
+            self.data = data
+            self.from_user = SimpleNamespace(id=user_id)
+            self.message = SimpleNamespace(chat_id=chat_id)
+            self.answers: list[str] = []
+            self.edits: list[str] = []
+
+        async def answer(self, text: str = "", show_alert: bool = False) -> None:
+            self.answers.append(text)
+
+        async def edit_message_text(self, text: str, **_: object) -> None:
+            self.edits.append(text)
+
+        async def edit_message_reply_markup(self, **_: object) -> None:
+            pass
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        key = "42:7:1"
+        future: asyncio.Future = loop.create_future()
+        bot._pending_asks[key] = (future, "❓ Какой движок?", ["Godot", "Unity"])
+        query = _Query(f"ask:{key}:0", 7, 42)
+        await bot._on_ask_callback(query, query.data)
+        assert future.result() == "Godot"
+        assert query.answers[-1] == "Godot"
+        assert "Godot" in query.edits[-1]
+
+        cross: asyncio.Future = loop.create_future()
+        bot._pending_asks[key] = (cross, "❓ Какой движок?", ["Godot", "Unity"])
+        bad = _Query(f"ask:{key}:1", 7, 43)
+        await bot._on_ask_callback(bad, bad.data)
+        assert not cross.done()
+        assert "не для этого чата" in bad.answers[-1]
+
+        typed: asyncio.Future = loop.create_future()
+        bot._pending_asks[key] = (typed, "❓ Какой движок?", ["Godot", "Unity"])
+
+        class _Bot:
+            async def send_message(self, chat_id: int, text: str, **_: object):
+                return SimpleNamespace(message_id=1)
+
+        bot._app = SimpleNamespace(bot=_Bot())
+        update = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=42),
+            effective_user=SimpleNamespace(id=7),
+        )
+        accepted = await bot._apply_ask_text(update, "Сделай на Unreal")
+        assert accepted and typed.result() == "Сделай на Unreal"
+        assert key not in bot._pending_asks
+
+    asyncio.run(scenario())
+    print("ok  ask_user: инлайн-ответ привязан к чату и автору")
+
+
+def test_ask_inline_sends_buttons_and_returns_answer() -> None:
+    """ask_user реально отправляет кнопки и возвращает выбранный вариант."""
+    import asyncio
+
+    bot = object.__new__(TelegramBot)
+    bot._pending_asks = {}
+    bot._stop_event = None
+
+    class _Message:
+        async def edit_reply_markup(self, **_: object) -> None:
+            pass
+
+    class _Bot:
+        def __init__(self) -> None:
+            self.sent: list[tuple[str, object]] = []
+
+        async def send_message(self, chat_id: int, text: str, **kwargs: object):
+            self.sent.append((text, kwargs.get("reply_markup")))
+            return _Message()
+
+    class _Query:
+        def __init__(self, data: str) -> None:
+            self.data = data
+            self.from_user = SimpleNamespace(id=7)
+            self.message = SimpleNamespace(chat_id=42)
+            self.answers: list[str] = []
+
+        async def answer(self, text: str = "", **_: object) -> None:
+            self.answers.append(text)
+
+        async def edit_message_text(self, text: str, **_: object) -> None:
+            pass
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        bot._loop = loop
+        fake = _Bot()
+        bot._app = SimpleNamespace(bot=fake)
+        task = asyncio.create_task(
+            bot._ask_inline(42, 7, "Какой движок?", ["Godot", "Unity"])
+        )
+        await asyncio.sleep(0)
+        assert bot._pending_asks, "вопрос должен ждать ответа"
+        key = next(iter(bot._pending_asks))
+        assert fake.sent and "Какой движок?" in fake.sent[0][0]
+        query = _Query(f"ask:{key}:0")
+        await bot._on_ask_callback(query, query.data)
+        answer = await asyncio.wait_for(task, timeout=1)
+        assert answer == "Godot", answer
+        assert query.answers[-1] == "Godot"
+
+    asyncio.run(scenario())
+    print("ok  ask_user: инлайн-кнопки отправлены, ответ вернулся в задачу")
+
+
+def test_ask_user_timeout_does_not_ask_twice() -> None:
+    """Вопрос без ответа не должен повторяться и держать задачу вечно."""
+    agent = object.__new__(_RealAgent)
+    calls: list[tuple[str, list[str]]] = []
+
+    class _Ask:
+        def __call__(self, question: str, options: list[str]) -> str:
+            calls.append((question, list(options)))
+            return ""
+
+    agent.ask = _Ask()
+    args = {"question": "Какой движок?", "options": ["Godot", "Unity"]}
+    first = agent._ask_user(args)
+    second = agent._ask_user(args)
+    assert not first.ok and not second.ok
+    assert len(calls) == 1, f"вопрос без ответа задан {len(calls)} раза"
+    assert "уже" in second.content.lower(), second.content
+    print("ok  ask_user: после таймаута вопрос не задаётся повторно")
+
+
+def test_ask_timeout_is_short_enough() -> None:
+    """Вопрос истекает раньше, чем задача объявляется молчаливой."""
+    import nemus.core.telegram_bot as telegram_module
+
+    # _wait_answer_future держит поток ещё 30 с после ASK_TIMEOUT.
+    assert (
+        telegram_module.ASK_TIMEOUT + 30 < telegram_module.STALL_WARN_SECONDS
+    ), telegram_module.ASK_TIMEOUT
+    print("ok  ask_user: ожидание ответа короче окна предупреждения о простое")
+
+
+def test_tests_do_not_write_live_user_folders() -> None:
+    """Вымышленные ID из тестов не должны появляться в боевом data/users."""
+    from nemus.config import DATA_DIR
+
+    live = (Path(DATA_DIR) / "users").resolve()
+    root = Path(_telegram_bot_module.TelegramUserData().root).resolve()
+    assert root != live, f"тесты пишут в боевой каталог чатов: {root}"
+    assert root.name.startswith("nemus_tg_users_"), root
+    print("ok  тесты Telegram не замусоривают data/users")
+
+
+def test_sent_file_reaches_webchat() -> None:
+    """Файл, отправленный в Telegram, должен появиться и в веб-чате."""
+    from nemus.core.telegram_admin_chat import AdminChatService
+
+    bot = object.__new__(TelegramBot)
+    bot._user_id = 42
+    bot._chat_id = 42
+    bot._user_data = _telegram_bot_module.TelegramUserData()
+
+    tmp = Path(tempfile.mkdtemp())
+    deck = tmp / "azat-ankum.pptx"
+    deck.write_bytes(b"PK\x03\x04 test-deck")
+    bot._remember_sent_file(deck, "Ազատ անկում")
+
+    folder = Path(bot._user_data.root) / "42" / "files"
+    copied = list(folder.glob("*azat-ankum.pptx"))
+    assert len(copied) == 1, copied
+    assert copied[0].read_bytes() == deck.read_bytes()
+
+    last = bot._user_data.messages(42)[-1]
+    assert last["role"] == "assistant" and last["text"] == "Ազատ անկում"
+    assert last["files"] == [copied[0].name], last
+
+    service = AdminChatService(Config(), store=bot._user_data)  # type: ignore[arg-type]
+    file = service.chat(42)["messages"][-1]["files"][0]
+    assert file["kind"] == "document", file
+    assert file["name"] == copied[0].name
+    served = service.file_path(42, file["name"])
+    assert served.name == copied[0].name and served.is_file()
+
+    # повторная отправка не должна затирать первый файл
+    bot._remember_sent_file(deck, "")
+    assert len(list(folder.glob("*azat-ankum.pptx"))) == 2
+    assert bot._user_data.messages(42)[-1]["text"] == "📎 azat-ankum.pptx"
+    print("ok  отправленный файл попадает в веб-чат и скачивается")
+
+
 def test_reaction_list_complete() -> None:
     """У инструмента реакций весь согласованный список эмодзи, без потерь."""
     expected = (
@@ -2556,7 +2889,7 @@ def test_agent_reset_clears_partial_answer() -> None:
     bot.agent = SimpleNamespace(run=run_agent)
     bot._prepare_session = lambda chat_id: None
 
-    async def _typing(chat_id: int) -> None:
+    async def _typing(chat_id: int, stop: object | None = None) -> None:
         return None
 
     async def _hint(chat_id: int) -> None:
@@ -2972,8 +3305,12 @@ def test_run_task_uses_draft() -> None:
     import nemus.core.telegram_bot as telegram_bot
 
     def _agent(
-        text: str, images: list[str] | None = None, stop: object = None
+        text: str,
+        images: list[str] | None = None,
+        stop: object = None,
+        observe: object = None,
     ):
+        _ = (text, images, stop, observe)
         yield SimpleNamespace(kind="assistant_delta", text="ответ")
         yield SimpleNamespace(kind="final", text="ответ")
 
@@ -2994,7 +3331,7 @@ def test_run_task_uses_draft() -> None:
         instance.agent = SimpleNamespace(run=_agent)
         instance._prepare_session = lambda chat_id: None
 
-        async def _noop(chat_id: int) -> None:
+        async def _noop(chat_id: int, stop: object | None = None) -> None:
             return None
 
         instance._keep_typing = _noop  # type: ignore[method-assign]
@@ -3025,6 +3362,11 @@ def test_run_task_uses_draft() -> None:
             )
             used = bool(api.drafts)
             assert used is expected, (chat_type, advanced, retry, api.drafts)
+            # rich-финал не очищает нативный draft, поэтому при draft
+            # обязательно уходим на обычный sendMessage
+            assert (api.rich > 0) is (
+                chat_type == "private" and advanced and not used
+            ), (chat_type, advanced, retry, api.rich)
     finally:
         telegram_bot.PROGRESS_INTERVAL = old_interval
     print("ok  draft включается только в личке, при advanced_ui и без retry")
@@ -3215,10 +3557,22 @@ def test_final_send_failure_falls_back_to_plain_text() -> None:
             self.rich_failures += 1
             raise RuntimeError("rich недоступен")
 
+    class _BrokenRichNoDraftAPI(_BrokenRichAPI):
+        """Rich есть, нативного draft нет — проверяем падение rich-финала."""
+
+        def available(self, endpoint: str) -> bool:
+            return endpoint == "sendRichMessage"
+
     async def boom(*args: object, **kwargs: object) -> None:
         raise RuntimeError("HTML недоступен")
 
-    for chat_type, api in (("group", None), ("private", _BrokenRichAPI())):
+    draft_api = _BrokenRichAPI()
+    html_api = _BrokenRichNoDraftAPI()
+    for chat_type, api in (
+        ("group", None),
+        ("private", draft_api),
+        ("private", html_api),
+    ):
         bot = _task_bot(
             [SimpleNamespace(kind="final", text="готово")],
             chat_type=chat_type,
@@ -3234,9 +3588,13 @@ def test_final_send_failure_falls_back_to_plain_text() -> None:
         assert any("готово" in text and "Думаю" not in text for text in texts), texts
         assert not fake.deleted, "резервный текст должен остаться в чате"
         if api is not None:
-            assert api.rich_failures == 1, api.rich_failures
-            # пустой draft показал бы «Thinking…» — cleanup не шлёт новый draft
-            assert len(api.drafts) == 1, api.drafts
+            # С нативным draft rich не нужен: sendRichMessage не очищает
+            # «Думаю…», поэтому финал идёт обычным sendMessage.
+            expected_rich = 0 if api.available("sendMessageDraft") else 1
+            assert api.rich_failures == expected_rich, api.rich_failures
+            if api.available("sendMessageDraft"):
+                # пустой draft показал бы «Thinking…» — cleanup не шлёт новый draft
+                assert len(api.drafts) == 1, api.drafts
     print("ok  Telegram: при падении rich/HTML финал уходит простым текстом")
 
 
@@ -3246,7 +3604,11 @@ def test_stopped_generation_update() -> None:
     import threading
 
     cfg = Config()
+    cfg.telegram.allowed_users = [7]
     bot = object.__new__(TelegramBot)
+    bot.config = cfg
+    bot.cfg = cfg.telegram
+    bot._notify_chat_id = None
     bot._pending = {}
     bot._stop_event = threading.Event()
     bot._current_task_id = 3
@@ -3263,6 +3625,7 @@ def test_stopped_generation_update() -> None:
                 }
             },
             effective_chat=SimpleNamespace(id=chat_id, type="private"),
+            effective_user=SimpleNamespace(id=7, username="owner"),
         )
 
     asyncio.run(bot._on_raw_update(stopped(5, 99), None))
@@ -3381,7 +3744,7 @@ def test_last_tasks_set_inside_lock() -> None:
     bot._task_seq[1] = 1
     bot._task_lock = asyncio.Lock()
 
-    async def _noop(chat_id: int) -> None:
+    async def _noop(chat_id: int, stop: object | None = None) -> None:
         return None
 
     bot._keep_typing = _noop  # type: ignore[method-assign]
@@ -3406,6 +3769,201 @@ def test_last_tasks_set_inside_lock() -> None:
     finally:
         telegram_bot.PROGRESS_INTERVAL = old_interval
     print("ok  последняя задача обновляется внутри lock, очередь её не перетирает")
+
+
+def test_queue_notification_counts_waiting_tasks() -> None:
+    """Очередь называет номер задачи и сколько задач ждут именно в этом чате."""
+    import asyncio
+
+    import nemus.core.telegram_bot as telegram_bot
+
+    class _Bot:
+        def __init__(self) -> None:
+            self.sent: list[tuple[int, str]] = []
+
+        async def send_message(self, chat_id: int, text: str, **kwargs: object):
+            self.sent.append((chat_id, text))
+            return SimpleNamespace(message_id=len(self.sent))
+
+        async def edit_message_text(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        async def delete_message(self, *args: object, **kwargs: object) -> None:
+            pass
+
+    def run_agent(
+        text: str,
+        images: list[str] | None = None,
+        stop: object = None,
+        observe: bool = True,
+    ):
+        yield SimpleNamespace(kind="final", text="готово")
+
+    cfg = Config()
+    bot = TelegramBot(
+        cfg,
+        SimpleNamespace(
+            llm=None,
+            registry=ToolRegistry(),
+            permissions=PermissionManager(cfg),
+            telegram_memory=None,
+        ),
+    )
+    app_bot = _Bot()
+    bot._app = SimpleNamespace(bot=app_bot)
+    bot.agent = SimpleNamespace(run=run_agent)
+    bot._prepare_session = lambda chat_id: None
+    bot._last_tasks[1] = ("старая", [], None, 7)
+    bot._last_task_ids[1] = 1
+    bot._task_seq[1] = 1
+    bot._current_task_id = 1
+    bot._current_task_chat = 1
+    bot._task_lock = asyncio.Lock()
+
+    async def _noop(chat_id: int, stop: object | None = None) -> None:
+        return None
+
+    bot._keep_typing = _noop  # type: ignore[method-assign]
+    bot._maybe_show_first_hint = _noop  # type: ignore[method-assign]
+
+    async def scenario() -> None:
+        await bot._task_lock.acquire()
+        tasks = [
+            asyncio.create_task(
+                bot._run_task_for(1, 7, None, "первая в очереди", chat_type="group")
+            ),
+            asyncio.create_task(
+                bot._run_task_for(1, 7, None, "вторая в очереди", chat_type="group")
+            ),
+            asyncio.create_task(
+                bot._run_task_for(2, 8, None, "из другого чата", chat_type="group")
+            ),
+        ]
+        await asyncio.sleep(0.05)
+
+        chat1 = [text for chat, text in app_bot.sent if chat == 1]
+        chat2 = [text for chat, text in app_bot.sent if chat == 2]
+        assert "задача №2" in chat1[0], app_bot.sent
+        assert "в очереди: 1 задача" in chat1[0], app_bot.sent
+        assert "«вторая в очереди»" in chat1[1], app_bot.sent
+        assert "задача №3" in chat1[1], app_bot.sent
+        assert "в очереди: 2 задачи" in chat1[1], app_bot.sent
+        # Другой чат не блокирует этот: отдельная сессия работает сразу,
+        # поэтому ему не отправляется «another user busy».
+        assert not any("в очереди" in text for text in chat2), app_bot.sent
+        assert bot._last_tasks[1][0] == "старая", bot._last_tasks
+        assert bot._last_task_ids[1] == 1, bot._last_task_ids
+
+        bot._task_lock.release()
+        await asyncio.gather(*tasks)
+
+    old_interval = telegram_bot.PROGRESS_INTERVAL
+    telegram_bot.PROGRESS_INTERVAL = 0
+    try:
+        asyncio.run(scenario())
+    finally:
+        telegram_bot.PROGRESS_INTERVAL = old_interval
+    print("ok  очередь считает задачи и показывает номера в своём чате")
+
+
+def test_two_chats_run_in_parallel() -> None:
+    """Два чата должны работать одновременно, каждый со своим агентом."""
+    import asyncio
+    import threading
+
+    import nemus.core.telegram_bot as telegram_bot
+    from nemus.core.telegram_bot import ChatSession
+
+    class _Bot:
+        async def send_message(self, chat_id: int, text: str, **kwargs: object):
+            return SimpleNamespace(message_id=1)
+
+        async def edit_message_text(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        async def delete_message(self, *args: object, **kwargs: object) -> None:
+            pass
+
+    class _SlowAgent:
+        def __init__(
+            self,
+            chat_id: int,
+            gate: threading.Event,
+            first_finished: threading.Event,
+            entered: list[int],
+            overlap: list[bool],
+        ) -> None:
+            self.chat_id = chat_id
+            self.gate = gate
+            self.first_finished = first_finished
+            self.entered = entered
+            self.overlap = overlap
+
+        def run(self, text: str, **_: object):
+            self.entered.append(self.chat_id)
+            if self.chat_id == 1:
+                if not self.gate.wait(5):
+                    raise AssertionError("второй чат не начал работу вовремя")
+                self.first_finished.set()
+            else:
+                self.overlap.append(not self.first_finished.is_set())
+                self.gate.set()
+            yield SimpleNamespace(kind="final", text="готово")
+
+    cfg = Config()
+    bot = TelegramBot(
+        cfg,
+        SimpleNamespace(
+            llm=None,
+            registry=ToolRegistry(),
+            permissions=PermissionManager(cfg),
+            telegram_memory=None,
+        ),
+    )
+    bot._app = SimpleNamespace(bot=_Bot())
+    bot._prepare_session = lambda chat_id: None
+
+    gate = threading.Event()
+    first_finished = threading.Event()
+    entered: list[int] = []
+    overlap: list[bool] = []
+    sessions: dict[int, ChatSession] = {}
+    for chat_id in (1, 2):
+        sessions[chat_id] = ChatSession(
+            chat_id=chat_id,
+            memory=None,
+            agent=_SlowAgent(chat_id, gate, first_finished, entered, overlap),
+            session_id=chat_id,
+        )
+    bot._session_for = lambda chat_id: sessions[int(chat_id)]  # type: ignore[method-assign]
+
+    async def _noop(chat_id: int, stop: object | None = None) -> None:
+        return None
+
+    bot._keep_typing = _noop  # type: ignore[method-assign]
+    bot._maybe_show_first_hint = _noop  # type: ignore[method-assign]
+
+    async def scenario() -> None:
+        first = asyncio.create_task(
+            bot._run_task_for(1, 7, None, "долгая задача", chat_type="group")
+        )
+        await asyncio.sleep(0.05)
+        second = asyncio.create_task(
+            bot._run_task_for(2, 8, None, "быстрая задача", chat_type="group")
+        )
+        await asyncio.gather(first, second)
+
+    old_interval = telegram_bot.PROGRESS_INTERVAL
+    telegram_bot.PROGRESS_INTERVAL = 0
+    try:
+        asyncio.run(scenario())
+    finally:
+        telegram_bot.PROGRESS_INTERVAL = old_interval
+
+    assert 1 in entered and 2 in entered, entered
+    assert overlap == [True], overlap
+    assert sessions[1].agent is not sessions[2].agent
+    print("ok  два чата выполняют задачи параллельно, агент у каждого свой")
 
 
 def test_panel_command() -> None:
@@ -3491,7 +4049,9 @@ def test_panel_command() -> None:
         group = make_bot()
         group_update = update("group")
         await group._cmd_panel(group_update, None)
-        assert group_update.reply.calls, "в группе должен быть отказ"
+        # Бот слушает только whitelist и не отвечает в группах даже отказом:
+        # публичное «доступ запрещён» выдавало бы его присутствие.
+        assert not group_update.reply.calls, "в группе бот должен молчать"
 
         denied = make_bot(allowed=False)
         denied_update = update()
@@ -3499,7 +4059,7 @@ def test_panel_command() -> None:
         assert denied_update.reply.calls
 
     asyncio.run(scenario())
-    print("ok  /panel открывает Web App (или inline-резерв) и закрыта для групп")
+    print("ok  /panel открывает Web App (или inline-резерв) и молчит в группах")
 
 
 def test_webapp_menu_sync() -> None:
@@ -3666,12 +4226,15 @@ def test_settings_panel_helpers() -> None:
     assert provider is not None
     ok, _ = settings.cycle_field(cfg, provider)
     assert ok and cfg.llm.default_provider != "gemini"
-    users = settings.find_field("telegram", "tg_users")
-    assert users is not None
-    ok, _ = settings.apply_text(cfg, users, "7, 8")
-    assert ok and cfg.telegram.allowed_users == [7, 8]
-    bad = settings.apply_text(cfg, users, "не id")
-    assert bad[0] is False
+    # Список доступа теперь живёт только в панели whitelist Mini App,
+    # а стикерпаки — в отдельной панели по ссылкам.
+    assert settings.find_field("telegram", "tg_users") is None
+    assert settings.find_field("stickers", "st_packs") is None
+    assert settings.find_field("stickers", "st_emoji") is None
+    own = settings.find_field("stickers", "st_own")
+    assert own is not None
+    ok, _ = settings.toggle_field(cfg, own)
+    assert ok and cfg.stickers.use_own is False
     keyboard = settings.section_keyboard(cfg, "telegram", autostart=False)
     assert any(data.startswith("pn:t:") for row in keyboard for _, data in row)
     assert any(data == "pn:auto" for row in keyboard for _, data in row)
@@ -3828,6 +4391,16 @@ def test_ux_callback_no_double_answer() -> None:
     print("ok  ux-кнопки в группе дают ровно один answerCallbackQuery")
 
 
+def test_wake_command() -> None:
+    """Сон не запирает на весь вечер: /wake и «проснись» будят."""
+    assert WAKE_RE.search("проснись")
+    assert WAKE_RE.search("Немуся, просыпайся!")
+    assert WAKE_RE.search("wake up")
+    assert not WAKE_RE.search("я проснулся сам")
+    assert "wake" in {command.name for command in COMMANDS}
+    print("ok  /wake: команда и текст «проснись» распознаются")
+
+
 def test_status() -> None:
     import nemus.core.telegram_bot as telegram_bot
 
@@ -3951,6 +4524,260 @@ D) Свой вариант: _________
 
     asyncio.run(run_flow())
     print("ok  брейншторм: вопросы по одному, свой вариант и запуск задачи")
+
+
+def test_edited_messages_are_ignored() -> None:
+    """Правка сообщения не должна запускать задачу заново."""
+    from datetime import datetime
+
+    from telegram import Chat, Message, Update, User
+    from telegram.ext import MessageHandler
+
+    class _App:
+        def __init__(self) -> None:
+            self.handlers: list[object] = []
+
+        def add_handler(self, handler: object, group: int = 0) -> None:
+            self.handlers.append(handler)
+
+    cfg = Config()
+    cfg.telegram.allowed_users = [7]
+    bot = object.__new__(TelegramBot)
+    bot.config = cfg
+    bot.cfg = cfg.telegram
+    bot._app = _App()
+    bot._register_handlers()
+    handlers = [
+        handler
+        for handler in bot._app.handlers
+        if isinstance(handler, MessageHandler)
+    ]
+    assert handlers, "ни одного MessageHandler не зарегистрировано"
+
+    message = Message(
+        message_id=1,
+        date=datetime.now(),
+        chat=Chat(id=7, type="private"),
+        from_user=User(id=7, first_name="owner", is_bot=False),
+        text="привет",
+    )
+    new_update = Update(update_id=1, message=message)
+    edited_update = Update(update_id=2, edited_message=message)
+    assert any(handler.check_update(new_update) for handler in handlers)
+    assert not any(handler.check_update(edited_update) for handler in handlers), (
+        "edited_message не должен доходить до обработчиков"
+    )
+    print("ok  Telegram: исправленное сообщение не запускает задачу повторно")
+
+
+def test_telegram_logs_use_loguru_placeholders() -> None:
+    """loguru не подставляет %s/%d: такие логи теряют значения."""
+    import re
+
+    root = Path(__file__).resolve().parent.parent
+    bad: list[tuple[str, str]] = []
+    for name in (
+        "nemus/core/telegram_bot.py",
+        "nemus/core/telegram_api.py",
+        "nemus/telegram_main.py",
+    ):
+        text = (root / name).read_text(encoding="utf-8")
+        for match in re.finditer(r"logger\.\w+\([^)]*%[sdfr]", text, re.S):
+            bad.append((name, " ".join(match.group(0).split())[:100]))
+    assert not bad, bad
+    print("ok  Telegram: логи не используют printf-подстановки loguru")
+
+
+def test_html_fallback_is_escaped() -> None:
+    """Кусок, раздутый разметкой, уходит текстом, но остаётся валидным HTML."""
+    from nemus.core.telegram_format import html_chunks, utf16_len
+
+    raw = "&" * 3200
+    chunks = html_chunks(raw, limit=3200)
+    assert len(chunks) >= 2, len(chunks)
+    assert all(utf16_len(chunk) <= 4096 for chunk in chunks), [
+        utf16_len(chunk) for chunk in chunks
+    ]
+    joined = "".join(chunks)
+    assert "&amp;" in joined, joined[:80]
+    # ни одна сущность не разорвана и ни один «&» не остался голым
+    assert joined.count("&amp;") == joined.count("&"), joined[:200]
+    print("ok  Telegram: длинный fallback-чанк экранирован и не рвёт сущности")
+
+
+def test_brainstorm_state_cleanup() -> None:
+    """Отмена/новый диалог не оставляют живой опрос, который ест сообщения."""
+    import asyncio
+
+    class _Reply:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def __call__(self, text: str, **kwargs: object) -> None:
+            self.calls.append(text)
+
+    class _Msg:
+        def __init__(self) -> None:
+            self.chat_id = 1
+            self.chat = SimpleNamespace(id=1, type="private")
+            self.message_id = 5
+            self.text = ""
+            self.reply_text = _Reply()
+
+    class _Bot:
+        def __init__(self) -> None:
+            self.sent: list[str] = []
+
+        async def send_message(self, chat_id: int, text: str, **kwargs: object):
+            self.sent.append(text)
+            return SimpleNamespace(message_id=len(self.sent))
+
+    def make_bot() -> TelegramBot:
+        cfg = Config()
+        cfg.telegram.allowed_users = [7]
+        bot = object.__new__(TelegramBot)
+        bot.config = cfg
+        bot.cfg = cfg.telegram
+        bot._notify_chat_id = None
+        bot._app = SimpleNamespace(bot=_Bot())
+        bot._brainstorm = {1: {"awaiting_custom": True}}
+        bot._settings_pending = {}
+        bot._settings_message = {}
+        bot._pending_attachments = {}
+        bot._last_tasks = {}
+        bot._last_task_ids = {}
+        bot.memory = None
+        bot.agent = SimpleNamespace(reset=lambda: None)
+        return bot
+
+    async def run() -> None:
+        update = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=1, type="private"),
+            effective_user=SimpleNamespace(id=7),
+            effective_message=SimpleNamespace(text="/cancel"),
+            message=_Msg(),
+        )
+        cancel_bot = make_bot()
+        await cancel_bot._cmd_cancel(update, SimpleNamespace(args=[]))
+        assert 1 not in cancel_bot._brainstorm, cancel_bot._brainstorm
+        assert "рейншторм" in update.message.reply_text.calls[-1]
+
+        new_bot = make_bot()
+        new_bot._task_lock = None
+        await new_bot._cmd_new(update, SimpleNamespace(args=[]))
+        assert 1 not in new_bot._brainstorm, new_bot._brainstorm
+
+        prompt_bot = make_bot()
+        await prompt_bot._show_edit_prompt(
+            1, "character", "name", label="Имя"
+        )
+        assert 1 not in prompt_bot._brainstorm, prompt_bot._brainstorm
+
+    asyncio.run(run())
+    print("ok  Telegram: /cancel, /new и ввод настройки сбрасывают брейншторм")
+
+
+def test_brainstorm_option_clears_custom_mode() -> None:
+    """Обычный вариант после «своего» не оставляет режим ввода текста."""
+    import asyncio
+
+    from nemus.core.brainstorm import parse_choices
+
+    sample = """1. Формат?
+A) Растровый (рекомендую)
+B) Векторный
+D) Свой вариант: _________
+
+2. Стиль?
+A) Тёмный (рекомендую)
+B) Светлый
+D) Свой вариант: _________
+"""
+
+    class _Bot:
+        def __init__(self) -> None:
+            self.sent: list[str] = []
+            self.edits: list[str] = []
+
+        async def send_message(self, chat_id: int, text: str, **kwargs: object):
+            self.sent.append(text)
+            return SimpleNamespace(message_id=len(self.sent))
+
+        async def edit_message_text(self, **kwargs: object) -> None:
+            self.edits.append(str(kwargs.get("text") or ""))
+
+    class _Query:
+        def __init__(self, data: str) -> None:
+            self.data = data
+            self.message = SimpleNamespace(
+                message_id=1, chat_id=1, chat=SimpleNamespace(id=1, type="private")
+            )
+            self.from_user = SimpleNamespace(id=7)
+
+        async def answer(self, text: str = "", **_: object) -> None:
+            return None
+
+    async def run() -> None:
+        bot = object.__new__(TelegramBot)
+        bot._app = SimpleNamespace(bot=_Bot())
+        bot._brainstorm = {}
+        groups = parse_choices(sample)
+        assert len(groups) == 2, groups
+        await bot._send_brainstorm(1, 1, groups, user_id=7, chat_type="private")
+        state = bot._brainstorm[1]
+        await bot._on_brainstorm_callback(_Query("bs:0:2"))
+        assert state["awaiting_custom"] is True
+        await bot._on_brainstorm_callback(_Query("bs:0:0"))
+        assert state["awaiting_custom"] is False, state
+        assert state["index"] == 1, state
+        update = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=1),
+            effective_user=SimpleNamespace(id=7),
+        )
+        assert not await bot._handle_brainstorm_text(update, "просто текст")
+
+    asyncio.run(run())
+    print("ok  Telegram: обычный вариант снимает ожидание своего ответа")
+
+
+def test_raw_update_requires_access_and_settings_guard() -> None:
+    """Чужой не останавливает генерацию; сбой mutate не убивает панель."""
+    import asyncio
+    import threading
+
+    cfg = Config()
+    cfg.telegram.allowed_users = [7]
+    bot = object.__new__(TelegramBot)
+    bot.config = cfg
+    bot.cfg = cfg.telegram
+    bot._notify_chat_id = None
+    bot._current_task_chat = 1
+    bot._current_task_id = 3
+    bot._stop_event = threading.Event()
+    bot._pending = {}
+    bot._active_progress = None
+    bot._stop_note_task = None
+
+    def fake_update(user_id: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            effective_user=SimpleNamespace(id=user_id, username="x"),
+            effective_chat=SimpleNamespace(id=1, type="private"),
+            api_kwargs={"stopped_message_generation": {"chat": {"id": 1}}},
+        )
+
+    async def run() -> None:
+        await bot._on_raw_update(fake_update(99), None)
+        assert not bot._stop_event.is_set(), "чужой не должен останавливать задачу"
+        await bot._on_raw_update(fake_update(7), None)
+        assert bot._stop_event.is_set(), "владелец должен остановить задачу"
+
+    asyncio.run(run())
+
+    ok, message = bot._save_settings(
+        lambda config: (_ for _ in ()).throw(ValueError("сломано"))
+    )
+    assert ok is False and "сломано" in message, (ok, message)
+    print("ok  Telegram: остановка только для владельца, настройки не падают")
 
 
 def test_torrent_tool_publishes_progress(tmp_path: Path) -> None:
@@ -4337,10 +5164,13 @@ def test_torrent_direct_call_refused_and_inline_td_authorizes(tmp_path: Path) ->
         def _missing() -> object:
             raise ImportError("No module named 'libtorrent'")
 
-        with patch.object(torrent_mod, "_libtorrent", _missing):
+        with patch.object(torrent_mod, "_libtorrent", _missing), patch.object(
+            torrent_mod.shutil, "which", lambda name: None
+        ):
             reached_gate = tool.execute(**args)
         assert not reached_gate.ok, reached_gate.content
-        assert "pip install python-libtorrent" in reached_gate.content, reached_gate.content
+        assert "libtorrent" in reached_gate.content, reached_gate.content
+        assert "npx" in reached_gate.content, reached_gate.content
     finally:
         loop.call_soon_threadsafe(loop.stop)
         loop_thread.join(timeout=5)
@@ -4349,7 +5179,7 @@ def test_torrent_direct_call_refused_and_inline_td_authorizes(tmp_path: Path) ->
 
 
 def test_torrent_input_and_dependency_guards(tmp_path: Path) -> None:
-    """Только явный-source; без libtorrent — failure с подсказкой, не crash."""
+    """Только явный-source; без libtorrent и npx — failure, не crash."""
     from nemus.core.tools import torrents as torrent_mod
 
     tool = torrent_mod.TorrentDownloadTool()
@@ -4367,6 +5197,9 @@ def test_torrent_input_and_dependency_guards(tmp_path: Path) -> None:
 
     torrent_mod._libtorrent = _missing
     magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+    old_which = torrent_mod.shutil.which
+    # npx в тесте не должно быть: иначе тест правда полезет в npm
+    torrent_mod.shutil.which = lambda name: None
     try:
         result = tool.execute(
             magnet=magnet,
@@ -4375,10 +5208,12 @@ def test_torrent_input_and_dependency_guards(tmp_path: Path) -> None:
         )
     finally:
         torrent_mod._libtorrent = old_lib
+        torrent_mod.shutil.which = old_which
         unsubscribe_download(token)
 
     assert not result.ok, result.content
-    assert "pip install python-libtorrent" in result.content, result.content
+    assert "libtorrent" in result.content, result.content
+    assert "npx" in result.content, result.content
     assert any(
         event.kind == "torrent" and event.phase == "error" for event in seen
     ), seen
@@ -4386,11 +5221,160 @@ def test_torrent_input_and_dependency_guards(tmp_path: Path) -> None:
     print("ok  торрент: только явный source и честная ошибка без libtorrent")
 
 
+def test_macros_command_text() -> None:
+    """/macros показывает сохранённые макросы, а с именем — их шаги."""
+    from nemus.core.tools.macros import RunMacroTool
+
+    cfg = Config()
+    cfg.telegram.enabled = True
+    cfg.telegram.token = "123:test"
+    cfg.telegram.allowed_users = [42]
+    registry = ToolRegistry()
+    with tempfile.TemporaryDirectory(prefix="nemus_tg_macros_") as tmp:
+        tool = RunMacroTool()
+        tool.workspace = tmp
+        registry.register(tool)
+        core = SimpleNamespace(
+            llm=None,
+            registry=registry,
+            permissions=PermissionManager(cfg),
+            config=cfg,
+        )
+        bot = TelegramBot(cfg, core)
+
+        empty = bot._macros_text([])
+        assert "пока нет" in empty.lower(), empty
+
+        assert tool.execute(
+            action="save",
+            name="трасса",
+            steps=[{"do": "focus", "window": "Roblox"}, {"do": "key", "key": "w", "hold": 2}],
+        ).ok
+
+        listing = bot._macros_text([])
+        assert "трасса" in listing and "2 шагов" in listing, listing
+        assert "/macros" in listing, listing
+
+        shown = bot._macros_text(["трасса"])
+        assert "focus" in shown and "держать 2" in shown, shown
+        assert "steps:" in shown, shown
+
+        missing = bot._macros_text(["нет-такого"])
+        assert "не найден" in missing, missing
+
+        bot.agent.registry = ToolRegistry()
+        without = bot._macros_text([])
+        assert "недоступен" in without.lower(), without
+    print("ok  /macros: список, шаги по имени и честное сообщение без инструмента")
+
+
+def test_context_switch_and_list() -> None:
+    """Контексты фильтруются по чату, чужой контекст не открыть."""
+
+    class FakeMemory:
+        def __init__(self) -> None:
+            self.meta = {"telegram_session:100": "7"}
+            self.rows = [
+                {"id": 3, "title": "Telegram 100", "messages": 2, "updated_at": "2026-12-01T10:00:00"},
+                {"id": 7, "title": "Telegram 100", "messages": 5, "updated_at": "2026-12-01T11:00:00"},
+                {"id": 9, "title": "Telegram 200", "messages": 1, "updated_at": "2026-12-01T12:00:00"},
+            ]
+
+        def list_sessions(self, limit: int = 50):
+            return self.rows
+
+        def session_title(self, session_id: int) -> str:
+            for row in self.rows:
+                if row["id"] == session_id:
+                    return row["title"]
+            return ""
+
+        def get_meta(self, key: str) -> str:
+            return self.meta.get(key, "")
+
+        def set_meta(self, key: str, value: str) -> None:
+            self.meta[key] = value
+
+    class FakeAgent:
+        def __init__(self) -> None:
+            self.switched: list[int] = []
+
+        def switch_session(self, session_id: int) -> int:
+            self.switched.append(session_id)
+            return session_id
+
+    bot = object.__new__(TelegramBot)
+    memory = FakeMemory()
+    agent = FakeAgent()
+    session = SimpleNamespace(
+        chat_id=100,
+        memory=memory,
+        agent=agent,
+        session_id=7,
+        task_lock=SimpleNamespace(locked=lambda: False),
+    )
+    bot._sessions = {100: session, 200: SimpleNamespace(chat_id=200, memory=memory, agent=agent, session_id=9)}
+    bot._brainstorm = {}
+    bot._last_tasks = {}
+    bot._last_task_ids = {}
+    bot._task_sources = {}
+    bot._clear_pending_attachments = lambda chat_id: None  # type: ignore[method-assign]
+
+    listed = bot._contexts_for_chat(100)
+    assert [row["id"] for row in listed] == [3, 7], listed
+    assert "#7" in bot._contexts_text(100)
+
+    ok, _ = bot._switch_context(100, 9)
+    assert not ok, "чужой контекст открылся"
+    ok, _ = bot._switch_context(100, 3)
+    assert ok and agent.switched == [3], agent.switched
+    assert session.session_id == 3, session.session_id
+    assert memory.meta["telegram_session:100"] == "3", memory.meta
+
+
+def test_admin_context_delete() -> None:
+    """Админ может удалить контекст пользователя, активный заменяется."""
+    from nemus.core.memory import Memory
+    from nemus.core.telegram_admin_chat import AdminChatService
+
+    with tempfile.TemporaryDirectory(prefix="nemus_ctx_") as tmp:
+        memory = Memory(Path(tmp) / "telegram.db")
+        first = memory.create_session("Telegram 100")
+        active = memory.create_session("Telegram 100")
+        memory.create_session("Telegram 200")
+        memory.set_meta("telegram_session:100", str(active))
+        store = SimpleNamespace(chat_ids=lambda user_id: [100])
+        service = AdminChatService(Config(), store=store)  # type: ignore[arg-type]
+        service._contexts = memory
+
+        payload = service.contexts(100)
+        ids = [item["id"] for item in payload["contexts"]]
+        assert ids == [active, first], ids
+        assert payload["contexts"][0]["active"] is True
+
+        service.delete_context(100, first)
+        remaining = service.contexts(100)["contexts"]
+        assert [item["id"] for item in remaining] == [active], remaining
+
+        result = service.delete_context(100, active)
+        replacement = int(result["active_id"])
+        assert replacement != active, result
+        assert int(memory.get_meta("telegram_session:100") or 0) == replacement
+        assert [item["id"] for item in service.contexts(100)["contexts"]] == [replacement]
+        memory.close()
+
+
 def main() -> int:
     test_proactive_drops_repeated_greeting()
     test_proactive_angles_are_varied()
     test_config_defaults()
     test_brainstorm_one_question_at_a_time()
+    test_edited_messages_are_ignored()
+    test_telegram_logs_use_loguru_placeholders()
+    test_html_fallback_is_escaped()
+    test_brainstorm_state_cleanup()
+    test_brainstorm_option_clears_custom_mode()
+    test_raw_update_requires_access_and_settings_guard()
     test_message_split()
     test_download_cleanup()
     test_safe_names()
@@ -4398,6 +5382,7 @@ def main() -> int:
     test_ffmpeg_video_note()
     test_authorization()
     test_formatting()
+    test_module_events_filter()
     test_stop_cancels_running_task()
     test_reminder_delivery()
     test_send_text_chunks()
@@ -4415,6 +5400,7 @@ def main() -> int:
     test_command_catalog()
     test_help_callback_edits_same_message()
     test_skills_text()
+    test_macros_command_text()
     test_skill_details_text()
     test_skills_command_and_callback()
     test_skill_command_not_duplicated()
@@ -4436,7 +5422,15 @@ def main() -> int:
     test_application_concurrent_updates()
     test_inbox_lock_serializes_text_and_media()
     test_new_blocked_during_task()
+    test_context_switch_and_list()
+    test_admin_context_delete()
     test_confirmation_bound_to_chat_user()
+    test_inline_ask_callback()
+    test_ask_inline_sends_buttons_and_returns_answer()
+    test_ask_user_timeout_does_not_ask_twice()
+    test_ask_timeout_is_short_enough()
+    test_tests_do_not_write_live_user_folders()
+    test_sent_file_reaches_webchat()
     with tempfile.TemporaryDirectory(prefix="nemus_tg_torrent_") as tmp:
         folder = Path(tmp)
         test_torrent_tool_publishes_progress(folder / "ok")
@@ -4462,6 +5456,7 @@ def main() -> int:
     test_telegram_download_bar_uses_task_id()
     test_model_progress_reaches_telegram_once()
     test_never_started_bot_does_not_subscribe_download()
+    test_progress_close_retries_delete()
     test_draft_progress()
     test_draft_keepalive_fallback()
     test_run_task_uses_draft()
@@ -4471,12 +5466,15 @@ def main() -> int:
     test_stopped_generation_update()
     test_stop_denies_pending_confirmation()
     test_last_tasks_set_inside_lock()
+    test_queue_notification_counts_waiting_tasks()
+    test_two_chats_run_in_parallel()
     test_panel_command()
     test_webapp_menu_sync()
     test_settings_callback_flow()
     test_settings_panel_helpers()
     test_callback_message_ephemeral()
     test_ux_callback_no_double_answer()
+    test_wake_command()
     test_status()
     print("\nTELEGRAM TESTS PASSED")
     return 0

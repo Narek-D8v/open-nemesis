@@ -257,6 +257,40 @@ def test_bridge_confirm_threading() -> None:
     print("ok  подтверждение из фонового потока через Qt-сигнал")
 
 
+def test_bridge_ask_from_thread() -> None:
+    """Вопрос ask_user из realtime-потока решается диалогом в главном потоке."""
+    from unittest import mock
+
+    from PySide6.QtWidgets import QApplication, QInputDialog
+
+    from nemus.app import RealtimeBridge
+    from nemus.gui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow(None, "Тест")
+    bridge = RealtimeBridge(win, win)
+    results: list[str] = []
+
+    def worker() -> None:
+        results.append(bridge.ask("Что выбрать?", ["первый", "второй"]))
+
+    with mock.patch.object(
+        QInputDialog, "getItem", staticmethod(lambda *a, **k: ("второй", True))
+    ):
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        ticks = 0
+        while not results and ticks < 50:
+            app.processEvents()
+            threading.Event().wait(0.1)
+            ticks += 1
+        t.join(timeout=2)
+
+    assert results == ["второй"], results
+    win.close()
+    print("ok  вопрос ask_user из фонового потока через Qt-сигнал")
+
+
 def test_settings_dialog() -> None:
     from PySide6.QtWidgets import QApplication
 
@@ -426,6 +460,7 @@ def main() -> int:
         test_permission_gate,
         test_gui_button,
         test_bridge_confirm_threading,
+        test_bridge_ask_from_thread,
         test_settings_dialog,
         test_aec,
         test_gemini_audio_and_latency,

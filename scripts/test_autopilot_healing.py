@@ -84,6 +84,89 @@ def test_autopilot_files_and_log() -> None:
     print("ok  автопилот: файл и строка лога превращаются в события")
 
 
+def test_repeated_log_error_is_not_spammed() -> None:
+    """Одна и та же ошибка с новым временем не приходит в чат каждый час."""
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        cfg = Config()
+        cfg.autopilot.enabled = True
+        cfg.autopilot.state_db = str(folder / "autopilot.db")
+        cfg.autopilot.quiet_hours_start = "00:00"
+        cfg.autopilot.quiet_hours_end = "00:00"
+        log = folder / "repeat.log"
+        log.write_text("INFO start\n", encoding="utf-8")
+        cfg.autopilot.rules = [
+            AutopilotRule(
+                id="errors",
+                trigger="log_error",
+                path=str(log),
+                message="Ошибка: {line}",
+                cooldown_minutes=0,
+            )
+        ]
+        events = []
+        service = Autopilot(cfg, on_event=events.append)
+        service._check_all(force=True, initialize=True)
+        line = "{stamp} | ERROR | nemus.telegram_main:main:310 - Bot API не отвечает\n"
+        with log.open("a", encoding="utf-8") as handle:
+            handle.write(line.format(stamp="2026-12-04 16:47:46.192"))
+        first = service.check_now()
+        with log.open("a", encoding="utf-8") as handle:
+            handle.write(line.format(stamp="2026-12-04 17:47:46.192"))
+        second = service.check_now()
+        assert first == 1, first
+        assert second == 0, second
+        assert len(events) == 1, events
+        service.close()
+    print("ok  автопилот: повтор той же ошибки в логе не спамит")
+
+
+def test_module_logs_do_not_spam_telegram() -> None:
+    """Строки воркера модуля не становятся событиями автопилота."""
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        cfg = Config()
+        cfg.autopilot.enabled = True
+        cfg.autopilot.state_db = str(folder / "autopilot.db")
+        cfg.autopilot.quiet_hours_start = "00:00"
+        cfg.autopilot.quiet_hours_end = "00:00"
+        log = folder / "module.log"
+        log.write_text("INFO start\n", encoding="utf-8")
+        cfg.autopilot.rules = [
+            AutopilotRule(
+                id="errors",
+                trigger="log_error",
+                path=str(log),
+                message="Ошибка: {line}",
+                cooldown_minutes=0,
+            )
+        ]
+        events = []
+        service = Autopilot(cfg, on_event=events.append)
+        service._check_all(force=True, initialize=True)
+        with log.open("a", encoding="utf-8") as handle:
+            handle.write(
+                "2026-12-05 11:40:59 | ERROR | "
+                "nemus.core.modules.manager:_start_locked:255 - "
+                "Модуль mc: не удалось запустить\n"
+            )
+            handle.write(
+                "2026-12-05 11:41:00 | INFO | "
+                "nemus.core.modules.manager:_on_worker_log:428 - "
+                "Модуль mc: Error: connect ECONNREFUSED\n"
+            )
+            handle.write(
+                "2026-12-05 11:41:01 | ERROR | nemus.telegram_main:main:310 - "
+                "Bot API не отвечает\n"
+            )
+        sent = service.check_now()
+        service.close()
+    assert sent == 1, sent
+    assert len(events) == 1, events
+    assert "Bot API" in events[0].message
+    print("ok  логи модулей не уходят в Telegram")
+
+
 def test_autopilot_settings_toggle() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Config()
@@ -184,6 +267,25 @@ def test_schedule_catchup() -> None:
     print("ok  schedule догоняет пропущенное время в пределах catchup_minutes")
 
 
+def test_autonomy_respects_proactive_switch() -> None:
+    """Автономность не пишет первой, если в характере это выключено."""
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = Config()
+        cfg.autopilot.enabled = True
+        cfg.autopilot.autonomy.enabled = True
+        cfg.autopilot.state_db = str(Path(tmp) / "autopilot.db")
+        cfg.character.proactive_enabled = False
+        service = Autopilot(cfg)
+        with patch.object(
+            service._autonomy,
+            "check",
+            side_effect=AssertionError("наблюдение не должно запускаться"),
+        ):
+            assert service._check_autonomy(initialize=False) == 0
+        service.close()
+    print("ok  автономность молчит при выключенном «Писать первой»")
+
+
 def test_autonomy_session_and_idle() -> None:
     now = [1_000_000.0]
     activity = [Activity(available=True, idle_seconds=0, app="Code")]
@@ -217,6 +319,67 @@ def test_autonomy_session_and_idle() -> None:
     now[0] += 20 * 60
     assert watcher.check() is None, "встреча после перерыва тоже уважает cooldown"
     print("ok  самостоятельность замечает долгую сессию, перерыв и cooldown")
+
+
+def test_autonomy_does_not_carry_session_across_day_or_gap() -> None:
+    class Store:
+        def __init__(self) -> None:
+            self.data: dict[str, str] = {}
+
+        def get_meta(self, key: str, default: str = "") -> str:
+            return self.data.get(key, default)
+
+        def set_meta(self, key: str, value: str) -> None:
+            self.data[key] = value
+
+    now = [RealDatetime(2026, 11, 26, 22, 0).timestamp()]
+    activity = [Activity(available=True, idle_seconds=0, app="Code")]
+
+    class Sampler:
+        def sample(self, *, read_title: bool = False) -> Activity:
+            return activity[0]
+
+    cfg = AutonomyConfig(
+        enabled=True,
+        session_minutes=90,
+        idle_minutes=5,
+        cooldown_minutes=45,
+        welcome_back=True,
+        welcome_after_minutes=15,
+    )
+    store = Store()
+    watcher = AutonomyWatcher(
+        cfg, store=store, sampler=Sampler(), clock=lambda: now[0]
+    )
+    assert watcher.check() is None
+
+    # полночь: вчерашняя сессия не должна стать сегодняшней
+    now[0] = RealDatetime(2026, 11, 27, 0, 5).timestamp()
+    assert watcher.check() is None, "смена дня не должна давать break"
+    now[0] += 91 * 60
+    signal = watcher.check()
+    assert signal is not None and signal.kind == "break", signal
+    assert signal.context["session_minutes"] <= 92, signal.context
+
+    # долгий разрыв наблюдения (ночь/перезапуск) — тоже новая сессия
+    now[0] += 60 * 60
+    watcher.mark_emitted(now[0])
+    now[0] += 4 * 3600
+    assert watcher.check() is None, "долгий разрыв не должен давать break"
+    now[0] += 91 * 60
+    signal = watcher.check()
+    assert signal is not None and signal.kind == "break", signal
+    assert signal.context["session_minutes"] <= 92, signal.context
+
+    # сессия из прошлого запуска процесса тоже не считается непрерывной
+    stale = Store()
+    stale.data["autonomy:session_start"] = str(time.time() - 3600)
+    stale.data["autonomy:last_sample"] = str(time.time() - 60)
+    restarted = AutonomyWatcher(
+        cfg, store=stale, sampler=Sampler(), clock=lambda: time.time()
+    )
+    assert restarted._session_start == 0, restarted._session_start
+    print("ok  самостоятельность не переносит сессию через день и долгий простой")
 
 
 def test_autonomy_watcher_reaches_autopilot() -> None:
@@ -255,6 +418,31 @@ def test_autonomy_watcher_reaches_autopilot() -> None:
         assert seen.get("marked")
         service.close()
     print("ok  автономность превращается в реплику автопилота без user-промпта")
+
+
+def test_autonomy_can_be_muted() -> None:
+    """Сообщения от скуки отключаются, не трогая правила автопилота."""
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = Config()
+        cfg.autopilot.enabled = True
+        cfg.autopilot.state_db = str(Path(tmp) / "autopilot.db")
+        cfg.autopilot.autonomy.enabled = False
+        events = []
+        service = Autopilot(
+            cfg,
+            on_event=events.append,
+            autonomy_message=lambda ctx: "Пора размяться.",
+        )
+
+        class _BoomWatcher:
+            def check(self):
+                raise AssertionError("выключенная самостоятельность не наблюдает")
+
+        service._autonomy = _BoomWatcher()
+        assert service._check_autonomy() == 0
+        assert events == []
+        service.close()
+    print("ok  сообщения от скуки можно выключить отдельно от автопилота")
 
 
 def test_autonomy_message_uses_character() -> None:
@@ -434,12 +622,17 @@ def test_error_helpers_and_settings() -> None:
 
 if __name__ == "__main__":
     test_autopilot_files_and_log()
+    test_repeated_log_error_is_not_spammed()
+    test_module_logs_do_not_spam_telegram()
     test_autopilot_settings_toggle()
     test_disk_rule_uses_real_percent()
     test_quiet_hours_queue_and_flush()
     test_schedule_catchup()
+    test_autonomy_respects_proactive_switch()
     test_autonomy_session_and_idle()
+    test_autonomy_does_not_carry_session_across_day_or_gap()
     test_autonomy_watcher_reaches_autopilot()
+    test_autonomy_can_be_muted()
     test_autonomy_message_uses_character()
     test_autopilot_quiet_hours()
     test_self_healing_apply_and_rollback()

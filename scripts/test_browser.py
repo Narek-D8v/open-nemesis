@@ -177,7 +177,9 @@ def test_fallback_when_playwright_missing() -> None:
 
     builtins.__import__ = fake_import
     try:
-        res = browser_mod.PlaywrightOpenTool().execute(url="https://example.com")
+        res = browser_mod.PlaywrightOpenTool().execute(
+            url="https://example.com", headless=True
+        )
     finally:
         builtins.__import__ = real_import
     assert res.ok, res.content
@@ -189,7 +191,9 @@ def test_fallback_when_engine_missing() -> None:
     calls = _capture_open()
     _install_fake_playwright(lambda: _CtxRaises())
     try:
-        res = browser_mod.PlaywrightOpenTool().execute(url="https://youtube.com")
+        res = browser_mod.PlaywrightOpenTool().execute(
+            url="https://youtube.com", headless=True
+        )
     finally:
         _remove_fake_playwright()
     assert res.ok, res.content
@@ -201,7 +205,9 @@ def test_navigation_error_is_reported() -> None:
     calls = _capture_open()
     _install_fake_playwright(_ctx(_BrowserBadNav()))
     try:
-        res = browser_mod.PlaywrightOpenTool().execute(url="https://bad.invalid")
+        res = browser_mod.PlaywrightOpenTool().execute(
+            url="https://bad.invalid", headless=True
+        )
     finally:
         _remove_fake_playwright()
     assert not res.ok, res.content
@@ -213,13 +219,34 @@ def test_success_path_uses_playwright() -> None:
     calls = _capture_open()
     _install_fake_playwright(_ctx(_Browser()))
     try:
-        res = browser_mod.PlaywrightOpenTool().execute(url="https://ok.example")
+        res = browser_mod.PlaywrightOpenTool().execute(
+            url="https://ok.example", headless=True
+        )
     finally:
         _remove_fake_playwright()
     assert res.ok, res.content
     assert "Example" in res.content, res.content
     assert calls == [], "при работающем playwright системный браузер не нужен"
     print("ok  работает playwright -> без системного браузера")
+
+
+def test_visible_open_skips_playwright() -> None:
+    """Видимое открытие всегда идёт в системный браузер, не в Playwright."""
+    calls = _capture_open()
+
+    def forbidden() -> object:
+        raise AssertionError("для видимого окна Playwright не должен вызываться")
+
+    _install_fake_playwright(forbidden)
+    try:
+        res = browser_mod.PlaywrightOpenTool().execute(
+            url="https://visible.example", headless=False
+        )
+    finally:
+        _remove_fake_playwright()
+    assert res.ok, res.content
+    assert calls == ["https://visible.example"], calls
+    print("ok  видимое окно -> системный браузер без Playwright")
 
 
 def test_browser_download_saves_file_and_publishes(tmp_path: Path) -> None:
@@ -357,6 +384,7 @@ if __name__ == "__main__":
     test_fallback_when_engine_missing()
     test_navigation_error_is_reported()
     test_success_path_uses_playwright()
+    test_visible_open_skips_playwright()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         test_browser_download_saves_file_and_publishes(root / "a")

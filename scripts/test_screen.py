@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -38,12 +40,12 @@ def test_see_screen() -> None:
 def test_vision_detection() -> None:
     from nemus.core.tools.screen import model_supports_vision
 
-    assert model_supports_vision("gemini-2.0-flash")
-    assert model_supports_vision("gpt-4o")
+    assert model_supports_vision("gemini/gemini-3.5-flash")
+    assert model_supports_vision("gpt-5.4")
     assert not model_supports_vision("gpt-3.5-turbo")
     assert not model_supports_vision("llama-3.1-70b-instruct")
     assert model_supports_vision("gpt-3.5-turbo", "image")
-    assert not model_supports_vision("gemini-2.0-flash", "ocr")
+    assert not model_supports_vision("gemini/gemini-3.5-flash", "ocr")
     print("OK vision detection: эвристика и режимы override")
 
 
@@ -230,6 +232,249 @@ def test_control_type_unicode() -> None:
     print("OK control_screen: Unicode через буфер обмена, без тихой потери")
 
 
+class FakeHolder:
+    def __init__(self) -> None:
+        self.down: list[str] = []
+        self.up: list[str] = []
+
+    def keyDown(self, key):  # noqa: ANN001
+        self.down.append(key)
+
+    def keyUp(self, key):  # noqa: ANN001
+        self.up.append(key)
+
+
+def test_control_hold() -> None:
+    """hold зажимает клавиши на duration и всегда отпускает их."""
+    tool = screen.ControlScreenTool()
+    tool.settings = get_config().screen
+    fake = FakeHolder()
+    slept: list[float] = []
+    original_sleep = screen.time.sleep
+    original_active = screen._active_window_title
+    try:
+        screen.time.sleep = lambda seconds: slept.append(seconds)
+        screen._active_window_title = lambda: "Roblox"
+        res = tool._hold(fake, {"keys": ["W", "shift"], "duration": 2})
+        assert res.ok, res.content
+        assert fake.down == ["w", "shift"], fake.down
+        assert fake.up == ["shift", "w"], fake.up
+        assert slept == [2.0], slept
+        assert "Roblox" in res.content, res.content
+
+        # при сбое во время удержания клавиши всё равно отпускаются
+        fake2 = FakeHolder()
+        screen.time.sleep = lambda seconds: (_ for _ in ()).throw(KeyboardInterrupt())
+        try:
+            tool._hold(fake2, {"key": "w", "duration": 1})
+        except KeyboardInterrupt:
+            pass
+        assert fake2.up == ["w"], fake2.up
+
+        assert not tool._hold(fake, {"keys": ["w"]}).ok  # нет duration
+    finally:
+        screen.time.sleep = original_sleep
+        screen._active_window_title = original_active
+    print("OK control_screen: hold зажимает и всегда отпускает клавиши")
+
+
+def test_windows_and_focus() -> None:
+    """Список окон и поиск заголовка; чужой фокус тест не забирает."""
+    if sys.platform != "win32":
+        print("SKIP windows: проверка только для Windows")
+        return
+    windows = screen._list_windows()
+    assert windows, "список окон пуст"
+    assert all(w["title"] for w in windows), windows
+    sample = windows[0]["title"]
+    assert screen._find_window(sample[:5]) is not None
+    assert screen._find_window("заведомо-нет-такого-окна-xyz") is None
+
+    tool = screen.ControlScreenTool()
+    tool.settings = get_config().screen
+    listing = tool.execute(action="windows")
+    assert listing.ok and "активное" in listing.content, listing.content
+
+    # текущее активное окно уже впереди — просто проверяем, что фокус подтверждается
+    user32 = screen._win32()
+    hwnd = int(user32.GetForegroundWindow() or 0)
+    if hwnd:
+        ok, active = screen._focus_window(hwnd)
+        assert ok, active
+
+    res = tool.execute(action="focus", window="заведомо-нет-такого-окна-xyz")
+    assert not res.ok and "не найдено" in res.content, res.content
+    print(f"OK control_screen: окон {len(windows)}, windows/focus работают")
+
+
+class FakeInput:
+    """Подмена pyautogui: пишет события, чтобы проверить порядок и отпускание."""
+
+    KEYBOARD_KEYS = ["w", "a", "s", "d", "shift", "space", "left"]
+
+    def __init__(self) -> None:
+        self.events: list[tuple] = []
+        self.fail_on: str | None = None
+
+    def keyDown(self, key):  # noqa: ANN001
+        if key == self.fail_on:
+            raise RuntimeError("клавиатура занята")
+        self.events.append(("down", key))
+
+    def keyUp(self, key):  # noqa: ANN001
+        self.events.append(("up", key))
+
+    def click(self, **kwargs):
+        self.events.append(("click", kwargs))
+
+    def moveTo(self, x, y, duration=0.0):  # noqa: ANN001
+        self.events.append(("move", x, y))
+
+    def scroll(self, amount):  # noqa: ANN001
+        self.events.append(("scroll", amount))
+
+    def write(self, text, interval=0.0):  # noqa: ANN001
+        self.events.append(("type", text))
+
+
+def test_macro_runs_steps() -> None:
+    """Макрос идёт шагами с таймингами, фокусом и повторами."""
+    from nemus.core.tools import macros
+
+    tool = macros.RunMacroTool()
+    fake = FakeInput()
+    original_pg = macros._load_pyautogui
+    original_find = screen._find_window
+    original_focus = screen._focus_window
+    original_active = screen._active_window_title
+    try:
+        macros._load_pyautogui = lambda: fake
+        screen._find_window = lambda query: {"hwnd": 1, "title": "Roblox"}
+        screen._focus_window = lambda hwnd: (True, "Roblox")
+        screen._active_window_title = lambda: "Roblox"
+        steps = [
+            {"do": "focus", "window": "Roblox"},
+            {"do": "key", "keys": ["w", "Shift"], "hold": 0.01},
+            {"do": "sleep", "seconds": 0.01},
+            {"do": "click", "x": 10, "y": 20},
+            {"do": "type", "text": "hi"},
+        ]
+        res = tool.execute(steps=steps, repeat=2, interval=0)
+        assert res.ok, res.content
+        assert "Roblox" in res.content, res.content
+        assert fake.events.count(("down", "w")) == 2, fake.events
+        assert fake.events.count(("up", "w")) == 2, fake.events
+        assert ("up", "shift") in fake.events, fake.events
+        assert res.data["repeat"] == 2
+
+        # при сбое на втором шаге первая клавиша не остаётся зажатой
+        fake2 = FakeInput()
+        fake2.fail_on = "a"
+        macros._load_pyautogui = lambda: fake2
+        res = tool.execute(
+            steps=[{"do": "key", "key": "w", "hold": 0.01}, {"do": "key", "keys": ["w", "a"], "hold": 0.01}]
+        )
+        assert not res.ok and "сорвался" in res.content, res.content
+        assert ("up", "w") in fake2.events, fake2.events
+
+        # ошибки в шагах ловятся до запуска — ничего не нажимаем
+        before = len(fake.events)
+        bad = tool.execute(steps=[{"do": "key", "keys": ["w"], "hold": 0.01}, {"do": "nope"}])
+        assert not bad.ok and "не запущен" in bad.content, bad.content
+        bad_key = tool.execute(steps=[{"do": "key", "key": "не-клавиша", "hold": 1}])
+        assert not bad_key.ok and "не запущен" in bad_key.content, bad_key.content
+        assert len(fake.events) == before, "при ошибке не должно быть ввода"
+    finally:
+        macros._load_pyautogui = original_pg
+        screen._find_window = original_find
+        screen._focus_window = original_focus
+        screen._active_window_title = original_active
+    print("OK run_macro: шаги, повторы, фокус и отпускание клавиш")
+
+
+def test_macro_saved_roundtrip() -> None:
+    """Сохранённый макрос перечитывается и запускается по имени."""
+    from nemus.core.tools import macros
+
+    fake = FakeInput()
+    original_pg = macros._load_pyautogui
+    original_active = screen._active_window_title
+    try:
+        macros._load_pyautogui = lambda: fake
+        screen._active_window_title = lambda: "Roblox"
+        with tempfile.TemporaryDirectory() as tmp:
+            tool = macros.RunMacroTool()
+            tool.workspace = tmp
+            steps = [{"do": "key", "key": "w", "hold": 0.01}]
+            saved = tool.execute(
+                action="save", name="трасса", steps=steps, repeat=2, description="тест"
+            )
+            assert saved.ok, saved.content
+            assert (Path(tmp) / "macros" / "трасса.json").is_file()
+
+            listing = tool.execute(action="list")
+            assert listing.ok and "трасса" in listing.content, listing.content
+
+            shown = tool.execute(action="show", name="трасса")
+            assert shown.ok, shown.content
+            assert "steps:" in shown.content and "держать" in shown.content, shown.content
+            assert shown.data["repeat"] == 2, shown.data
+
+            res = tool.execute(action="run", name="трасса")
+            assert res.ok, res.content
+            assert fake.events.count(("down", "w")) == 2, fake.events
+            assert fake.events.count(("up", "w")) == 2, fake.events
+
+            missing = tool.execute(action="run", name="нет-такого")
+            assert not missing.ok and "не найден" in missing.content, missing.content
+            assert not tool.execute(
+                action="save", name="../escape", steps=steps
+            ).ok, "путь за пределы workspace должен быть отклонён"
+
+            deleted = tool.execute(action="delete", name="трасса")
+            assert deleted.ok, deleted.content
+            assert not (Path(tmp) / "macros" / "трасса.json").exists()
+            assert not tool.execute(action="show", name="трасса").ok
+            assert not tool.execute(action="delete", name="трасса").ok, "повторное удаление"
+    finally:
+        macros._load_pyautogui = original_pg
+        screen._active_window_title = original_active
+    print("OK run_macro: save/list/run по имени, имя-путь отклоняется")
+
+
+def test_macro_window_warning() -> None:
+    """list/show предупреждают, если окно макроса не открыто."""
+    if sys.platform != "win32":
+        print("SKIP macro windows: проверка только для Windows")
+        return
+    from nemus.core.tools import macros
+
+    original_find = screen._find_window
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            tool = macros.RunMacroTool()
+            tool.workspace = tmp
+            assert tool.execute(
+                action="save",
+                name="трасса",
+                steps=[{"do": "focus", "window": "Roblox"}],
+            ).ok
+
+            screen._find_window = lambda query: None
+            listing = tool.execute(action="list").content
+            assert "окно «Roblox» не найдено" in listing, listing
+            assert "не запустится" in listing, listing
+            shown = tool.execute(action="show", name="трасса").content
+            assert "не найдено" in shown, shown
+
+            screen._find_window = lambda query: {"hwnd": 1, "title": "Roblox"}
+            clean = tool.execute(action="list").content
+            assert "не найдено" not in clean, clean
+    finally:
+        screen._find_window = original_find
+    print("OK run_macro: list/show предупреждают о закрытом окне")
+
+
 def main() -> int:
     test_vision_detection()
     test_see_screen()
@@ -238,6 +483,11 @@ def main() -> int:
     test_control_disabled()
     test_clipboard_unicode()
     test_control_type_unicode()
+    test_control_hold()
+    test_windows_and_focus()
+    test_macro_runs_steps()
+    test_macro_saved_roundtrip()
+    test_macro_window_warning()
     test_see_screen_ocr_fallback()
     test_see_screen_scaled()
     test_see_screen_ocr_regions()
