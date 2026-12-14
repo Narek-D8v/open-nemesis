@@ -403,6 +403,33 @@ def _load_skills_uncached(
     return sorted(merged.values(), key=lambda s: s.name.lower())
 
 
+def _skills_signature(root: Path, builtin: bool) -> tuple:
+    """Отпечаток файлов на диске: добавление и правка видны сразу.
+
+    Дешевле чтения: только ``stat`` найденных SKILL.md и файлов команд.
+    """
+    parts: list[tuple[str, int, int]] = []
+    roots = [*_external_skill_roots(root), root]
+    if builtin:
+        roots.append(BUILTIN_SKILLS_DIR)
+    for base in roots:
+        try:
+            paths = sorted(set(base.glob("*/SKILL.md")) | set(base.glob("*/*.md")))
+        except OSError:
+            continue
+        for path in paths:
+            try:
+                info = path.stat()
+            except OSError:
+                continue
+            parts.append((str(path), info.st_mtime_ns, info.st_size))
+    try:
+        parts.append((str(root), root.stat().st_mtime_ns, 0))
+    except OSError:
+        pass
+    return tuple(parts)
+
+
 def load_skills(
     directory: str | Path | None = None,
     disabled: Iterable[str] = (),
@@ -414,17 +441,21 @@ def load_skills(
     папки перекрывает встроенный (своя версия важнее поставленной).
     ``builtin=False`` — только пользовательская папка.
 
-    Результат кэшируется на ``SKILLS_CACHE_TTL``: сканирование читает все
-    SKILL.md и вспомогательные файлы, а системный промпт собирается перед
-    каждым запросом. Кэш сбрасывается явно при сохранении/удалении и сам
-    истекает, поэтому правки с диска подхватываются без перезапуска.
+    Результат кэшируется, но ключ включает отпечаток файлов (mtime и
+    размер): добавленный или исправленный SKILL.md виден на следующем
+    запросе, без перезапуска и без ожидания TTL. Если файлы не трогали,
+    диск не читается.
     """
     root = skills_root(directory)
     off = {str(item).strip().lower() for item in disabled if str(item).strip()}
     try:
-        key = (str(root.resolve()), tuple(sorted(off)), bool(builtin))
+        signature = _skills_signature(root.resolve(), bool(builtin))
     except OSError:
-        key = (str(root), tuple(sorted(off)), bool(builtin))
+        signature = ()
+    try:
+        key = (str(root.resolve()), tuple(sorted(off)), bool(builtin), signature)
+    except OSError:
+        key = (str(root), tuple(sorted(off)), bool(builtin), signature)
     now = time.monotonic()
     with _SKILLS_CACHE_LOCK:
         cached = _SKILLS_CACHE.get(key)

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Generator, Iterator, Literal
 
 from nemus.config import PROJECT_ROOT, Config
-from nemus.core import security, telemetry
+from nemus.core import security, simple_mode, telemetry
 from nemus.core.language import (
     DENIAL_MARKERS,
     REPLY_AUTO,
@@ -1582,6 +1582,10 @@ class Agent:
         self.max_history_chars = int(
             getattr(tools_cfg, "max_history_chars", 0) or HISTORY_CHAR_BUDGET
         )
+        #: база из настроек: простой режим временно опускает потолок истории
+        self._history_base = self.max_history_chars
+        #: простой режим для маленьких моделей (см. nemus/core/simple_mode.py)
+        self.simple = simple_mode.settings_for(config, getattr(llm, "model", ""))
         self.max_tool_output = int(
             getattr(tools_cfg, "max_tool_output", 0) or TOOL_OUTPUT_LIMIT
         )
@@ -2033,6 +2037,9 @@ class Agent:
         """Системный промпт + необязательный блок конкретного интерфейса."""
         if self.system_base:
             prompt = self.system_base
+        elif self.simple.enabled:
+            tools = simple_mode.select_tools(self.registry, self.simple.tools)
+            prompt = simple_mode.build_simple_prompt(self.config, tools)
         else:
             prompt = build_system_prompt(
                 self.config,
@@ -2040,6 +2047,13 @@ class Agent:
                 notes_file=self.notes_file_override or None,
                 user_text=self._prompt_hint,
             )
+        # Дополнительный промпт из файла: правка файла действует на следующем
+        # запросе, перезапуск не нужен.
+        extra = simple_mode.read_prompt_file(
+            getattr(self.config.assistant, "prompt_file", "")
+        )
+        if extra:
+            prompt = f"{prompt}\n\n{extra}"
         if self.system_suffix:
             prompt = f"{prompt}\n\n{self.system_suffix}"
         return prompt
@@ -2172,6 +2186,11 @@ class Agent:
         картинки, презентации, Godot, git, календарь) — если в запросе нет их
         темы. Это экономит основную часть контекста: 97 схем ≈ 24k токенов.
         """
+        if self.simple.enabled:
+            # маленькой модели даём только частые и простые инструменты:
+            # 112 схем — это ~24k токенов и полная путаница для неё
+            picked = simple_mode.select_tools(self.registry, self.simple.tools)
+            return [tool.schema() for tool in picked] or None
         schemas = self.registry.schemas() if len(self.registry) else []
         if not schemas:
             return None
@@ -2435,6 +2454,13 @@ class Agent:
         """
         if user_text:
             self._prompt_hint = user_text
+        # модель могли сменить в настройках: решаем заново, простой ли режим
+        self.simple = simple_mode.settings_for(
+            self.config, getattr(self.llm, "model", "")
+        )
+        self.max_history_chars = (
+            self.simple.history_chars if self.simple.enabled else self._history_base
+        )
         self._base_system = self._compose_system()
 
     def reset(self) -> None:
@@ -2749,6 +2775,10 @@ class Agent:
         #: одношаговое действие — даём модели короткую директиву на этот запрос
         self._direct_action = is_direct_action_request(user_text)
         quality_task = user_text if is_creation_request(user_text) else ""
+        if self.simple.enabled:
+            # research, план и брейншторм — цепочка из десяти шагов: маленькая
+            # модель её не тянет и просто встаёт на первом же гейте
+            quality_task = ""
         if not quality_task and (
             _looks_like_quality_choice(user_text)
             or _looks_like_brainstorm_answers(user_text)
@@ -3100,6 +3130,22 @@ class Agent:
                         ),
                     )
                     return
+
+            if self.simple.enabled and not response.tool_calls:
+                # Маленькая модель часто не умеет JSON-tool-calls, но умеет
+                # написать «ВЫЗОВ: имя {...}». Разбираем такой текст.
+                text_calls = simple_mode.parse_text_calls(
+                    response.content or "", set(self.registry.names)
+                )
+                if text_calls:
+                    logger.info(
+                        "Простой режим: вызовы из текста — "
+                        + ", ".join(call.name for call in text_calls)
+                    )
+                    response.tool_calls = text_calls
+                    response.content = simple_mode.strip_text_calls(
+                        response.content or ""
+                    )
 
             assistant_msg = Message(
                 role="assistant",

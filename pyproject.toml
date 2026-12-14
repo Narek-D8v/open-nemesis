@@ -69,6 +69,7 @@ files = [
   "nemus/core/telemetry.py",
   "nemus/core/todo.py",
   "nemus/core/memory.py",
+  "nemus/core/simple_mode.py",
   "nemus/core/providers",
   "nemus/core/tools/base.py",
   "nemus/core/tools/registry.py",
