@@ -39,8 +39,9 @@ character:
   base_hurt: 0
   proactive_enabled: true   # может написать первой, если соскучилась
   # Ритм инициативы не задаётся расписанием: он растёт из скуки и обиды.
-  quiet_hours_start: "23:00" # не писать ночью
-  quiet_hours_end: "08:00"
+  quiet_hours_enabled: true # false — писать первой круглосуточно
+  quiet_hours_start: "22:30" # спит: не писать до утра
+  quiet_hours_end: "09:30"
   # Расширенный режим: свободное описание характера поверх ползунков.
   advanced: false
   custom_prompt: ""
@@ -63,6 +64,11 @@ llm:
   # Для агентного цикла рекомендуем medium: при low слабая модель чаще
   # обещает работу («сейчас сделаю») вместо вызова инструментов.
   reasoning_effort: "low"
+  # Если модель упёрлась в лимит, попробовать новые бесплатные модели того же
+  # и соседних провайдеров (только с поддержкой инструментов). В чат придёт
+  # строка с названием модели, на которую переключилась.
+  auto_free_fallback: true
+  auto_free_limit: 3
   # Быстрый путь для коротких светских реплик: пусто — default_model
   fast_model: ""
   fast_max_tokens: 300
@@ -75,6 +81,11 @@ llm:
       model: "openrouter/google/gemma-4-31b-it:free"
     # Платные модели в автоматический фолбэк не добавляйте: при нулевом
     # балансе они дают 402 и обрывают задачу вместо ответа.
+    # Бесплатные `:free` модели OpenRouter делят upstream между всеми
+    # пользователями и часто отвечают 429 upstream_provider_shared_pool.
+    # Для надёжных задач добавьте свой ключ провайдера (BYOK) или локальную
+    # GGUF-модель; клиент ставит такую модель в паузу после лимита и не
+    # повторяет запросы в исчерпанный пул.
   providers:
     openrouter:
       api_base: "https://openrouter.ai/api/v1"
@@ -86,6 +97,15 @@ llm:
     openai:
       api_key: ""
       api_base: "https://api.openai.com/v1"
+    groq:
+      api_key: ""        # или GROQ_API_KEY / keyring
+      api_base: ""        # пусто — https://api.groq.com/openai/v1
+    cerebras:
+      api_key: ""        # или CEREBRAS_API_KEY / keyring
+      api_base: ""        # пусто — https://api.cerebras.ai/v1
+    nvidia_nim:
+      api_key: ""        # или NVIDIA_NIM_API_KEY / keyring
+      api_base: ""        # пусто — https://integrate.api.nvidia.com/v1
     ollama:
       api_base: "http://localhost:11434"
     llama_cpp:
@@ -172,8 +192,11 @@ voice:
     hotwords: ""              # подсказки-слова через пробел (повышают точность)
   # Синтез речи
   tts:
-    engine: "edge-tts"        # edge-tts | openai | elevenlabs
-    voice: "ru-RU-DmitryNeural"
+    engine: "edge-tts"        # edge-tts | silero | openai | system
+    # для edge-tts живые русские голоса: ru-RU-SvetlanaNeural, ru-RU-DariyaNeural
+    # для silero — локальные голоса: baya, kseniya, xenia, aidar, eugene
+    # (модель ~148 МБ скачивается при первом запуске синтеза)
+    voice: "ru-RU-SvetlanaNeural"
     rate: "+0%"
     volume: "+0%"
   # Режим реального времени (непрерывный голосовой диалог без пауз STT/TTS)
@@ -188,6 +211,10 @@ voice:
     audio: true
     # WebRTC AEC3: вычитает голос ассистента из микрофона (работа с динамиками)
     aec: true
+    # Подсказка AEC3 о задержке «динамик → микрофон», мс.
+    # 0 — AEC3 оценивает задержку сам (рекомендуется); если эхо остаётся,
+    # можно попробовать реальную задержку вашей звуковой карты (~100–250).
+    aec_delay_ms: 0
     # Слово активации («Немуся») запускает диалог: облако, иначе — локальный режим
     wake_activates: true
     # Если нет интернета/ключа — автоматически переходить на локальный аналог
@@ -199,6 +226,7 @@ voice:
     wake_ack: "Слушаю"          # пусто — без подтверждения
     follow_up_seconds: 25      # сколько ждать продолжения разговора
     speak_events: true         # озвучивать события автопилота
+    quiet_hours_enabled: true
     quiet_hours_start: "23:00"
     quiet_hours_end: "08:00"
   # Прерывать ассистента голосом. false — микрофон молчит, пока ассистент
@@ -223,8 +251,9 @@ autopilot:
   enabled: false
   poll_seconds: 10
   max_notifications_per_hour: 12
-  quiet_hours_start: "23:00"
-  quiet_hours_end: "08:00"
+  quiet_hours_enabled: true # false — уведомления круглосуточно
+  quiet_hours_start: "22:30"
+  quiet_hours_end: "09:30"
   state_db: "data/autopilot.db"
   # Самостоятельность: без скриншотов и кейлоггера. Наблюдатель читает
   # только простой и активное приложение; заголовок окна — по желанию.
@@ -239,7 +268,28 @@ autopilot:
     daily_limit_minutes: 480   # 0 — не следить за суммой за день
     read_window_titles: false  # true — читать заголовок активного окна
   # Правила можно добавлять вручную. auto_run: true запускает агента с prompt.
+  # Первые три включены по умолчанию: поломка в логе, мало места, разряженная
+  # батарея. Ночью события копятся и приходят утром.
   rules:
+    - id: "log-errors"
+      enabled: true
+      trigger: "log_error"
+      path: "data/nemus.log"
+      pattern: '\b(ERROR|CRITICAL|Traceback)\b'
+      message: "В логе ошибка: {line}"
+      cooldown_minutes: 60
+    - id: "low-disk"
+      enabled: true
+      trigger: "disk_low"
+      threshold: 92                 # процент занятости
+      message: "Диск почти полон: свободно {free} ГБ"
+      cooldown_minutes: 720
+    - id: "low-battery"
+      enabled: true
+      trigger: "battery_low"
+      threshold: 15
+      message: "Батарея {percent}% — стоит поставить на зарядку"
+      cooldown_minutes: 120
     - id: "new-invoice"
       enabled: false
       trigger: "file_created"       # file_created | file_modified | log_error |
@@ -278,6 +328,38 @@ healing:
   test_command: "{python} -m ruff check ."
   max_diff_lines: 400
   state_dir: "data/healing"
+
+# --- Телеметрия ---
+# Замеры каждого запуска агента: токены, время первого токена, длительность
+# шагов и инструментов. Одна строка JSONL на задачу; по ней видно, стало ли
+# действительно быстрее и дешевле (сводка: nemus.core.telemetry).
+telemetry:
+  enabled: true
+  path: "data/telemetry.jsonl"
+
+# --- Безопасность ---
+# Системный слой поверх подтверждений: необратимо разрушительные команды
+# блокируются целиком, однажды выданное согласие переиспользуется в пределах
+# TTL, ключи вычищаются из окружения дочерних процессов.
+security:
+  enabled: true
+  approvals_file: "data/approvals.json"
+  approval_ttl_minutes: 120
+  strip_env_secrets: true
+  audit_file: "data/security.log"
+
+# --- Планировщик фоновых задач ---
+# Задачи по расписанию (каждые N минут / ежедневно в HH:MM / разово),
+# переживают рестарт, выполняются через обычный диалог. Управление в
+# Telegram: /schedule 30 проверь сайт, /schedule daily 09:30 сводка.
+scheduler:
+  enabled: true
+  state_file: "data/scheduler.json"
+  poll_seconds: 20
+  max_parallel: 1
+  max_minutes: 30
+  retry_attempts: 1
+  retry_delay_minutes: 10
 
 # --- Инструменты и разрешения ---
 tools:
@@ -428,6 +510,9 @@ telegram:
   token: ""
   # Кому разрешено писать боту. Пустой список — бот не запускается.
   allowed_users: []
+  # Главный администратор: только он может смотреть чужие чаты (/chats).
+  # Задаётся отдельно в GUI; 0 — админ не назначен. В WebApp этого поля нет.
+  admin_user_id: 0
   # Отвечать в группах (по умолчанию только личные сообщения)
   allow_groups: false
   # Распознавать голосовые (Gemini/OpenAI, при сбое — локальный faster-whisper)
@@ -438,8 +523,19 @@ telegram:
   # ephemeral-ответы в группах. Выключите для точно такого же поведения,
   # как раньше: одно редактируемое сообщение прогресса.
   advanced_ui: true
+  # Озвучивать финальный ответ голосовым сообщением (тот же TTS, что в GUI).
+  # Код, ссылки и очень длинные тексты в голос не попадают.
+  voice_replies: false
+  voice_reply_max_chars: 2000
+  # Шагов на один запрос в чате. 30 — обычно достаточно; каждый шаг — это
+  # отдельный запрос к LLM и расход токенов, поэтому не ставьте 100 без нужды.
+  max_steps: 30
   # Максимальный размер скачиваемого файла, МБ (Bot API отдаёт до 20)
   max_download_mb: 20
+  # Потолок файла для страницы /files, ГБ. Там Telegram не участвует:
+  # браузер льёт файл прямо на компьютер, поэтому ограничение — только
+  # свободное место на диске и это значение.
+  max_upload_gb: 20
   # Публичный HTTPS-адрес Mini App с настройками (Cloudflare Tunnel, ngrok
   # или ваш reverse proxy). Пусто — /panel покажет inline-резерв.
   # Для Tailscale Funnel: https://<machine>.<tailnet>.ts.net
@@ -460,14 +556,134 @@ telegram:
   web_app_tunnel_download: true
   web_app_tunnel_timeout: 45
 
+# --- Ритуалы дня и сны ---
+rituals:
+  enabled: true
+  # Утро и вечер — один раз в сутки, только в окне после указанного времени.
+  morning: "09:30"
+  evening: "22:30"
+  # Ночью она не пишет первой и может записать сон в дневник.
+  quiet_hours_enabled: true # false — сон по расписанию не включается
+  night_start: "23:30"
+  night_end: "07:30"
+  dreams: true # false — сны не пишутся
+  state_file: "data/rituals.json"
+
+# --- Стикеры ---
+stickers:
+  # Генерация стикеров тратит кредиты провайдера изображений.
+  enabled: false
+  # Имя набора без суффикса: полное имя будет <pack_name>_by_<bot_username>.
+  pack_name: "nemus"
+  pack_title: "Немуся"
+  # Референс внешности: по нему держится один и тот же персонаж.
+  # Положите своё фото в data/stickers/ (папка не коммитится) и укажите путь.
+  reference: "data/stickers/reference.jpg"
+  # Готовые наборы, из которых она берёт стикеры по эмодзи:
+  # ссылки t.me/addstickers/... или имена наборов. Можно несколько.
+  packs: []
+  # Брать ли стикеры ещё и из собственного набора по референсу.
+  use_own: true
+  # Эмодзи, который ставится новому сгенерированному стикеру;
+  # для отправки готовых стикеров Немуся выбирает эмодзи сама.
+  emoji: "🙂"
+  # Если провайдеры картинок не ответили, собрать стикер из референса
+  # (круглый портрет). Выключено: лучше честно сказать об ошибке.
+  local_fallback: false
+  max_per_pack: 30
+
 # --- GUI ---
 gui:
+  # dark | light | tokyonight | имя файла из data/themes/*.json
+  # Своя тема: {"label": "Моя", "colors": {"BG": "#101014", ...}}
   theme: "dark"
   # Язык интерфейса: ru | en (применяется после перезапуска)
   language: "ru"
   # Держать окно поверх других окон
   always_on_top: false
   start_minimized: false
+  # Горячие клавиши (по умолчанию: Ctrl+K — палитра, Ctrl+N — новый диалог,
+  # Ctrl+L — список диалогов, Ctrl+D — карточки инструментов, Ctrl+Shift+T —
+  # тема, Ctrl+Alt+Z / Ctrl+Alt+Shift+Z — откат/повтор, Ctrl+Shift+F — форк,
+  # Ctrl+Shift+H — таймлайн). Пустая строка отключает действие.
+  keybinds: {}
+
+# --- Модули ---
+# Тяжёлые опциональные подсистемы: modules/<id>/module.yaml. Отличаются от
+# плагинов и скиллов тем, что живут в отдельном окружении/процессе и имеют
+# свой жизненный цикл. Переменные окружения: NEMUS_MODULES__ITEMS__<ID>__ENABLED.
+modules:
+  enabled: true
+  # Путь относительно корня проекта (рядом с Nemesis.exe в сборке).
+  dir: "modules"
+  items:
+    mc:
+      # Minecraft Java, локальный мир через «Открыть мир для Сети».
+      # host/port можно оставить пустыми: модуль найдёт LAN-мир multicast'ом.
+      enabled: false
+      # Воркер должен стартовать вместе с ботом: иначе некому слушать чат
+      # и подключаться к последнему миру после перезапуска.
+      auto_start: true
+      config:
+        host: ""
+        port: 0
+        username: "Nemusya"
+        version: ""
+        # Ответы в игровой чат генерирует основная LLM; заготовки мешают.
+        canned_chat: false
+        # Только эти игроки могут давать команды из игрового чата.
+        # Пустой список — команды из чата не выполняются.
+        command_players:
+        - "Assembly_1"
+        # Код хозяина для !auth. В offline-mode LAN ник можно подделать;
+        # задайте длинный случайный код, если в мире есть другие игроки.
+        # Пустая строка оставляет только проверку по нику.
+        command_secret: ""
+        # Сколько минут действует !auth. 0 — требовать код после каждого
+        # переподключения. Короткий обрыв связи подтверждение не сбрасывает.
+        auth_ttl_minutes: 60
+        # Входить в последний мир сразу после запуска воркера.
+        auto_connect: true
+        # Автоматически возвращаться в мир после кика/обрыва.
+        auto_reconnect: true
+        max_reconnect_attempts: 5
+        # Сколько секунд держать связь, чтобы сбросить лимит переподключений.
+        # Раньше счётчик обнулялся на каждом входе — кик-цикл был бесконечным.
+        stable_reset_seconds: 60
+        # Следить за голодом и есть из инвентаря автоматически.
+        auto_eat: true
+        # Pathfinder может открывать двери/ворота по пути, чтобы не застревать.
+        open_doors: true
+        # Самостоятельно ходить хвостом за хозяином. По умолчанию выключено:
+        # бот следует только по команде mc_follow_player и не мешает работать.
+        follow_owner: false
+        # Дистанция автоследования, если follow_owner включён.
+        follow_distance: 5
+        # С какого расстояния замечать враждебных мобов и вступать в бой.
+        combat_radius: 12
+        # Потолок времени для follow/goto/collect/attack/building.
+        max_autonomy_seconds: 120
+    memory:
+      # Долгая память: отдельный процесс и своя БД modules/memory/data/memory.db.
+      # БД ядра читаются только на чтение; в них ничего не пишется.
+      enabled: true
+      auto_start: true
+      config:
+        # local — fastembed (если установлен), hash — без зависимостей и сети.
+        embedder: hash
+        model: intfloat/multilingual-e5-small
+        sources:
+          chat: true
+          telegram: true
+          notes: true
+          diary: true
+        index_interval_seconds: 300
+        consolidation_hour: 4
+        max_chunks: 200000
+        forget_after_days: 365
+        recall_budget_chars: 1200
+        privacy:
+          skip_patterns: ["password", "пароль", "api_key", "token", "card"]
 
 # --- Прочее ---
 logging:
