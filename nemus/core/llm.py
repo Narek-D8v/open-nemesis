@@ -9,8 +9,12 @@ from __future__ import annotations
 
 import json
 import logging
+import queue
 import re
+import threading
 import time
+from collections.abc import Callable
+from collections.abc import Iterator as IteratorABC
 from dataclasses import dataclass
 from typing import Any, Iterator, Literal
 
@@ -31,6 +35,24 @@ from nemus.utils.logger import logger
 from nemus.utils.redact import redact_secrets
 
 StreamKind = Literal["content", "thought", "reset", "final"]
+
+#: Сколько ждём первый чанк облачного стрима. Провайдер может принять
+#: соединение и замолчать (так было 14.12.2026 с Gemini 503): без этого
+#: лимита один запрос держал задачу до самого сторожа и фолбэк не начинался.
+FIRST_CHUNK_TIMEOUT = 60.0
+#: Сколько может молчать уже открытый стрим между чанками, сек
+STREAM_IDLE_TIMEOUT = 60.0
+#: Локальная модель загружается и считает на CPU долго — ждём дольше
+LOCAL_FIRST_CHUNK_TIMEOUT = 300.0
+
+
+class StalledResponse(RuntimeError):
+    """Провайдер не прислал ни чанка за отведённое время.
+
+    Это не временный сбой: повтор той же модели с большой вероятностью тоже
+    зависнет, поэтому запрос сразу уходит к следующей модели в цепочке.
+    """
+
 
 #: попыток на локальном провайдере, прежде чем уйти в фолбэк. Для облака
 #: в интерактиве действует ``INTERACTIVE_ATTEMPTS``: секундный обрыв связи —
@@ -342,6 +364,9 @@ def error_kind(exc: Exception) -> ErrorKind:
     (``transient``): ждём указанное время и пробуем снова, а не уходим сразу
     в фолбэк. ``limit`` — только когда деньги/кредиты действительно кончились.
     """
+    if isinstance(exc, StalledResponse):
+        # такие ошибки не лечатся повтором: сразу следующая модель в цепочке
+        return "fatal"
     name = type(exc).__name__.lower()
     text = redact_secrets(str(exc)).lower()
     if any(m in text for m in _PERMANENT_LIMIT_MARKERS):
@@ -409,6 +434,63 @@ def next_delay(
         )
         return None
     return delay
+
+def _run_with_deadline(
+    func: Callable[[], Any], timeout: float, what: str
+) -> Any:
+    """Вызывает ``func`` в отдельном потоке и ждёт не дольше ``timeout``.
+
+    Нужен там, где сетевой вызов может не вернуть управление: без него
+    зависший запрос держал задачу до сторожа в Telegram-боте.
+    """
+    box: queue.Queue[tuple[bool, Any]] = queue.Queue()
+
+    def worker() -> None:
+        try:
+            box.put((True, func()))
+        except BaseException as exc:  # noqa: BLE001
+            box.put((False, exc))
+
+    threading.Thread(target=worker, daemon=True, name=f"llm-wait-{what}").start()
+    try:
+        ok, value = box.get(timeout=timeout)
+    except queue.Empty:
+        raise StalledResponse(
+            f"{what}: нет ответа {timeout:.0f} с — перехожу к следующей модели"
+        ) from None
+    if not ok:
+        raise value
+    return value
+
+
+def _iter_with_deadline(
+    iterator: IteratorABC[Any], timeout: float, what: str
+) -> Iterator[Any]:
+    """Отдаёт чанки стрима; молчание дольше ``timeout`` — ошибка."""
+    box: queue.Queue[tuple[bool | None, Any]] = queue.Queue()
+
+    def worker() -> None:
+        try:
+            for chunk in iterator:
+                box.put((True, chunk))
+            box.put((None, None))
+        except BaseException as exc:  # noqa: BLE001
+            box.put((False, exc))
+
+    threading.Thread(target=worker, daemon=True, name=f"llm-stream-{what}").start()
+    while True:
+        try:
+            ok, value = box.get(timeout=timeout)
+        except queue.Empty:
+            raise StalledResponse(
+                f"{what}: поток молчит {timeout:.0f} с — перехожу к следующей модели"
+            ) from None
+        if ok is None:
+            return
+        if not ok:
+            raise value
+        yield value
+
 
 #: имена тегов, внутри которых модель прячет рассуждения
 _THINK_NAMES = "think|thinking|thought|thoughts|reasoning|reasoning_content|analysis"
@@ -686,6 +768,23 @@ class LLMClient:
                 )
                 continue
             self._fallbacks.append(target)
+
+        # Авария провайдера не переживается второй моделью того же
+        # провайдера: 14.12.2026 Gemini отвечал 503 на 3.6-flash и 3.5-flash
+        # подряд. Первый резерв — модель другого провайдера, если она есть.
+        main_provider = self._target.provider
+        if len(self._fallbacks) > 1 and self._fallbacks[0].provider == main_provider:
+            other = next(
+                (item for item in self._fallbacks if item.provider != main_provider),
+                None,
+            )
+            if other is not None:
+                self._fallbacks.remove(other)
+                self._fallbacks.insert(0, other)
+                logger.info(
+                    "LLM: первый резерв — другой провайдер: "
+                    f"{other.model} (был {self._fallbacks[1].model})"
+                )
 
     # ------------------------------------------------------------ properties
     @property
@@ -1160,7 +1259,15 @@ class LLMClient:
                 )
                 started = time.monotonic()
                 try:
-                    resp = litellm.completion(messages=payload, **kwargs)
+                    # Тот же жёсткий лимит, что и у стрима: запрос без ответа
+                    # не должен съедать все повторы и блокировать фолбэк.
+                    resp = _run_with_deadline(
+                        lambda kwargs=kwargs: litellm.completion(messages=payload, **kwargs),
+                        LOCAL_FIRST_CHUNK_TIMEOUT
+                        if local
+                        else FIRST_CHUNK_TIMEOUT,
+                        target.model,
+                    )
                     parsed = self._parse_response(resp)
                     usage = parsed.usage or {}
                     if usage.get("total_tokens"):
@@ -1333,6 +1440,12 @@ class LLMClient:
             _strip_sampling(target.model, kwargs)
             max_attempts = MAX_ATTEMPTS if local else INTERACTIVE_ATTEMPTS
             total_budget = TARGET_BUDGET if local else INTERACTIVE_BUDGET
+            first_timeout = (
+                LOCAL_FIRST_CHUNK_TIMEOUT if local else FIRST_CHUNK_TIMEOUT
+            )
+            idle_timeout = (
+                LOCAL_FIRST_CHUNK_TIMEOUT if local else STREAM_IDLE_TIMEOUT
+            )
             if target.model in auto_models:
                 max_attempts = 1
                 total_budget = min(total_budget, ROTATION_TIMEOUT)
@@ -1345,7 +1458,11 @@ class LLMClient:
                         f"LLM (stream) → {target.model} "
                         f"(попытка {attempt}/{max_attempts})"
                     )
-                    stream = litellm.completion(messages=payload, **kwargs)
+                    stream = _run_with_deadline(
+                        lambda kwargs=kwargs: litellm.completion(messages=payload, **kwargs),
+                        first_timeout,
+                        target.model,
+                    )
                 except Exception as exc:  # noqa: BLE001
                     message = redact_secrets(str(exc))
                     failures[target.model] = (
@@ -1379,7 +1496,9 @@ class LLMClient:
                 emitted = False
                 saw_tool_call = False
                 try:
-                    for event in self._iter_stream(stream, target.model):
+                    for event in self._iter_stream(
+                        stream, target.model, idle_timeout
+                    ):
                         # «мысли» модели можно не сбрасывать, а вот видимый
                         # текст придётся очистить перед повтором, иначе
                         # пользователь увидит черновик дважды
@@ -1458,7 +1577,12 @@ class LLMClient:
             retryable="transient" in kinds,
         )
 
-    def _iter_stream(self, stream: Any, model: str) -> Iterator[StreamEvent]:
+    def _iter_stream(
+        self,
+        stream: Any,
+        model: str,
+        idle_timeout: float = STREAM_IDLE_TIMEOUT,
+    ) -> Iterator[StreamEvent]:
         """Проходит по чанкам стрима, собирая текст и tool-calls.
 
         Тексты рассуждений (``reasoning_content`` и теги ``<thinking>``) не
@@ -1472,7 +1596,7 @@ class LLMClient:
         reasoning = _ReasoningFilter()
         usage: dict[str, Any] = {}
 
-        for chunk in stream:
+        for chunk in _iter_with_deadline(stream, idle_timeout, model):
             raw_usage = getattr(chunk, "usage", None)
             if raw_usage is not None:
                 usage = {

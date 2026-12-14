@@ -71,8 +71,11 @@ class RuntimeMixin:
             future.result(timeout=timeout + 2)
             return True
         except Exception as exc:  # noqa: BLE001
+            # str(exc) у сетевых ошибок telegram бывает пустым — без имени
+            # класса в логе видно только «не прошла: » (как 14.12.2026)
             logger.warning(
-                f"Telegram: проверка Bot API не прошла: {self._mask(str(exc))}"
+                "Telegram: проверка Bot API не прошла: "
+                f"{self._mask(f'{type(exc).__name__}: {exc}')}"
             )
             return False
 

@@ -31,7 +31,9 @@ from .state import (
     GOODNIGHT_RE,
     NIGHT_URGENT_RE,
     REMEMBER_RE,
+    SEND_ATTEMPTS,
     SEND_LIMIT_MB,
+    SEND_RETRY_DELAY,
     STALL_LIMIT_SECONDS,
     STALL_POLL_SECONDS,
     STALL_WARN_SECONDS,
@@ -81,13 +83,24 @@ class MessagingMixin:
                     )
 
 
-        try:
-            future = asyncio.run_coroutine_threadsafe(_send(), self._loop)
-            future.result(timeout=30)
-            return True
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"Telegram: не удалось отправить текст: {exc}")
-            return False
+        # Сеть до Telegram иногда пропадает на несколько секунд. Одна
+        # неудачная попытка раньше теряла сообщение целиком (14.12.2026
+        # пропало «Задача зависла и была остановлена»).
+        last_error = ""
+        for attempt in range(1, SEND_ATTEMPTS + 1):
+            try:
+                future = asyncio.run_coroutine_threadsafe(_send(), self._loop)
+                future.result(timeout=30)
+                return True
+            except Exception as exc:  # noqa: BLE001
+                last_error = self._mask(f"{type(exc).__name__}: {exc}")
+                logger.warning(
+                    "Telegram: отправка текста не удалась "
+                    f"(попытка {attempt}/{SEND_ATTEMPTS}): {last_error}"
+                )
+                if attempt < SEND_ATTEMPTS:
+                    time.sleep(SEND_RETRY_DELAY * attempt)
+        return False
 
 
     def create_poll(
@@ -1159,7 +1172,8 @@ class MessagingMixin:
                                 f"{silent:.0f} с"
                             )
                             await progress.note(
-                                "⏳ Работаю дольше обычного — продолжаю"
+                                "⏳ Ответа пока нет — жду, это может занять "
+                                "до 5 минут"
                             )
                         continue
                     silent_since = time.monotonic()
@@ -1200,13 +1214,27 @@ class MessagingMixin:
 
 
                 if stalled:
-                    await progress.fail(
-                        error_text(
-                            "Задача зависла и была остановлена. "
-                            "Попробуй ещё раз или напиши короче."
-                        ),
-                        reply_markup=self._error_keyboard(chat_id),
+                    stalled_notice = (
+                        "Задача зависла и была остановлена. "
+                        "Попробуй ещё раз или напиши короче."
                     )
+                    try:
+                        await progress.fail(
+                            error_text(stalled_notice),
+                            reply_markup=self._error_keyboard(chat_id),
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        # Telegram мог быть недоступен именно в этот момент:
+                        # повторяем через send_text, там есть повторы отправки.
+                        logger.warning(
+                            "Telegram: не удалось показать статус зависания "
+                            f"({type(exc).__name__}: {exc}), шлю обычным текстом"
+                        )
+                        await asyncio.to_thread(
+                            self.send_text,
+                            f"❌ {stalled_notice}",
+                            chat_id,
+                        )
                     return
                 if stopped:
                     final_text = (final_text or "").strip()
