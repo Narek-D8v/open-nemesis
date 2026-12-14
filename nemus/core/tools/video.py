@@ -44,6 +44,8 @@ MUTED = (190, 202, 220)
 TITLE_SECONDS = 2.5
 #: частота кадров
 FPS = 30
+#: длительность кроссфейда между сценами, сек
+TRANSITION_SECONDS = 0.45
 
 
 def _font(size: int) -> Any:
@@ -90,7 +92,9 @@ def _cover(image: Any, size: tuple[int, int], blur: int = 0) -> Any:
     )
     if blur:
         filled = filled.filter(ImageFilter.GaussianBlur(blur))
-    filled = ImageEnhance.Brightness(filled).enhance(0.72 if blur else 0.92)
+    # титульный фон сильно размыт и притемнён; сцену не гасим — она и так
+    # получает скрим под подпись, а лишнее затемнение делает ролик мутным
+    filled = ImageEnhance.Brightness(filled).enhance(0.80 if blur else 1.0)
     filled = ImageEnhance.Color(filled).enhance(0.95)
     return filled
 
@@ -135,17 +139,21 @@ def _background(
     # Затемнение слева и снизу: подпись читается на любом фото. Два слоя
     # складываем отдельно: иначе линия с alpha=0 затирает предыдущий градиент
     # и на кадре появляется резкая горизонтальная полоса.
+    # Левый скрим — только под подписью (нижние 45% и не шире половины
+    # кадра): раньше он затемнял всю левую колонку и фото выглядело грязным.
     left = Image.new("RGBA", size, (0, 0, 0, 0))
     left_draw = ImageDraw.Draw(left)
-    for x in range(width):
-        alpha = int(196 * (1 - x / max(1, width - 1)) ** 1.25)
+    scrim_top = int(height * 0.55)
+    scrim_edge = int(width * 0.5)
+    for x in range(min(scrim_edge, width)):
+        alpha = int(130 * (1 - x / max(1, scrim_edge - 1)) ** 1.3)
         if alpha > 0:
-            left_draw.line((x, 0, x, height), fill=(3, 7, 16, alpha))
+            left_draw.rectangle((x, scrim_top, x + 1, height), fill=(3, 7, 16, alpha))
     bottom = Image.new("RGBA", size, (0, 0, 0, 0))
     bottom_draw = ImageDraw.Draw(bottom)
     for y in range(height):
-        if y > height * 0.42:
-            alpha = int(174 * ((y - height * 0.42) / (height * 0.58)) ** 1.15)
+        if y > height * 0.5:
+            alpha = int(180 * ((y - height * 0.5) / (height * 0.5)) ** 1.2)
             if alpha > 0:
                 bottom_draw.line((0, y, width, y), fill=(3, 7, 16, alpha))
     shade = Image.alpha_composite(left, bottom)
@@ -168,10 +176,13 @@ def _text_overlay(
     draw = ImageDraw.Draw(layer)
 
     margin = max(24, int(width * 0.065))
-    max_width = int(width * (0.78 if height > width else 0.58))
-    title_font = _font(max(30, int(width * (0.048 if height > width else 0.052))))
-    body_font = _font(max(18, int(width * 0.021)))
-    small_font = _font(max(14, int(width * 0.015)))
+    portrait = height > width
+    max_width = int(width * (0.80 if portrait else 0.58))
+    # в вертикальном кадре текст читают с телефона: кегль считается от ширины
+    # кадра, а она там узкая, поэтому доли крупнее, чем в 16:9
+    title_font = _font(max(30, int(width * (0.072 if portrait else 0.052))))
+    body_font = _font(max(18, int(width * (0.030 if portrait else 0.021))))
+    small_font = _font(max(14, int(width * (0.019 if portrait else 0.015))))
 
     title_text = _wrap_px(title, title_font, max_width, draw)
     body_text = _wrap_px(body, body_font, max_width, draw) if body else ""
@@ -255,8 +266,10 @@ def _title_overlay(title: str, subtitle: str, size: tuple[int, int]) -> Any:
     layer = Image.new("RGBA", size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(layer)
     margin = int(width * 0.08)
-    title_font = _font(max(42, int(width * 0.072)))
-    sub_font = _font(max(20, int(width * 0.021)))
+    title_font = _font(
+        max(42, int(width * (0.088 if height > width else 0.072)))
+    )
+    sub_font = _font(max(20, int(width * (0.032 if height > width else 0.021))))
     title_text = _wrap_px(title, title_font, width - 2 * margin, draw)
     sub_text = _wrap_px(subtitle, sub_font, int(width * 0.72), draw) if subtitle else ""
     title_box = draw.multiline_textbbox(
@@ -272,14 +285,6 @@ def _title_overlay(title: str, subtitle: str, size: tuple[int, int]) -> Any:
     gap = int(title_font.size * 0.35) if sub_text else 0
     total = (title_box[3] - title_box[1]) + gap + (sub_box[3] - sub_box[1])
     top = (height - total) // 2
-    draw.text(
-        (margin, top - int(height * 0.075)),
-        "НЕМУСЯ ПРЕДСТАВЛЯЕТ",
-        font=_font(max(14, int(width * 0.014))),
-        fill=ACCENT,
-        stroke_width=1,
-        stroke_fill=(4, 8, 16),
-    )
     draw.multiline_text(
         (margin, top),
         title_text,
@@ -664,46 +669,23 @@ class CreateVideoTool(Tool):
                 overlay.save(layer_path, "PNG")
                 items.append((bg_path, layer_path, scene["duration"]))
 
-            clips: list[Path] = []
+            # кроссфейд съедает по TRANSITION_SECONDS с каждой кромки: удлиняем
+            # клипы заранее, иначе ролик окажется короче заказанного
+            items = [
+                (image, layer, duration + (TRANSITION_SECONDS if index < len(items) - 1 else 0))
+                for index, (image, layer, duration) in enumerate(items)
+            ]
+
+            clips: list[tuple[Path, float]] = []
             for index, (image, layer, duration) in enumerate(items):
                 clip = folder / f"clip_{index:02d}.mp4"
                 self._render_clip(
                     ffmpeg, image, layer, duration, size, clip, index
                 )
-                clips.append(clip)
+                clips.append((clip, duration))
 
-            concat = folder / "list.txt"
-            concat.write_text(
-                "\n".join(f"file '{clip.as_posix()}'" for clip in clips),
-                encoding="utf-8",
-            )
             joined = folder / "joined.mp4"
-            process = subprocess.run(
-                [
-                    ffmpeg,
-                    "-y",
-                    "-v",
-                    "error",
-                    "-f",
-                    "concat",
-                    "-safe",
-                    "0",
-                    "-i",
-                    str(concat),
-                    "-c",
-                    "copy",
-                    str(joined),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=300,
-                creationflags=CREATE_NO_WINDOW,
-            )
-            if process.returncode != 0 or not joined.is_file():
-                tail = (process.stderr or "").strip().splitlines()
-                raise RuntimeError(
-                    tail[-1] if tail else "не удалось склеить сцены"
-                )
+            self._join_clips(ffmpeg, clips, joined)
 
             if music is None:
                 shutil.copyfile(joined, target)
@@ -738,6 +720,75 @@ class CreateVideoTool(Tool):
                     tail[-1] if tail else "не удалось добавить музыку"
                 )
 
+    def _join_clips(
+        self, ffmpeg: str, clips: list[tuple[Path, float]], target: Path
+    ) -> None:
+        """Склеивает клипы кроссфейдом.
+
+        Раньше каждый клип гасился в чёрный и следующий зажигался из чёрного:
+        на каждой кромке получался чёрный провал на полсекунды. Теперь кадры
+        перекрещиваются, а в чёрный ролик уходит только в начале и в конце.
+        """
+        if not clips:
+            raise RuntimeError("нет клипов для склейки")
+        transition = min(TRANSITION_SECONDS, min(d for _, d in clips) / 3)
+        if len(clips) == 1:
+            shutil.copyfile(clips[0][0], target)
+            return
+        inputs: list[str] = []
+        for clip, _ in clips:
+            inputs += ["-i", str(clip)]
+        chains: list[str] = []
+        previous = "0:v"
+        offset = clips[0][1] - transition
+        for index in range(1, len(clips)):
+            label = f"x{index}"
+            chains.append(
+                f"[{previous}][{index}:v]xfade=transition=fade:"
+                f"duration={transition:.3f}:offset={offset:.3f}[{label}]"
+            )
+            previous = label
+            offset += clips[index][1] - transition
+        total = sum(duration for _, duration in clips) - transition * (
+            len(clips) - 1
+        )
+        fade_out = max(0.2, total - 0.7)
+        graph = ";".join(chains) + (
+            f";[{previous}]fade=t=in:st=0:d=0.45,"
+            f"fade=t=out:st={fade_out:.3f}:d=0.7,format=yuv420p[v]"
+        )
+        process = subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-v",
+                "error",
+                *inputs,
+                "-filter_complex",
+                graph,
+                "-map",
+                "[v]",
+                "-r",
+                str(FPS),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "medium",
+                "-crf",
+                "20",
+                "-pix_fmt",
+                "yuv420p",
+                str(target),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=600,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if process.returncode != 0 or not target.is_file():
+            tail = (process.stderr or "").strip().splitlines()
+            raise RuntimeError(tail[-1] if tail else "не удалось склеить сцены")
+
     def _render_clip(
         self,
         ffmpeg: str,
@@ -760,14 +811,15 @@ class CreateVideoTool(Tool):
             zoom = f"1.075-0.075*on/{frames}"
             x_expr = "(iw-iw/zoom)*on/" + str(frames)
             y_expr = "ih/2-(ih/zoom/2)"
-        fade_out = max(0.1, duration - 0.32)
+        # затухания сцен делает _join_clips, здесь только движение и подпись;
+        # подпись выезжает снизу и проявляется, чтобы кадр не был «застывшим»
         filter_complex = (
             f"[0:v]scale={width * 2}:{height * 2}:force_original_aspect_ratio=increase,"
             f"crop={width * 2}:{height * 2},"
             f"zoompan=z='{zoom}':x='{x_expr}':y='{y_expr}':d=1:"
             f"s={width}x{height}:fps={FPS}[bg];"
-            f"[bg][1:v]overlay=0:'(1-min(t/0.55,1))*22':format=auto,"
-            f"fade=t=in:st=0:d=0.28,fade=t=out:st={fade_out:.2f}:d=0.32,"
+            f"[1:v]format=rgba,fade=t=in:st=0:d=0.5:alpha=1[txt];"
+            f"[bg][txt]overlay=0:'(1-min(t/0.6,1))*26':format=auto,"
             "format=yuv420p[v]"
         )
         cmd = [
