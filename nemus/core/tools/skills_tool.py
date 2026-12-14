@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from nemus.core.skill_install import format_install_result, install_from_command
+from nemus.core.skill_store import StoreError
 from nemus.core.skills import (
     DEFAULT_SKILLS_DIR,
     get_skill,
@@ -70,8 +72,14 @@ class LoadSkillTool(Tool):
             else ""
         )
         return ToolResult.success(
-            f"Скилл «{skill.name}»: {skill.description}\n\n"
-            f"Инструкция (SKILL.md):\n{skill.body}{allowed}{files}",
+            f"Скилл «{skill.name}» активирован. {skill.description}\n\n"
+            "Это обязательная процедура текущей задачи, а не материал для "
+            "пересказа. Начни выполнять её с первого шага сразу: не отвечай "
+            "планом, описанием скилла или обещанием сделать позже. Если "
+            "результат скилла — текст, пиши сам текст по его правилам.\n\n"
+            f"Инструкция (SKILL.md):\n{skill.body}{allowed}{files}\n\n"
+            f"Файлы и скрипты скилла — в {skill.path.as_posix()}. "
+            "Первый шаг инструкции выполняй прямо сейчас.",
             data={"name": skill.name, "path": skill.path.as_posix()},
         )
 
@@ -229,9 +237,115 @@ class CreateSkillTool(Tool):
         )
 
 
+class InstallSkillTool(Tool):
+    """Ставит скилл или плагин с GitHub командой в стиле Claude/npx."""
+
+    name = "install_skill"
+    description = (
+        "Устанавливает скилл или плагин с GitHub и сразу делает его "
+        "доступным. Понимает команды установки Claude/npx как есть: "
+        "«npx -y skills add owner/repo --skill имя --agent claude-code -g», "
+        "а также «skills add owner/repo», «owner/repo --skill имя» и ссылку "
+        "на GitHub. Вызывай, когда пользователь просит установить скилл или "
+        "плагин, присылает такую команду, или когда под задачу явно нужен "
+        "готовый навык, которого нет в списке. После установки загрузи "
+        "нужный скилл через load_skill, чтобы применить его в этой же задаче."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "command": {
+                "type": "string",
+                "description": (
+                    "Команда установки целиком, например «npx -y skills add "
+                    "serejaris/kimi-skills --skill fanfiction --agent "
+                    "claude-code -g»."
+                ),
+            },
+            "repo": {
+                "type": "string",
+                "description": (
+                    "Репозиторий owner/repo, если команда не передана целиком."
+                ),
+            },
+            "skill": {
+                "type": "string",
+                "description": (
+                    "Имя нужного скилла (можно несколько через запятую); без "
+                    "него установятся все скиллы репозитория."
+                ),
+            },
+            "plugin": {
+                "type": "string",
+                "description": "Имя плагина, если ставится плагин целиком.",
+            },
+        },
+    }
+    risk = RiskLevel.MEDIUM
+
+    #: папка со скиллами (инъекция из конфига в factory._inject_settings)
+    skills_dir: str = DEFAULT_SKILLS_DIR
+
+    def execute(
+        self,
+        command: str = "",
+        repo: str = "",
+        skill: str = "",
+        plugin: str = "",
+        **_: object,
+    ) -> ToolResult:
+        spec = str(command or "").strip()
+        if not spec:
+            source = str(repo or "").strip()
+            if not source:
+                return ToolResult.failure(
+                    "Нужна команда установки или repo в виде owner/repo. "
+                    "Пример: npx -y skills add owner/repo --skill имя."
+                )
+            spec = source
+            if str(plugin or "").strip():
+                spec += f" --plugin {str(plugin).strip()}"
+            if str(skill or "").strip():
+                spec += f" --skill {str(skill).strip()}"
+        try:
+            result = install_from_command(spec, self.skills_dir)
+        except (StoreError, ValueError) as exc:
+            return ToolResult.failure(f"Не удалось установить скилл: {exc}")
+
+        content = format_install_result(result)
+        if result.installed:
+            loaded = ", ".join(skill.name for skill in result.skills) or "нужный"
+            content += (
+                f"\n\nДальше: вызови load_skill для {loaded} и применяй "
+                "инструкцию сразу, не откладывая на следующий запрос."
+            )
+            return ToolResult.success(
+                content,
+                data={
+                    "skills": [skill.name for skill in result.skills],
+                    "plugins": result.plugins,
+                    "skipped": result.skipped,
+                },
+            )
+        if result.errors:
+            return ToolResult.failure(content)
+        return ToolResult.success(content)
+
+
 def skill_tools() -> list[Tool]:
-    """Инструменты поиска, чтения и создания скиллов."""
-    return [FindSkillsTool(), LoadSkillTool(), CreateSkillTool()]
+    """Инструменты поиска, чтения, создания и установки скиллов."""
+    return [
+        FindSkillsTool(),
+        LoadSkillTool(),
+        CreateSkillTool(),
+        InstallSkillTool(),
+    ]
 
 
-__all__ = ["CreateSkillTool", "FindSkillsTool", "LoadSkillTool", "skill_tools"]
+__all__ = [
+    "CreateSkillTool",
+    "FindSkillsTool",
+    "InstallSkillTool",
+    "LoadSkillTool",
+    "skill_tools",
+]

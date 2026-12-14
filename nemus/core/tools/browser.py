@@ -41,8 +41,9 @@ class _TooLarge(Exception):
 class PlaywrightOpenTool(Tool):
     name = "browser_open"
     description = (
-        "Открывает страницу по URL в браузере. Использует Playwright "
-        "(headless по умолчанию false); если он недоступен — системный браузер."
+        "Открывает страницу по URL в браузере пользователя (системный "
+        "браузер, окно видно). При headless=true просто проверяет страницу "
+        "в фоне через Playwright, не показывая окно."
     )
     parameters = {
         "type": "object",
@@ -58,6 +59,13 @@ class PlaywrightOpenTool(Tool):
     risk = RiskLevel.MEDIUM
 
     def execute(self, url: str = "", headless: bool = False, **_: object) -> ToolResult:
+        # Playwright закрывает браузер сразу после чтения заголовка: запускать
+        # его в видимом режиме бессмысленно — пользователь не увидит страницу.
+        # Поэтому видимое открытие всегда идёт в системный браузер, а
+        # Playwright остаётся только для фоновой (headless) проверки.
+        if not headless:
+            return self._open_in_system_browser(url)
+
         try:
             from playwright.sync_api import sync_playwright
         except ModuleNotFoundError:
@@ -66,7 +74,7 @@ class PlaywrightOpenTool(Tool):
         started = False
         try:
             with sync_playwright() as p:
-                browser = p.chromium.launch(headless=headless)
+                browser = p.chromium.launch(headless=True)
                 started = True
                 try:
                     page = browser.new_page()

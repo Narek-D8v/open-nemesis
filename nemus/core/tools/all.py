@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from nemus.core.tools.ask import ask_tools
 from nemus.core.tools.base import Tool
 from nemus.core.tools.basic import basic_tools
 from nemus.core.tools.browser import browser_tools
 from nemus.core.tools.downloads import download_tools
 from nemus.core.tools.files import file_tools
+from nemus.core.tools.godot import godot_tools
 from nemus.core.tools.keyboard import keyboard_tools
+from nemus.core.tools.macros import macro_tools
 from nemus.core.tools.presentations import presentation_tools
 from nemus.core.tools.python_exec import python_tools
 from nemus.core.tools.screen import screen_tools
@@ -26,6 +29,7 @@ from nemus.core.tools.website import website_tools
 
 def all_builtin_tools() -> list[Tool]:
     tools: list[Tool] = []
+    tools.extend(ask_tools())
     tools.extend(basic_tools())
     tools.extend(file_tools())
     tools.extend(shell_tools())
@@ -37,10 +41,12 @@ def all_builtin_tools() -> list[Tool]:
     tools.extend([VerifyInstallerTool(), InstallVerifiedTool()])
     tools.extend(todo_tools())
     tools.extend(keyboard_tools())
+    tools.extend(macro_tools())
     tools.extend(browser_tools())
     tools.extend(torrent_tools())
     tools.extend(screen_tools())
     tools.extend(presentation_tools())
     tools.extend(video_tools())
     tools.extend(website_tools())
+    tools.extend(godot_tools())
     return tools

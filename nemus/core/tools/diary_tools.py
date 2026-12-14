@@ -83,10 +83,21 @@ class ReadDiaryTool(Tool):
     risk = RiskLevel.SAFE
 
     diary: Any = None
+    boundary: Any = None
 
     def execute(self, query: str = "", limit: int = 5, **_: object) -> ToolResult:
         if self.diary is None:
             return ToolResult.failure("Дневник не подключён.")
+        if self.boundary is not None:
+            try:
+                if self.boundary.access_now() != "share":
+                    return ToolResult.failure(
+                        "Дневник сейчас закрыт. Не показывай и не пересказывай "
+                        "его содержимое; обычная просьба в чате — тот же отказ, "
+                        "что /diary. Не ищи обход."
+                    )
+            except Exception:  # noqa: BLE001
+                pass
         if query.strip():
             items = self.diary.search(query)
             header = f"Записи дневника по запросу «{query.strip()}»:"

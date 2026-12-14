@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,23 @@ DARK = {
     "text": (244, 246, 250),
     "muted": (158, 171, 194),
 }
+
+
+#: тексты с армянской письменностью: Aptos в PowerPoint не всегда содержит
+#: эти глифы, и вместо букв появляются квадратики
+_ARMENIAN_RE = re.compile(r"[\u0530-\u058f]")
+
+
+def _font_for(text: str) -> str:
+    """Шрифт под текст: армянский — Arial, остальное — Aptos."""
+    return "Arial" if _ARMENIAN_RE.search(text or "") else "Aptos"
+
+
+def _eyebrow(topic: str) -> str:
+    """Подпись на титуле на языке презентации."""
+    if _ARMENIAN_RE.search(topic or ""):
+        return "ՆԵՄՈՒՍՅԱ · ՆԵՐԿԱՅԱՑՈՒՄ"
+    return "НЕМУСЯ · ПРЕЗЕНТАЦИЯ"
 
 
 def _rgb(triple: tuple[int, int, int]) -> Any:
@@ -67,7 +85,7 @@ def _add_text(
     for run in paragraph.runs:
         run.font.size = Pt(size)
         run.font.bold = bold
-        run.font.name = "Aptos"
+        run.font.name = _font_for(text)
         run.font.color.rgb = _rgb(color)
     return box
 
@@ -120,7 +138,7 @@ def _title_slide(prs: Any, topic: str, subtitle: str) -> None:
     bar.line.fill.background()
     _add_text(
         slide, 0.85, 1.55, 11.4, 1.0,
-        "НЕМУСЯ · ПРЕЗЕНТАЦИЯ", size=13, bold=True, color=DARK["accent"],
+        _eyebrow(topic), size=13, bold=True, color=DARK["accent"],
     )
     _add_text(
         slide, 0.85, 2.15, 11.5, 2.3, topic,
@@ -173,12 +191,7 @@ def _points(
         )
 
 
-def _chart(slide: Any, spec: dict[str, Any], left: float, top: float,
-           width: float, height: float) -> None:
-    from pptx.chart.data import CategoryChartData
-    from pptx.enum.chart import XL_CHART_TYPE
-    from pptx.util import Inches, Pt
-
+def _chart_values(spec: dict[str, Any]) -> tuple[list[str], list[float]]:
     labels = [str(item) for item in (spec.get("labels") or [])]
     raw_values = list(spec.get("values") or [])
     if not labels or len(labels) != len(raw_values):
@@ -189,36 +202,80 @@ def _chart(slide: Any, spec: dict[str, Any], left: float, top: float,
             values.append(float(str(value).replace(",", ".").replace("%", "")))
         except ValueError:
             raise ValueError(f"chart: значение «{value}» не число") from None
-    data = CategoryChartData()
-    data.categories = labels
-    data.add_series(str(spec.get("series") or "Значение"), values)
-    chart = slide.shapes.add_chart(
-        XL_CHART_TYPE.COLUMN_CLUSTERED,
-        Inches(left), Inches(top), Inches(width), Inches(height),
-        data,
-    ).chart
-    chart.has_legend = False
-    chart.has_title = bool(spec.get("title"))
-    if spec.get("title"):
-        chart.chart_title.text_frame.text = str(spec["title"])
-        for run in chart.chart_title.text_frame.paragraphs[0].runs:
-            run.font.size = Pt(14)
-            run.font.bold = True
-            run.font.color.rgb = _rgb(DARK["text"])
-    chart.font.size = Pt(11)
-    chart.font.color.rgb = _rgb(DARK["text"])
-    plot = chart.plots[0]
-    plot.has_data_labels = True
-    plot.data_labels.font.size = Pt(10)
-    plot.data_labels.font.color.rgb = _rgb(DARK["text"])
-    series = plot.series[0]
-    series.format.fill.solid()
-    series.format.fill.fore_color.rgb = _rgb(DARK["accent"])
+    return labels, values
+
+
+def _number(value: float) -> str:
+    """Число для подписи: целые без дробной части, дроби с запятой."""
+    if float(value).is_integer():
+        return str(int(value))
+    text = f"{value:.2f}".rstrip("0")
+    return text.replace(".", ",").rstrip(",")
+
+
+def _hex(triple: tuple[int, int, int]) -> str:
+    return "#{:02X}{:02X}{:02X}".format(*triple)
+
+
+def _chart(slide: Any, spec: dict[str, Any], left: float, top: float,
+           width: float, height: float) -> None:
+    """Рисует график matplotlib и вставляет его на слайд картинкой.
+
+    matplotlib даёт полный контроль над геометрией (шаг оси, сетка,
+    подписи значений, десятичная запятая) и всегда одинаково выглядит в
+    любом PowerPoint, в отличие от нативной диаграммы.
+    """
+    import os
+    import tempfile
+
+    labels, values = _chart_values(spec)
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import FuncFormatter
+
+    text, muted, accent = _hex(DARK["text"]), _hex(DARK["muted"]), _hex(DARK["accent"])
+    fig, ax = plt.subplots(figsize=(width, height), dpi=200)
     try:
-        chart.value_axis.format.line.color.rgb = _rgb(DARK["muted"])
-        chart.category_axis.format.line.color.rgb = _rgb(DARK["muted"])
-    except Exception:  # noqa: BLE001
-        pass
+        fig.patch.set_alpha(0)
+        ax.set_facecolor("none")
+        positions = range(len(values))
+        ax.bar(positions, values, width=0.55, color=accent, zorder=3)
+        for index, value in enumerate(values):
+            ax.annotate(
+                _number(value), (index, value),
+                textcoords="offset points", xytext=(0, 5), ha="center",
+                color=text, fontsize=9,
+            )
+        ax.set_xticks(list(positions))
+        ax.set_xticklabels(labels)
+        ax.tick_params(colors=muted, labelsize=10, length=0)
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _pos: _number(v)))
+        for side in ("top", "right", "left"):
+            ax.spines[side].set_visible(False)
+        ax.spines["bottom"].set_color(muted)
+        ax.yaxis.grid(True, color=muted, alpha=0.2, linewidth=0.8, zorder=0)
+        ax.set_axisbelow(True)
+        ax.margins(y=0.18)
+        if spec.get("title"):
+            ax.set_title(
+                str(spec["title"]), color=text, fontsize=13,
+                fontweight="bold", pad=12,
+            )
+
+        handle, path = tempfile.mkstemp(suffix=".png", prefix="nemus-chart-")
+        os.close(handle)
+        fig.savefig(path, transparent=True, bbox_inches="tight", pad_inches=0.04)
+    finally:
+        plt.close(fig)
+
+    try:
+        _image(slide, Path(path), left, top, width, height)
+    finally:
+        if os.path.exists(path):
+            os.unlink(path)
 
 
 def _image(slide: Any, path: Path, left: float, top: float,
@@ -303,13 +360,10 @@ class CreatePresentationTool(Tool):
 
     name = "create_presentation"
     description = (
-        "Собирает настоящий PPTX (16:9, тёмная тема, карточки, крупные цифры, "
-        "графики) из готового плана. ИСПОЛЬЗУЙ ЭТОТ ИНСТРУМЕНТ вместо ручного "
-        "кода python-pptx, когда просят презентацию, слайды или доклад. "
-        "Сначала собери содержание: 8–12 слайдов, у каждого —Action Title "
-        "(заголовок-вывод), 2–4 тезиса, хотя бы на нескольких — цифры или "
-        "график. Не создавай пустые слайды-заглушки. Затем отправь файл через "
-        "send_telegram."
+        "Собирает PPTX (16:9, тёмная тема, карточки, цифры, графики) из "
+        "готового плана. Используй вместо python-pptx. 8–12 слайдов с Action "
+        "Title и 2–4 тезисами, на нескольких — цифры или график. Пустые "
+        "заглушки запрещены; файл отправь через send_telegram."
     )
     parameters = {
         "type": "object",

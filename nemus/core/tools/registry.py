@@ -49,6 +49,18 @@ class ToolRegistry:
     def names(self) -> list[str]:
         return sorted(self._tools)
 
+    def filtered(self, prefix: str) -> "ToolRegistry":
+        """Копия реестра только с инструментами, начинающимися на ``prefix``.
+
+        Нужна для узких агентских контуров (например, процесса модуля),
+        которым нельзя давать доступ к файлам, shell и остальным инструментам.
+        """
+        scoped = ToolRegistry()
+        for name, tool in self._tools.items():
+            if name.startswith(prefix):
+                scoped._tools[name] = tool
+        return scoped
+
     # ---------------------------------------------------------------- schemas
     def schemas(self) -> list[dict[str, Any]]:
         """Список схем всех инструментов для передачи модели."""

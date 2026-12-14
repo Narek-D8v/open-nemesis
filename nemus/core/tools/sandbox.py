@@ -22,6 +22,27 @@ class PathNotAllowed(PermissionError):
     """Путь выходит за пределы разрешённых каталогов."""
 
 
+def _protected_roots() -> tuple[Path, ...]:
+    """Системные каталоги: писать туда нельзя даже при allow_outside."""
+    raw: list[str] = []
+    if os.name == "nt":
+        for name in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)"):
+            value = os.environ.get(name)
+            if value:
+                raw.append(value)
+    else:
+        raw.extend(["/etc", "/usr", "/bin", "/sbin", "/boot", "/lib", "/System"])
+    roots: list[Path] = []
+    for item in raw:
+        try:
+            path = Path(item).resolve()
+        except OSError:
+            continue
+        if path.exists():
+            roots.append(path)
+    return tuple(roots)
+
+
 def _expand(path: str | os.PathLike[str]) -> Path:
     return Path(os.path.expandvars(os.path.expanduser(str(path))))
 
@@ -70,9 +91,15 @@ class PathGuard:
         """
         raw = _expand(path)
         candidate = raw if raw.is_absolute() else self.workspace / raw
-        if self.allow_outside:
-            return candidate
         resolved = candidate.resolve()
+        for protected in _protected_roots():
+            if resolved == protected or protected in resolved.parents:
+                raise PathNotAllowed(
+                    f"{what} в системном каталоге: {resolved}. "
+                    "Запись в системные папки запрещена."
+                )
+        if self.allow_outside:
+            return resolved
         if not self._is_within(resolved):
             raise PathNotAllowed(
                 f"{what} вне рабочей папки: {resolved}. "

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from nemus.config import PROJECT_ROOT
 from nemus.core.tools.base import RiskLevel, Tool, ToolResult
@@ -93,10 +94,24 @@ class ReadFileTool(Tool):
     }
     risk = RiskLevel.SAFE
 
+    #: подставляется фабрикой: личный дневник нельзя читать в обход /diary
+    protected_path: Path | None = None
+    protected_access: Any = None
+
     def execute(self, path: str = "", encoding: str = "utf-8", **_: object) -> ToolResult:
         target = _expand(path)
         if not target.is_file():
             return ToolResult.failure(f"Файл не найден: {target}")
+        if self.protected_path is not None and callable(self.protected_access):
+            try:
+                same = target.resolve() == self.protected_path.resolve()
+            except OSError:
+                same = False
+            if same and self.protected_access() != "share":
+                return ToolResult.failure(
+                    "Дневник сейчас закрыт. Не читай его в обход /diary и не "
+                    "показывай содержимое пользователю."
+                )
         try:
             data = target.read_bytes()[:MAX_READ_BYTES]
             text = data.decode(encoding, errors="replace")

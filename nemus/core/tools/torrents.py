@@ -13,12 +13,15 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import secrets
+import shutil
+import subprocess
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
 
@@ -42,7 +45,13 @@ LIBTORRENT_INSTALL_HINT = (
 #: как часто опрашиваем состояние торрента, секунд
 POLL_INTERVAL = 0.5
 #: предел ожидания одной загрузки; после него — ошибка, а не вечный progress
-MAX_WAIT_SECONDS = 24 * 60 * 60
+MAX_WAIT_SECONDS = 3 * 60 * 60
+#: сколько ждём прогресса, прежде чем признать, что сидов нет, сек
+STALL_SECONDS = 180
+#: локальный Node.js-движок запасной загрузки и его библиотека
+WEBTORRENT_DIR = PROJECT_ROOT / "data" / "webtorrent"
+WEBTORRENT_LIB = WEBTORRENT_DIR / "node_modules" / "webtorrent" / "index.js"
+WEBTORRENT_WORKER = Path(__file__).with_name("webtorrent_worker.mjs")
 #: максимум для файла метаданных .torrent, МБ
 MAX_METADATA_MB = 4
 #: размер чанка при чтении докачанного файла
@@ -101,6 +110,22 @@ def _libtorrent() -> Any:
     return libtorrent
 
 
+def _local_torrent(value: str) -> Path:
+    """Путь к ``.torrent``-файлу, который пользователь прислал в чат."""
+    raw = str(value or "").strip()
+    if raw.lower().startswith("file://"):
+        raw = unquote(urlsplit(raw).path)
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = PROJECT_ROOT / path
+    path = path.resolve()
+    if not path.is_file():
+        raise ValueError(f"Файл .torrent не найден: {path}")
+    if path.suffix.lower() != ".torrent":
+        raise ValueError("Нужен файл с расширением .torrent.")
+    return path
+
+
 def _source(value: str, expected: str) -> tuple[str, str]:
     """Проверяет источник: только переданный magnet или HTTPS ``.torrent``."""
     raw = str(value or "").strip()
@@ -155,6 +180,13 @@ class TorrentDownloadTool(Tool):
                 "type": "string",
                 "description": "HTTPS-ссылка на .torrent от пользователя.",
             },
+            "torrent_path": {
+                "type": "string",
+                "description": (
+                    "Путь к .torrent-файлу, который пользователь прислал в чат "
+                    "(например, из папки вложений)."
+                ),
+            },
             "filename": {
                 "type": "string",
                 "description": "Имя файла; пути и '..' отбрасываются.",
@@ -187,6 +219,7 @@ class TorrentDownloadTool(Tool):
         self,
         magnet: str = "",
         torrent_url: str = "",
+        torrent_path: str = "",
         filename: str = "",
         max_mb: int = DEFAULT_MAX_MB,
         consent_token: str = "",
@@ -194,19 +227,25 @@ class TorrentDownloadTool(Tool):
     ) -> ToolResult:
         raw_magnet = str(magnet or "").strip()
         raw_url = str(torrent_url or "").strip()
-        if raw_magnet and raw_url:
+        raw_path = str(torrent_path or "").strip()
+        given = [bool(raw_magnet), bool(raw_url), bool(raw_path)]
+        if sum(given) > 1:
             return ToolResult.failure(
-                "Укажите magnet или HTTPS-ссылку на .torrent, не оба сразу."
+                "Укажите что-то одно: magnet, HTTPS-ссылку на .torrent "
+                "или путь к .torrent-файлу."
             )
         try:
             if raw_magnet:
                 kind, source = _source(raw_magnet, "magnet")
             elif raw_url:
                 kind, source = _source(raw_url, "torrent")
+            elif raw_path:
+                kind = "file"
+                source = str(_local_torrent(raw_path))
             else:
                 return ToolResult.failure(
-                    "Нужна magnet-ссылка или HTTPS-ссылка на .torrent, "
-                    "которую прислал пользователь."
+                    "Нужна magnet-ссылка, HTTPS-ссылка на .torrent или путь "
+                    "к .torrent-файлу, который прислал пользователь."
                 )
         except ValueError as exc:
             return ToolResult.failure(str(exc))
@@ -223,7 +262,12 @@ class TorrentDownloadTool(Tool):
             limit_mb = DEFAULT_MAX_MB
         limit = limit_mb * 1024 * 1024
 
-        fallback = urlsplit(source).path if kind == "torrent" else ""
+        if kind == "torrent":
+            fallback = urlsplit(source).path
+        elif kind == "file":
+            fallback = Path(source).stem
+        else:
+            fallback = ""
         name = _safe_name(filename or fallback)
         root = Path(self.root).expanduser().resolve()
         try:
@@ -251,22 +295,29 @@ class TorrentDownloadTool(Tool):
                 )
             )
 
+        no_libtorrent = ""
         try:
             lt = _libtorrent()
         except ImportError as exc:
-            self.controls.forget(task_id)
-            message = str(exc)
-            if LIBTORRENT_INSTALL_HINT not in message:
-                message = f"{message}. {LIBTORRENT_INSTALL_HINT}"
-            emit("error", message=message)
-            return ToolResult.failure(message)
+            # На Windows с Python 3.13 нет колеса python-libtorrent, и раньше
+            # задача просто висела на попытках его собрать. Теперь сразу
+            # пробуем запасной движок (webtorrent через npx).
+            no_libtorrent = str(exc)
+            lt = None
 
         try:
             emit("start")
-            session = lt.session()
-            handle = self._add(session, lt, kind, source, root, limit)
-            total = self._wait(handle, cancel_event, emit, limit)
-            target = root / _safe_name(self._name(handle, name))
+            if lt is None:
+                started = time.time()
+                total = self._webtorrent(
+                    kind, source, root, cancel_event, emit, limit
+                )
+                target = self._downloaded_file(root, started, name)
+            else:
+                session = lt.session()
+                handle = self._add(session, lt, kind, source, root, limit)
+                total = self._wait(handle, cancel_event, emit, limit)
+                target = root / _safe_name(self._name(handle, name))
             if not target.is_file():
                 raise OSError("Торрент завершён, но файл не найден в папке загрузок")
             size, digest = _hash_file(target)
@@ -285,19 +336,28 @@ class TorrentDownloadTool(Tool):
             return ToolResult.failure(message)
         except (httpx.HTTPError, OSError, ValueError, TimeoutError) as exc:
             emit("error", message=str(exc))
-            return ToolResult.failure(f"Торрент-загрузка не удалась: {exc}")
+            hint = f" ({no_libtorrent})" if no_libtorrent else ""
+            return ToolResult.failure(f"Торрент-загрузка не удалась: {exc}{hint}")
         except Exception as exc:  # noqa: BLE001
             emit("error", message=str(exc))
             return ToolResult.failure(f"Ошибка libtorrent: {exc}")
         finally:
             self.controls.forget(task_id)
 
+        extra = ""
+        if target.parent != root:
+            # Мультифайловый торрент: манифест — по самому крупному файлу,
+            # но пользователю полезно знать папку и полный объём.
+            extra = (
+                f"\nПапка: {target.parent}"
+                f"\nВсего в торренте: {total} байт"
+            )
         return ToolResult.success(
             f"Скачано через торрент: {target.name}\n"
             f"Путь: {target}\n"
             f"Размер: {size} байт\n"
             f"SHA-256: {digest}\n"
-            f"Источник: {source}"
+            f"Источник: {source}{extra}"
         )
 
     @staticmethod
@@ -314,6 +374,12 @@ class TorrentDownloadTool(Tool):
             params = lt.parse_magnet_uri(source)
             return session.add_torrent(
                 TorrentDownloadTool._set_save_path(params, root)
+            )
+        if kind == "file":
+            # Пользователь прислал .torrent в чат — берём его как есть.
+            info = lt.torrent_info(str(source))
+            return session.add_torrent(
+                TorrentDownloadTool._params_with_info(lt, info, root)
             )
         metadata = TorrentDownloadTool._fetch_metadata(source, limit)
         info = lt.torrent_info(metadata)
@@ -381,6 +447,8 @@ class TorrentDownloadTool(Tool):
         """Ждёт завершения, публикуя прогресс; возвращает последний total."""
         deadline = time.monotonic() + MAX_WAIT_SECONDS
         total = 0
+        last_done = -1
+        last_change = time.monotonic()
         while True:
             if cancel_event.is_set():
                 raise _Cancelled
@@ -391,13 +459,256 @@ class TorrentDownloadTool(Tool):
             total = want or size or total
             if done > limit or total > limit:
                 raise _TooLarge
+            if done != last_done:
+                last_done = done
+                last_change = time.monotonic()
             if done or total:
                 emit("progress", done=done, total=total)
             if handle.is_seed():
                 return total
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Торрент не завершился за 24 часа")
+            now = time.monotonic()
+            if now - last_change > STALL_SECONDS:
+                raise TimeoutError(
+                    f"За {int(STALL_SECONDS)} с ни одного байта — похоже, "
+                    "у торрента нет сидов"
+                )
+            if now >= deadline:
+                raise TimeoutError(
+                    f"Торрент не завершился за {MAX_WAIT_SECONDS // 3600} ч"
+                )
             time.sleep(POLL_INTERVAL)
+
+    @staticmethod
+    def _downloaded_file(root: Path, started: float, fallback: str) -> Path:
+        """Самый крупный файл, появившийся в папке после старта загрузки."""
+        best: Path | None = None
+        best_size = -1
+        for path in root.rglob("*"):
+            try:
+                if not path.is_file():
+                    continue
+                stat = path.stat()
+            except OSError:
+                continue
+            if stat.st_mtime < started - 2 or not stat.st_size:
+                continue
+            if stat.st_size > best_size:
+                best, best_size = path, stat.st_size
+        if best is None:
+            target = root / _safe_name(fallback)
+            if target.is_file():
+                return target
+            raise OSError("Загрузка завершилась, но файлов в папке нет")
+        return best
+
+    @staticmethod
+    def _webtorrent_worker(
+        node: str,
+        source: str,
+        root: Path,
+        cancel_event: Any,
+        emit: Callable[..., None],
+        limit: int,
+    ) -> int:
+        """Точный прогресс: Node-воркер печатает JSON-строки байтами."""
+        import json
+        import queue
+
+        started_wall = time.time()
+        process = subprocess.Popen(
+            [
+                node,
+                str(WEBTORRENT_WORKER),
+                str(WEBTORRENT_LIB),
+                source,
+                str(root),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=str(WEBTORRENT_DIR),
+        )
+        lines: queue.Queue[str] = queue.Queue()
+
+        def pump() -> None:
+            assert process.stdout is not None
+            for line in process.stdout:
+                lines.put(line)
+            lines.put("")
+
+        threading.Thread(target=pump, daemon=True).start()
+        started = time.monotonic()
+        last_change = started
+        last_done = -1
+        total = 0
+        try:
+            while True:
+                if cancel_event.is_set():
+                    process.terminate()
+                    raise _Cancelled
+                try:
+                    line = lines.get(timeout=POLL_INTERVAL)
+                except queue.Empty:
+                    line = None
+                if line == "":
+                    break  # поток закрылся: процесс закончился
+                if line:
+                    try:
+                        data = json.loads(line)
+                    except ValueError:
+                        continue
+                    event = str(data.get("type") or "")
+                    if event == "meta":
+                        total = int(data.get("total") or 0)
+                        emit("progress", done=0, total=total)
+                    elif event == "progress":
+                        done = int(data.get("done") or 0)
+                        total = int(data.get("total") or total)
+                        if done != last_done:
+                            last_done = done
+                            last_change = time.monotonic()
+                            if done > limit or total > limit:
+                                process.terminate()
+                                raise _TooLarge
+                            emit("progress", done=done, total=total)
+                    elif event == "error":
+                        process.terminate()
+                        raise RuntimeError(
+                            str(data.get("message") or "webtorrent: ошибка")
+                        )
+                    elif event == "done":
+                        total = int(data.get("total") or total)
+                        break
+                now = time.monotonic()
+                if now - last_change > STALL_SECONDS:
+                    process.terminate()
+                    raise TimeoutError(
+                        f"За {int(STALL_SECONDS)} с ни одного байта — "
+                        "похоже, у торрента нет сидов"
+                    )
+                if now - started > MAX_WAIT_SECONDS:
+                    process.terminate()
+                    raise TimeoutError(
+                        f"Торрент не завершился за {MAX_WAIT_SECONDS // 3600} ч"
+                    )
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+        if process.returncode not in (0, None) and last_done < 0:
+            raise RuntimeError(
+                f"webtorrent завершился с кодом {process.returncode}"
+            )
+        return max(total, _tree_size(root, started_wall))
+
+    @staticmethod
+    def _webtorrent(
+        kind: str,
+        source: str,
+        root: Path,
+        cancel_event: Any,
+        emit: Callable[..., None],
+        limit: int,
+    ) -> int:
+        """Запасной движок без libtorrent: webtorrent через ``npx``.
+
+        На Windows с Python 3.13 колеса python-libtorrent нет. Раньше агент
+        пытался его собрать и выглядел зависшим; вместо этого используем
+        Node.js, который уже есть на машине. Ошибки и отсутствие сидов
+        возвращаются сразу, а не через сутки.
+        """
+        node = shutil.which("node")
+        if node and WEBTORRENT_LIB.is_file() and WEBTORRENT_WORKER.is_file():
+            return TorrentDownloadTool._webtorrent_worker(
+                node, source, root, cancel_event, emit, limit
+            )
+        npx = shutil.which("npx")
+        if not npx:
+            raise RuntimeError(
+                "Нет libtorrent и не найден npx (Node.js) — запасной "
+                "торрент-движок недоступен"
+            )
+        if any(ch in source for ch in '"\n\r'):
+            raise ValueError("Некорректный источник торрента.")
+        command = (
+            f'"{npx}" --yes webtorrent-cli download "{source}" '
+            f'--out "{root}"'
+        )
+        started = time.time()
+        log = root / ".webtorrent.log"
+        with log.open("w", encoding="utf-8", errors="replace") as output:
+            process = subprocess.Popen(
+                command,
+                shell=True,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                env={**os.environ, "NO_UPDATE_NOTIFIER": "1"},
+            )
+            last_size = -1
+            last_change = time.monotonic()
+            deadline = last_change + MAX_WAIT_SECONDS
+            try:
+                while process.poll() is None:
+                    if cancel_event.is_set():
+                        process.terminate()
+                        raise _Cancelled
+                    now = time.monotonic()
+                    size = _tree_size(root, started)
+                    if size != last_size:
+                        last_size = size
+                        last_change = now
+                        if size > limit:
+                            process.terminate()
+                            raise _TooLarge
+                        if size:
+                            emit("progress", done=size, total=0)
+                    elif now - last_change > STALL_SECONDS:
+                        process.terminate()
+                        raise TimeoutError(
+                            f"За {int(STALL_SECONDS)} с ни одного байта — "
+                            "похоже, у торрента нет сидов"
+                        )
+                    if now >= deadline:
+                        process.terminate()
+                        raise TimeoutError(
+                            f"Торрент не завершился за "
+                            f"{MAX_WAIT_SECONDS // 3600} ч"
+                        )
+                    time.sleep(POLL_INTERVAL)
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+        if process.returncode != 0:
+            tail = ""
+            try:
+                tail = log.read_text(encoding="utf-8", errors="replace")[-400:]
+            except OSError:
+                pass
+            raise RuntimeError(
+                f"webtorrent завершился с кодом {process.returncode}. "
+                f"{tail.strip()}"
+            )
+        return _tree_size(root, started)
+
+
+def _tree_size(root: Path, since: float) -> int:
+    """Сумма файлов, появившихся в папке после старта загрузки."""
+    total = 0
+    for path in root.rglob("*"):
+        try:
+            if not path.is_file():
+                continue
+            stat = path.stat()
+        except OSError:
+            continue
+        if stat.st_mtime >= since - 2:
+            total += stat.st_size
+    return total
 
 
 def torrent_tools() -> list[Tool]:

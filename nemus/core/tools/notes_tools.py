@@ -6,9 +6,31 @@
 
 from __future__ import annotations
 
-from typing import Any
+import threading
+from contextlib import contextmanager
+from typing import Any, Iterator
 
 from nemus.core.tools.base import RiskLevel, Tool, ToolResult
+
+#: В Telegram один и тот же реестр инструментов используется всеми чатами.
+#: Поток-локальный notebook позволяет на время ответа конкретному человеку
+#: направлять write_note/read_notes в его личный notes.md, не трогая общий.
+_local = threading.local()
+
+
+@contextmanager
+def note_context(notebook: Any) -> Iterator[None]:
+    """Подменяет файл заметок для текущего потока (на время ответа)."""
+    previous = getattr(_local, "notebook", None)
+    _local.notebook = notebook
+    try:
+        yield
+    finally:
+        _local.notebook = previous
+
+
+def _active_notebook(default: Any) -> Any:
+    return getattr(_local, "notebook", None) or default
 
 
 class WriteNoteTool(Tool):
@@ -39,17 +61,18 @@ class WriteNoteTool(Tool):
     notebook: Any = None
 
     def execute(self, text: str = "", **_: object) -> ToolResult:
-        if self.notebook is None:
+        notebook = _active_notebook(self.notebook)
+        if notebook is None:
             return ToolResult.failure("Заметки не подключены.")
         if not text.strip():
             return ToolResult.failure("Пустая заметка.")
         try:
-            line = self.notebook.add(text)
+            line = notebook.add(text)
         except ValueError as exc:
             return ToolResult.failure(str(exc))
         except OSError as exc:
             return ToolResult.failure(f"Не удалось записать заметку: {exc}")
-        return ToolResult.success(f"Заметка сохранена в {self.notebook.path}: {line}")
+        return ToolResult.success(f"Заметка сохранена в {notebook.path}: {line}")
 
 
 class ReadNotesTool(Tool):
@@ -79,17 +102,18 @@ class ReadNotesTool(Tool):
     notebook: Any = None
 
     def execute(self, query: str = "", limit: int = 0, **_: object) -> ToolResult:
-        if self.notebook is None:
+        notebook = _active_notebook(self.notebook)
+        if notebook is None:
             return ToolResult.failure("Заметки не подключены.")
         if query.strip():
-            items = self.notebook.search(query)
+            items = notebook.search(query)
             if not items:
                 return ToolResult.success(
                     f"По запросу «{query.strip()}» заметок нет."
                 )
             header = f"Заметки по запросу «{query.strip()}»:"
         else:
-            items = self.notebook.recent(int(limit) or 20)
+            items = notebook.recent(int(limit) or 20)
             if not items:
                 return ToolResult.success("Заметок пока нет.")
             header = "Последние заметки:"
@@ -98,3 +122,6 @@ class ReadNotesTool(Tool):
 
 def notes_tools() -> list[Tool]:
     return [WriteNoteTool(), ReadNotesTool()]
+
+
+__all__ = ["note_context", "notes_tools"]

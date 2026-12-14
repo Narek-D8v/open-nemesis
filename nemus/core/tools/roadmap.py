@@ -261,7 +261,7 @@ def _window_kind(title: str) -> str:
         for word in ("code", "editor", "python", "vscode", "pycharm", "nemesis", "terminal")
     ):
         return "code"
-    if any(word in lowered for word in ("steam", "game", "cs2", "dota", "minecraft")):
+    if any(word in lowered for word in ("steam", "game", "cs2", "dota")):
         return "game"
     if any(word in lowered for word in ("docs", "chat", "mail")):
         return "work"

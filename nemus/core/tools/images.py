@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import mimetypes
 import random
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,10 @@ MAX_REFERENCE_MB = 20
 IMAGE_TIMEOUT = 300.0
 #: кэш переводов промптов для бесплатного Pollinations
 _TRANSLATIONS: dict[str, str] = {}
+#: сколько максимум ждём бесплатный лимит Pollinations перед повтором, сек
+POLLINATIONS_WAIT_LIMIT = 45.0
+#: подсказка «Retry after 27s» в ответе бесплатного лимита
+_RETRY_HINT = re.compile(r"retry after (\d+(?:\.\d+)?)\s*s", re.I)
 
 #: подписи провайдеров для сообщений
 PROVIDER_NAMES = {
@@ -49,6 +54,25 @@ PROVIDER_NAMES = {
     "openrouter": "OpenRouter",
     "openai": "OpenAI",
 }
+
+
+def _pollinations_wait(response: httpx.Response) -> float:
+    """Сколько просит подождать бесплатный Pollinations, сек (0 — не ждать).
+
+    Лимит ``1 картинка в 45 секунд`` приходит с подсказкой «Retry after 27s»;
+    ждать её дешевле, чем сдаться и отдать пользователю заглушку.
+    """
+    if response.status_code not in (402, 429, 503):
+        return 0.0
+    text = f"{response.headers.get('retry-after', '')} {response.text or ''}"
+    match = _RETRY_HINT.search(text)
+    if not match:
+        return 0.0
+    try:
+        seconds = float(match.group(1))
+    except ValueError:
+        return 0.0
+    return max(1.0, min(POLLINATIONS_WAIT_LIMIT, seconds))
 
 
 def _as_paths(value: Any) -> list[Path]:
@@ -398,18 +422,32 @@ class GenerateImageTool(Tool):
             "1024x1536": (512, 768),
         }.get(size, (768, 768))
         url = f"https://image.pollinations.ai/prompt/{quote(prompt)}"
-        response = httpx.get(
-            url,
-            params={
-                "width": width,
-                "height": height,
-                "model": self.pollinations_model or "flux",
-                "nologo": "true",
-                "seed": random.randint(0, 2**31 - 1),
-            },
-            timeout=IMAGE_TIMEOUT,
-            follow_redirects=True,
-        )
+
+        def fetch() -> httpx.Response:
+            return httpx.get(
+                url,
+                params={
+                    "width": width,
+                    "height": height,
+                    "model": self.pollinations_model or "flux",
+                    "nologo": "true",
+                    "seed": random.randint(0, 2**31 - 1),
+                },
+                timeout=IMAGE_TIMEOUT,
+                follow_redirects=True,
+            )
+
+        response = fetch()
+        # бесплатный лимит — 1 картинка на IP раз в 45 секунд; вместо
+        # мгновенной сдачи ждём столько, сколько просит сервер, и повторяем
+        wait = _pollinations_wait(response)
+        if wait:
+            logger.info(
+                "generate_image/pollinations: бесплатный лимит, жду "
+                f"{wait:.0f} с и повторяю"
+            )
+            time.sleep(wait)
+            response = fetch()
         if response.status_code >= 400:
             raise RuntimeError(
                 f"HTTP {response.status_code}: {response.text.strip()[:300]}"

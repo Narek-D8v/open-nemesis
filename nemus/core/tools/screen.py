@@ -18,7 +18,9 @@ import asyncio
 import base64
 import concurrent.futures
 import io
+import sys
 import threading
+import time
 from typing import Any
 
 from nemus.core.tools.base import RiskLevel, Tool, ToolResult
@@ -45,6 +47,7 @@ _state_lock = threading.Lock()
 #: подстроки имён моделей, которые обычно понимают изображения
 _KNOWN_VISION = (
     "gemini",
+    "gpt-5",
     "gpt-4o",
     "gpt-4.1",
     "gpt-4-turbo",
@@ -116,6 +119,148 @@ def _screen_size() -> tuple[int, int]:
 
     size = pyautogui.size()
     return int(size[0]), int(size[1])
+
+
+# ------------------------------------------------------------- окна Windows
+#: user32 с заданными типами аргументов: без argtypes HWND (указатель) на
+#: 64-битном Python обрезается до int32 и SetForegroundWindow не находит окно.
+_USER32: Any = None
+
+
+def _win32() -> Any:
+    global _USER32
+    if _USER32 is not None:
+        return _USER32
+    if sys.platform != "win32":
+        raise RuntimeError("управление окнами доступно только на Windows")
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.BringWindowToTop.argtypes = [wintypes.HWND]
+    user32.GetWindowThreadProcessId.argtypes = [
+        wintypes.HWND,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    _USER32 = user32
+    return user32
+
+
+def _window_title(hwnd: int) -> str:
+    """Заголовок окна по HWND (пустая строка, если недоступен)."""
+    try:
+        user32 = _win32()
+        if not hwnd:
+            return ""
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return ""
+        buffer = _ctypes_create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buffer, length + 1)
+        return buffer.value.strip()
+    except Exception:  # noqa: BLE001 — WinAPI не должен ронять инструмент
+        return ""
+
+
+def _ctypes_create_unicode_buffer(size: int) -> Any:
+    import ctypes
+
+    return ctypes.create_unicode_buffer(size)
+
+
+def _active_window_title() -> str:
+    """Заголовок окна, в которое сейчас уйдёт клавиатурный ввод."""
+    try:
+        user32 = _win32()
+        title = _window_title(user32.GetForegroundWindow())
+        return title or "(без заголовка)"
+    except Exception:  # noqa: BLE001
+        return "неизвестно"
+
+
+def _list_windows(limit: int = 40) -> list[dict[str, Any]]:
+    """Видимые окна верхнего уровня: hwnd, заголовок, признак активности."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = _win32()
+        active = int(user32.GetForegroundWindow() or 0)
+        found: list[dict[str, Any]] = []
+        callback_type = ctypes.WINFUNCTYPE(
+            wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
+        )
+
+        def collect(hwnd: int, _: int) -> bool:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            title = _window_title(hwnd)
+            if not title:
+                return True
+            found.append(
+                {"hwnd": int(hwnd), "title": title, "active": int(hwnd) == active}
+            )
+            return len(found) < max(1, limit)
+
+        user32.EnumWindows(callback_type(collect), 0)
+        return found
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _find_window(query: str) -> dict[str, Any] | None:
+    """Ищет окно по части заголовка: точное совпадение, затем самое короткое."""
+    needle = (query or "").strip().lower()
+    if not needle:
+        return None
+    best: dict[str, Any] | None = None
+    for window in _list_windows(limit=200):
+        title = window["title"].lower()
+        if title == needle:
+            return window
+        if needle in title and (best is None or len(title) < len(best["title"])):
+            best = window
+    return best
+
+
+def _focus_window(hwnd: int) -> tuple[bool, str]:
+    """Выводит окно на передний план и возвращает (удалось, активное окно)."""
+    import ctypes
+
+    user32 = _win32()
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE — развернуть из свёрнутого
+    if user32.GetForegroundWindow() != hwnd:
+        kernel32 = ctypes.WinDLL("kernel32")
+        current = kernel32.GetCurrentThreadId()
+        foreground = int(user32.GetForegroundWindow() or 0)
+        fg_tid = user32.GetWindowThreadProcessId(foreground, None) if foreground else 0
+        target_tid = user32.GetWindowThreadProcessId(hwnd, None)
+        attached: list[int] = []
+        # Windows не даёт фоновому процессу забрать фокус — на время
+        # присоединяемся к очереди ввода активного и целевого окна.
+        for tid in {fg_tid, target_tid}:
+            if tid and tid != current and user32.AttachThreadInput(current, tid, True):
+                attached.append(tid)
+        try:
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        finally:
+            for tid in attached:
+                user32.AttachThreadInput(current, tid, False)
+    active_hwnd = int(user32.GetForegroundWindow() or 0)
+    active_title = _window_title(active_hwnd) or "(без заголовка)"
+    ok = active_hwnd == int(hwnd) or active_title == _window_title(hwnd)
+    return ok, active_title
 
 
 def _resize(image: Any, max_width: int) -> tuple[Any, float]:
@@ -456,7 +601,9 @@ class SeeScreenTool(Tool):
             text = (
                 f"Снимок экрана. Экран: {screen[0]}x{screen[1]} px; изображение "
                 f"{image.width}x{image.height} px (масштаб {scale:g}). Координаты — "
-                f"в пикселях ЭКРАНА.\nЭлементы:\n{listing}\n{hint}"
+                f"в пикселях ЭКРАНА. Активное окно: «{_active_window_title()}» "
+                "(клавиатура идёт только в него).\n"
+                f"Элементы:\n{listing}\n{hint}"
             )
             return ToolResult.success(
                 text,
@@ -490,7 +637,8 @@ class SeeScreenTool(Tool):
             )
         head = (
             f"Распознанный текст с экрана (OCR, {image.width}x{image.height} px; "
-            f"экран {screen[0]}x{screen[1]} px). Координаты — в пикселях ЭКРАНА.\n"
+            f"экран {screen[0]}x{screen[1]} px). Координаты — в пикселях ЭКРАНА. "
+            f"Активное окно: «{_active_window_title()}» (клавиатура идёт только в него).\n"
             f"Элементы:\n{listing}\n{hint}"
         )
         full_text = "\n".join(
@@ -511,15 +659,16 @@ class SeeScreenTool(Tool):
 class ControlScreenTool(Tool):
     name = "control_screen"
     description = (
-        "Управляет мышью и клавиатурой на экране. Координаты — в пикселях ЭКРАНА "
-        "(как в see_screen). Действия (action): "
-        "'click_element' (id — надёжнее всего: клик по элементу из see_screen), "
-        "'click_text' (text — клик по видимому тексту, сам найдёт место), "
-        "'move' (x, y), 'click' (x, y; button=left|right|middle, clicks), "
-        "'double_click' (x, y), 'right_click' (x, y), "
-        "'drag' (x, y, x2, y2), 'scroll' (amount: >0 вверх, <0 вниз; x, y), "
-        "'type' (text), 'key' (keys — список клавиш, напр. ['ctrl','s']). "
-        "Перед кликом сначала вызови see_screen."
+        "Мышь и клавиатура; координаты — пиксели экрана (как в see_screen). "
+        "action: 'windows' (окна, * — активное), 'focus' (window — часть "
+        "заголовка), 'hold' (keys/key + duration — зажать клавиши: так едут "
+        "персонажи), 'click_element' (id — надёжнее всего), 'click_text' "
+        "(text), 'move'/'click'/'double_click'/'right_click' (x, y; button, "
+        "clicks), 'drag' (x, y, x2, y2), 'scroll' (amount), 'type' (text), "
+        "'key' (keys, напр. ['ctrl','s']).\n"
+        "Клавиатура идёт в активное окно: перед 'hold'/'key' — 'focus'; hold "
+        "показывает, какое окно получило клавиши. Одиночное 'key' не "
+        "удерживает газ."
     )
     parameters = {
         "type": "object",
@@ -527,35 +676,43 @@ class ControlScreenTool(Tool):
             "action": {
                 "type": "string",
                 "description": (
-                    "click_element | click_text | move | click | double_click | "
-                    "right_click | drag | scroll | type | key"
+                    "click_element|click_text|move|click|double_click|"
+                    "right_click|drag|scroll|type|key"
                 ),
             },
             "id": {
                 "type": "integer",
-                "description": "Номер элемента из see_screen для click_element.",
+                "description": "Номер элемента из see_screen.",
             },
             "text": {
                 "type": "string",
-                "description": "Текст для click_text (действие) или ввода.",
+                "description": "Текст для click_text/type.",
             },
-            "x": {"type": "integer", "description": "Координата X в пикселях экрана."},
-            "y": {"type": "integer", "description": "Координата Y в пикселях экрана."},
+            "window": {
+                "type": "string",
+                "description": "Часть заголовка окна для focus.",
+            },
+            "duration": {
+                "type": "number",
+                "description": "Секунд держать клавиши (до 30).",
+            },
+            "x": {"type": "integer", "description": "X в пикселях экрана."},
+            "y": {"type": "integer", "description": "Y в пикселях экрана."},
             "x2": {"type": "integer", "description": "Конечная X для drag."},
             "y2": {"type": "integer", "description": "Конечная Y для drag."},
             "button": {
                 "type": "string",
-                "description": "Кнопка мыши: left | right | middle (по умолчанию left).",
+                "description": "left|right|middle (left).",
             },
-            "clicks": {"type": "integer", "description": "Число кликов (по умолчанию 1)."},
+            "clicks": {"type": "integer", "description": "Кликов (1)."},
             "amount": {
                 "type": "integer",
-                "description": "Величина прокрутки: >0 вверх, <0 вниз.",
+                "description": "Прокрутка: >0 вверх, <0 вниз.",
             },
             "keys": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Клавиши для action='key', напр. ['ctrl', 's'].",
+                "description": "Клавиши, напр. ['ctrl','s'].",
             },
         },
         "required": ["action"],
@@ -607,6 +764,12 @@ class ControlScreenTool(Tool):
                 return self._type(pyautogui, kwargs)
             if action == "key":
                 return self._key(pyautogui, kwargs)
+            if action == "hold":
+                return self._hold(pyautogui, kwargs)
+            if action == "focus":
+                return self._focus(kwargs)
+            if action == "windows":
+                return self._windows()
             return ToolResult.failure(f"Неизвестное действие: {action}")
         except Exception as exc:  # noqa: BLE001
             return ToolResult.failure(f"Ошибка управления экраном: {exc}")
@@ -701,6 +864,80 @@ class ControlScreenTool(Tool):
         return ToolResult.failure(
             "Не удалось вставить нелатинский текст: буфер обмена недоступен. "
             "Текст НЕ введён — не повторяй ввод, сообщи об ошибке."
+        )
+
+    def _hold(self, pg: Any, kw: dict[str, Any]) -> ToolResult:
+        """Зажимает клавиши на duration секунд: движение в играх, удержания."""
+        raw = kw.get("keys")
+        if isinstance(raw, str):
+            raw = [k for k in raw.replace("+", " ").split() if k]
+        if not raw:
+            key = str(kw.get("key") or "").strip()
+            if not key:
+                return ToolResult.failure("Для hold нужны keys (список) или key.")
+            raw = [key]
+        keys = [str(k).lower() for k in raw]
+        try:
+            duration = float(kw.get("duration") or 0)
+        except (TypeError, ValueError):
+            duration = 0.0
+        if duration <= 0:
+            return ToolResult.failure(
+                "Для hold нужен duration — сколько секунд держать клавиши (например 2)."
+            )
+        duration = max(0.05, min(duration, 30.0))
+        active = _active_window_title()
+        try:
+            for key in keys:
+                pg.keyDown(key)
+            time.sleep(duration)
+        finally:
+            # Отпускаем всегда: иначе клавиша «залипнет» и машина поедет
+            # сама, даже когда Немуся уже закончила.
+            for key in reversed(keys):
+                try:
+                    pg.keyUp(key)
+                except Exception:  # noqa: BLE001
+                    pass
+        return ToolResult.success(
+            f"Клавиши {'+'.join(keys)} удерживались {duration:g} с. "
+            f"Активное окно: «{active}»."
+        )
+
+    def _focus(self, kw: dict[str, Any]) -> ToolResult:
+        query = str(kw.get("window") or kw.get("title") or "").strip()
+        if not query:
+            return ToolResult.failure("Для focus нужен window — часть заголовка окна.")
+        if sys.platform != "win32":
+            return ToolResult.failure("Фокус окна доступен только на Windows.")
+        found = _find_window(query)
+        if found is None:
+            return ToolResult.failure(
+                f"Окно с заголовком, содержащим «{query}», не найдено. "
+                "Посмотри список: control_screen(action='windows')."
+            )
+        ok, active = _focus_window(found["hwnd"])
+        if not ok:
+            return ToolResult.failure(
+                f"Не удалось вывести окно «{found['title']}» на передний план — "
+                f"активно «{active}». Попробуй кликнуть по окну: control_screen(action='click', x, y)."
+            )
+        return ToolResult.success(
+            f"Окно «{found['title']}» активно — клавиатура идёт в него. "
+            "Держи клавиши через action='hold'."
+        )
+
+    def _windows(self) -> ToolResult:
+        if sys.platform != "win32":
+            return ToolResult.failure("Список окон доступен только на Windows.")
+        windows = _list_windows()
+        if not windows:
+            return ToolResult.failure("Не удалось получить список окон.")
+        lines = [
+            f"{'*' if w['active'] else ' '} [{w['hwnd']}] {w['title']}" for w in windows
+        ]
+        return ToolResult.success(
+            "Окна ( * — активное, клавиатура идёт в него):\n" + "\n".join(lines)
         )
 
     def _key(self, pg: Any, kw: dict[str, Any]) -> ToolResult:

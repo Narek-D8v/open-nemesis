@@ -29,6 +29,7 @@ import atexit
 import os
 import platform
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -36,6 +37,7 @@ import uuid
 from dataclasses import dataclass
 from typing import IO, Any
 
+from nemus.core import security
 from nemus.core.tools.base import RiskLevel, Tool, ToolResult
 from nemus.core.tools.sandbox import PathGuard, PathNotAllowed
 
@@ -73,11 +75,42 @@ _POSIX_RE = re.compile(
     r"find|touch|mkdir|cp|mv|rm|ln|chmod|curl|wget|tar|ps|uname|date|diff|"
     r"export|source)(?![\w-])"
 )
+#: запуск bash/sh или .sh-скрипта — тоже POSIX, даже без unix-утилит
+_POSIX_HINT_RE = re.compile(
+    r"^\s*(?:bash|sh|\.\/)|\b[\w./\\-]+\.sh\b", re.I
+)
 #: %LOCALAPPDATA% и подобное — синтаксис cmd, в bash он не работает
 _CMD_ENV_RE = re.compile(r"%[A-Za-z_][A-Za-z0-9_]*%")
 
 _SESSIONS: dict[str, _ShellSession] = {}
 _SESSIONS_LOCK = threading.Lock()
+
+
+def _tool_env() -> dict[str, str]:
+    """Окружение инструментов: utf-8 и winget по имени.
+
+    Windows держит ярлык winget в WindowsApps, а он не всегда попадает в PATH
+    процесса — из cmd/PowerShell «winget» может не находиться. Без этого
+    установка движков (Godot и т.п.) из инструментов падала бы «команда не
+    найдена», хотя установщик в системе есть.
+    """
+    env = os.environ.copy()
+    # дети-питон печатают utf-8, иначе русский вывод декодируется в мусор
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    if IS_WINDOWS:
+        local = os.environ.get("LOCALAPPDATA", "")
+        winget_dir = os.path.join(local, "Microsoft", "WindowsApps") if local else ""
+        if winget_dir and os.path.isdir(winget_dir):
+            parts = env.get("PATH", "").split(os.pathsep)
+            normalized = {os.path.normcase(p.rstrip("\\/")) for p in parts if p}
+            if os.path.normcase(winget_dir) not in normalized:
+                # в конец, а не в начало: там же лежат заглушки Store
+                # (python.exe открывает магазин) — они не должны перебивать
+                # настоящие python и venv
+                env["PATH"] = os.pathsep.join([*parts, winget_dir])
+    # Ключи и токены не уходят в дочерние процессы: команда, скрипт и её
+    # вывод не должны видеть секреты приложения.
+    return security.LAYER.env(env)
 
 
 def _decode(data: bytes) -> str:
@@ -443,11 +476,15 @@ def run_capture(
     дерево (``taskkill /T /F``), ожидание потоков ограничено — функция всегда
     возвращается, а всё напечатанное возвращается вместе с ней.
     """
-    env = os.environ.copy()
-    # дети-питон печатают utf-8, иначе русский вывод декодируется в мусор
-    env.setdefault("PYTHONIOENCODING", "utf-8")
+    env = _tool_env()
     if env_extra:
         env.update(env_extra)
+    if IS_WINDOWS and argv and not os.path.isabs(argv[0]):
+        # CreateProcess ищет программу в PATH родителя, а не в env ребёнка:
+        # без явного пути winget из WindowsApps так и не находится
+        resolved = shutil.which(argv[0], path=env.get("PATH", ""))
+        if resolved:
+            argv = [resolved, *argv[1:]]
     kwargs: dict[str, Any] = {}
     if IS_WINDOWS:
         kwargs["creationflags"] = creationflags | CREATE_NO_WINDOW
@@ -514,9 +551,7 @@ def run_bounded(
     явный ``kill``. Вывод возвращается целиком — и то, что напечатано до
     дедлайна, и то, что идёт после (через ``session``).
     """
-    env = os.environ.copy()
-    # дети-питон печатают utf-8, иначе русский вывод декодируется в мусор
-    env.setdefault("PYTHONIOENCODING", "utf-8")
+    env = _tool_env()
     # stdin всегда PIPE: наследование консоли позволяло программе зависнуть
     # на чтении, а здесь модель может ответить через action=write
     proc = subprocess.Popen(
@@ -557,37 +592,22 @@ def run_bounded(
 class RunShellTool(Tool):
     name = "run_shell"
     description = (
-        "Выполняет команду в системной оболочке и возвращает её вывод.\n"
-        "Оболочка: на Windows по умолчанию cmd, но команда в стиле POSIX "
-        "(ls, grep, tail, which, | , && с unix-утилитами) выполняется в Git Bash "
-        "автоматически — в ответе видно, в какой оболочке шло выполнение; "
-        "shell='cmd' | 'powershell' | 'bash' задаётся явно. Рабочий каталог по "
-        "умолчанию — рабочая папка ассистента: к файлам проекта обращайся по "
-        "абсолютному пути (в bash путь D:\\Nemesis пиши как /d/Nemesis).\n"
-        "Действия (action):\n"
-        "• 'run' (по умолчанию) — выполнить и вернуть вывод; держится дедлайн "
-        "`timeout` секунд, дальше команда НЕ убивается, а переходит в фоновую "
-        "сессию — id будет в ответе;\n"
-        "• 'start' — запустить в фоне и сразу вернуть id сессии и первые строки "
-        "вывода;\n"
-        "• 'read' — прочитать новый вывод сессии; так ты видишь терминал в "
-        "реальном времени и опрашиваешь его, пока идёт рендер/установка/сборка;\n"
-        "• 'write' — отправить строку в stdin живой сессии (ответить на вопрос "
-        "«(y/n)», ввести пароль, нажать Enter);\n"
-        "• 'kill' — остановить сессию вместе со всеми дочерними процессами.\n"
-        "Долгие команды (рендер видео, npm/npx, установки, сборки, ожидание "
-        "сервера) запускай через action=start и опрашивай action=read, а не "
-        "action=run с большим таймаутом.\n"
-        "stdin по умолчанию закрыт, поэтому программа, требующая ввода, тебя не "
-        "заблокирует: она либо завершится, либо её запрос ввода будет распознан "
-        "и отмечен в выводе — тогда отвечай через action=write."
+        "Выполняет команду и возвращает вывод. Windows: по умолчанию cmd, "
+        "POSIX-команды (ls, grep, |, &&) автоматически идут в Git Bash; "
+        "shell='cmd'|'powershell'|'bash' — явно. Каталог — рабочая папка "
+        "ассистента, путь к проекту — абсолютный (D:\\Nemesis = /d/Nemesis).\n"
+        "action: 'run' (по умолчанию; после timeout уходит в фоновую сессию), "
+        "'start' (в фоне: id и первые строки), 'read' (новый вывод сессии — "
+        "рендер, установка, сборка), 'write' (строка в stdin: y/n, пароль), "
+        "'kill'. Долгие команды — start и read. stdin закрыт: отвечай через "
+        "write."
     )
     parameters = {
         "type": "object",
         "properties": {
             "command": {
                 "type": "string",
-                "description": "Команда (для action='run'/'start').",
+                "description": "Команда для 'run'/'start'.",
             },
             "action": {
                 "type": "string",
@@ -596,34 +616,28 @@ class RunShellTool(Tool):
             },
             "session": {
                 "type": "string",
-                "description": "id сессии — для action='read'/'write'/'kill'.",
+                "description": "id сессии для read/write/kill.",
             },
             "input": {
                 "type": "string",
-                "description": (
-                    "Текст для stdin: ответ на запрос ввода (для 'write') либо "
-                    "входные данные команды (для 'run')."
-                ),
+                "description": "stdin: ответ для 'write' или данные для 'run'.",
             },
             "wait": {
                 "type": "integer",
-                "description": (
-                    "Сколько секунд ждать новых данных ('start' — первый вывод, "
-                    "по умолчанию 5; 'read' — по умолчанию 10)."
-                ),
+                "description": "Ждать данных, с ('start' 5, 'read' 10).",
             },
             "shell": {
                 "type": "string",
                 "enum": ["cmd", "powershell", "bash", "sh"],
-                "description": "Какую оболочку использовать (иначе автовыбор).",
+                "description": "Оболочка (иначе автовыбор).",
             },
             "cwd": {
                 "type": "string",
-                "description": "Рабочий каталог (необязательно).",
+                "description": "Рабочий каталог.",
             },
             "timeout": {
                 "type": "integer",
-                "description": "Дедлайн 'run' в секундах (по умолчанию 60).",
+                "description": "Дедлайн 'run', с (60).",
             },
         },
         "required": [],
@@ -835,15 +849,18 @@ class RunShellTool(Tool):
             return "cmd"
         if _POSIX_RE.search(command) and _git_bash():
             return "bash"
+        # «bash scripts/init-artifact.sh» из инструкций скилла: в cmd это
+        # запускало WSL-bash и падало на путях /d/..., поэтому такой вызов
+        # должен уходить в Git Bash так же, как ls/grep.
+        if _POSIX_HINT_RE.search(command) and _git_bash():
+            return "bash"
         return "cmd"
 
     @staticmethod
     def _spawn(
         command: str, shell: str, cwd: str, want_stdin: bool
     ) -> subprocess.Popen:
-        env = os.environ.copy()
-        # Дети-питон печатают utf-8, иначе русский вывод декодируется в мусор
-        env.setdefault("PYTHONIOENCODING", "utf-8")
+        env = _tool_env()
         stdin = subprocess.PIPE if want_stdin else subprocess.DEVNULL
         kwargs: dict[str, Any] = dict(
             cwd=cwd,
