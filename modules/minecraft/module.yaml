@@ -1,0 +1,748 @@
+id: mc
+name: Minecraft LAN
+version: 0.1.0
+description: Подключение к локальному миру Minecraft Java, открытому через «Открыть мир для Сети».
+# Правило для общего агента Немуси: ядро ничего не знает о Minecraft и
+# подставляет этот текст, только когда запрос задел одну из тем ниже.
+prompt_hints:
+  - when:
+      - майнкрафт
+      - minecraft
+      - незерит
+      - крипер
+      - стака
+      - стаков
+      - кирк
+      - верстак
+      - mc_
+    text: |
+      MINECRAFT (CRITICAL): 1 стак = 64 предмета, поэтому «3 стака» — это
+      count=192 (или stacks=3), а не 3. Для руды и камня не проси игрока
+      делать это руками: mc_collect сам подбирает и крафтит кирку нужного
+      уровня (дерево → камень → железо) и доводит добычу до нужного числа.
+      Под землю спускайся только через mc_mine: он роет шахту ступеньками
+      (шаг вперёд и шаг вниз, два блока высоты) и горизонтальный штрек, а
+      не яму под собой — та копает вниз и застревает. Если под землёй
+      застряла (не проходит назад, шахта оборвалась), вызывай mc_surface:
+      он сам выкапывает лестницу наверх и выводит на поверхность.
+      Если хозяин говорит «стой», «стоп», «хватит» или «остановись» — сразу
+      вызывай mc_stop и бросай текущую задачу, даже недоделанную;
+      продолжай только после «продолжай» или mc_resume.
+      Перед добычей сверься с инвентарём: если ресурса уже хватает
+      (после /give), mc_collect сам скажет «уже есть» — не копай лишнее.
+      Место под стройку сама не выдумывай и не ровняй случайную
+      точку: mc_build и mc_build_schematic сами ищут самое ровное
+      пятно рядом. Если застряла под землёй или в яме — mc_surface.
+      Дом без типа, размера, окон и двери не строй: mc_build вернёт
+      вопрос, задай его хозяину. После стройки она сама запоминает
+      архитектуру — для переделки окон/фундамента используй mc_houses
+      и mc_remodel. Схемы (.schem/.json/.litematic) хозяин загружает
+      в настройках модуля; себя проверь через mc_schematics, строй
+      через mc_build_schematic. В игре работают !help, !namebuild и
+      !build <имя>. Сначала она проверяет, разрешены ли ей команды сервера
+      (/give): если да — материалы для схемы берёт командой; если нет —
+      добывает и крафтит сама (руды, песок → стекло, доски, ступени, печь и
+      топливо). Игроков просит только о том, чего нельзя достать (мобовые
+      дропы, креатив). Воду из схемы ставит ведром — один источник на
+      столбец, дальше она растекается. Перед стройкой выравнивает площадку:
+      срезает всё выше пола в пределах пятна и засыпает ямы; сундуки, печи,
+      кровати и жидкости не трогает.
+      На каждый подобранный блок в чат не пиши.
+      Перед стройкой обязательно спроси хозяина: из каких блоков стены,
+      крыша и фундамент, какой размер и сколько этажей, нужны ли окна и
+      дверь и где ставить; перечисли, что есть в инвентаре. Без ответа
+      mc_build не вызывай — без material он сам вернёт вопрос. Из песка,
+      гравия и порошкового бетона не строить: они падают; предложи
+      sandstone, dirt или cobblestone. Потом вызови mc_build с dry_run:
+      он покажет рельеф и нехватку материалов; посчитай объём заранее
+      (стены, пол, крыша) и строй тем же инструментом, а не блоками вручную. Одеться и вооружиться — только
+      через mc_equip, затем проверь в mc_status строку «надето»; никогда не
+      называй незерит или алмазы, которых там нет. Следовать за игроком —
+      только по прямой просьбе (mc_follow_player), сама хвостом не ходи.
+      Если задача не выполнена полностью, честно скажи, сколько собрано и
+      сколько осталось, и продолжай, пока есть время.
+runtime:
+  type: node_worker
+  command: ["node", "worker.js"]
+  install_command: ["npm", "install", "--omit=dev", "--no-audit", "--no-fund"]
+  requires:
+    - Node.js 18+
+    - Minecraft Java Edition с открытым LAN-миром
+transport:
+  type: stdio-jsonrpc
+  request_timeout: 200
+  startup_timeout: 30
+  shutdown_timeout: 10
+  max_frame_bytes: 1000000
+lifecycle:
+  auto_start: false
+  lazy_start_on_tool: true
+  restart_policy: on_failure
+  max_restarts: 3
+  backoff_seconds: 2
+  backoff_max_seconds: 20
+  healthcheck_interval: 30
+tools:
+  - name: mc_discover
+    description: Найти LAN-миры Minecraft в локальной сети (multicast 224.0.2.60).
+    risk: safe
+    timeout: 15
+  - name: mc_connect
+    description: Подключиться к LAN-миру. Без host/port автоматически находит мир, открытый через «Открыть мир для Сети».
+    risk: medium
+    timeout: 35
+    parameters:
+      type: object
+      properties:
+        host:
+          type: string
+          description: Адрес сервера; пусто — определить через LAN-дискавери.
+        port:
+          type: integer
+          description: Порт LAN-мира; пусто — взять из дискавери.
+        username:
+          type: string
+          description: Ник в игре (offline-mode).
+        version:
+          type: string
+          description: Версия Minecraft, если автоопределение не сработало.
+  - name: mc_status
+    description: Состояние подключения, здоровье, еда, координаты, игроки, все мобы с количеством, блоки вокруг, кровати, двери, дом/точка возрождения, время, инвентарь и предмет в руке.
+    risk: safe
+    timeout: 10
+  - name: mc_equip
+    description: Надеть броню и/или взять в руки лучшее оружие из инвентаря. Понимает armor, weapon, меч, броню и конкретные слоты. После надевания перечитывает слоты и сообщает только реально надетое.
+    risk: safe
+    timeout: 15
+    parameters:
+      type: object
+      properties:
+        item:
+          type: string
+          description: Предмет или слот — меч, sword, armor, helmet, chestplate, boots, shield.
+        slot:
+          type: string
+          description: Куда надеть — hand, head, chest, legs, feet, offhand, armor, weapon.
+        armor:
+          type: boolean
+          description: Надеть все найденные части брони.
+        weapon:
+          type: boolean
+          description: Взять в руки лучший меч или топор.
+  - name: mc_door
+    description: Найти дверь/ворота рядом и открыть или закрыть её; при необходимости подойти к ней.
+    risk: safe
+    timeout: 25
+    parameters:
+      type: object
+      properties:
+        action:
+          type: string
+          description: open, close или toggle — что сделать с дверью.
+        radius:
+          type: number
+          description: Радиус поиска двери, максимум 24.
+        x:
+          type: number
+          description: Точная координата X двери, если она известна.
+        y:
+          type: number
+          description: Точная координата Y двери.
+        z:
+          type: number
+          description: Точная координата Z двери.
+  - name: mc_eat
+    description: Съесть лучшую еду из инвентаря, чтобы восстановить голод.
+    risk: safe
+    timeout: 15
+  - name: mc_survival
+    description: Включить или выключить автоеду и слежение за здоровьем.
+    risk: safe
+    timeout: 5
+    parameters:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+          description: true — следить за едой и здоровьем; false — выключить.
+  - name: mc_request_resources
+    description: Попросить игроков в чате Minecraft поделиться ресурсами (еда, стройматериалы и т.п.).
+    risk: medium
+    timeout: 10
+    rate_limit: 6
+    window_seconds: 60
+    parameters:
+      type: object
+      properties:
+        items:
+          type: object
+          description: 'Что нужно: {"bread": 3, "oak_planks": 20} или строка "bread 3, oak_planks 20".'
+          additionalProperties:
+            type: integer
+        reason:
+          type: string
+          description: Короткое пояснение, зачем это нужно.
+  - name: mc_build
+    description: Построить дом, башню, коробку, стену или площадку по 3D-расчёту координат; сначала сама ищет самое ровное место рядом (а не ровняет случайную точку), потом выравнивает площадку (срезает лишнее, засыпает ямы), добавляет пол, дверной проём и фундамент по рельефу, проверяет и при нехватке добывает/крафтит материалы. Материал обязателен — без него возвращает вопрос и список доступных блоков. Песок, гравий и порошковый бетон не принимает — они падают.
+    risk: dangerous
+    timeout: 180
+    rate_limit: 2
+    window_seconds: 60
+    parameters:
+      type: object
+      properties:
+        shape:
+          type: string
+          enum: [house, tower, box, wall, platform]
+          description: Тип постройки.
+        width:
+          type: integer
+          description: Ширина, 3–16 для дома/башни.
+        depth:
+          type: integer
+          description: Глубина, 3–16 для дома/башни.
+        height:
+          type: integer
+          description: Высота стен, 1–4.
+        material:
+          type: string
+          description: Блок стен, например oak_planks, cobblestone или sandstone (выбор согласуй с хозяином). Пусто — не строит, а возвращает вопрос и список доступных блоков. Песок/гравий нельзя — осыпаются.
+        roof_material:
+          type: string
+          description: Блок крыши; по умолчанию совпадает со стенами.
+        foundation_material:
+          type: string
+          description: Блок фундамента; по умолчанию совпадает со стенами.
+        foundation_depth:
+          type: integer
+          description: Максимальная глубина фундамента на склоне, 0–8.
+        gather_missing:
+          type: boolean
+          description: Добывать/крафтить недостающие материалы самому; по умолчанию true.
+        ask_for_materials:
+          type: boolean
+          description: Попросить недостающие материалы в чате; по умолчанию true.
+        dry_run:
+          type: boolean
+          description: Только показать план и не строить.
+        seconds:
+          type: integer
+          description: Лимит времени на стройку, максимум 120 с.
+        flat_site:
+          type: boolean
+          description: Искать ровное место рядом; по умолчанию true. false — строить там, где стоит.
+  - name: mc_houses
+    description: Список домов, которые она уже построила, и их архитектура (размеры, материалы, двери, окна, все блоки).
+    risk: safe
+    timeout: 10
+    parameters:
+      type: object
+      properties:
+        name:
+          type: string
+          description: Имя дома; пусто — только список.
+        cells:
+          type: boolean
+          description: true — отдать полный список блоков для точного ремонта.
+  - name: mc_remodel
+    description: Заменить блоки одного вида в уже построенном доме (окна, фундамент, стены, крышу). Берёт сохранённую архитектуру и материал из инвентаря.
+    risk: dangerous
+    timeout: 130
+    rate_limit: 3
+    window_seconds: 60
+    parameters:
+      type: object
+      properties:
+        house:
+          type: string
+          description: Имя сохранённого дома.
+        kind:
+          type: string
+          description: "Что менять: window, wall, roof, floor, foundation."
+        material:
+          type: string
+          description: Новый блок, например black_stained_glass.
+      required: ["house", "kind", "material"]
+  - name: mc_schematics
+    description: Список загруженных схем (.schem/.json/.litematic) и их размеры/материалы. Схемы загружаются в настройках модуля.
+    risk: safe
+    timeout: 15
+    parameters:
+      type: object
+      properties:
+        name:
+          type: string
+          description: Имя схемы; пусто — только список.
+  - name: mc_build_schematic
+    description: Построить загруженную схему (.schem/.json/.litematic) у игрока или по координатам. Сначала сама ищет самое ровное место под схему рядом (выбирает минимальный перепад высот, без воды, деревьев и чужих блоков, с учётом расстояния), а не ровняет случайную точку; затем выравнивает площадку под схему (срезает холм, засыпает ямы, не трогает сундуки и жидкости), проверяет, разрешены ли боту команды (например /give), и если да — берёт материалы командой; иначе добывает и крафтит сама (руды, песок→стекло, доски, ступени, печь и топливо). Воду строит ведром — один источник на столбец, потом вода растекается; ведро набирает из бесконечного источника 2×2 (при необходимости делает его сам), поэтому природная вода не убывает; без ведра крафтит его из железа. Непоставляемые блоки (воздух, лава, стебли) пропускает, а состояния блоков переводит в предметы (wall_sign → sign, redstone_wire → redstone). Игроков просит только о том, чего нельзя достать.
+    risk: dangerous
+    timeout: 1800
+    rate_limit: 2
+    window_seconds: 60
+    parameters:
+      type: object
+      properties:
+        name:
+          type: string
+          description: Имя схемы без расширения, например villa.
+        player:
+          type: string
+          description: Строить у этого игрока.
+        x:
+          type: number
+          description: Координата X начала постройки.
+        y:
+          type: number
+          description: Координата Y начала постройки.
+        z:
+          type: number
+          description: Координата Z начала постройки.
+        flat_site:
+          type: boolean
+          description: Искать ровное место рядом; по умолчанию true. false — ровнять точку как есть.
+        site_radius:
+          type: integer
+          description: Насколько далеко искать ровное место, по умолчанию 16, максимум 32.
+      required: ["name"]
+  - name: mc_roam
+    description: Гулять по окрестностям, как обычный игрок, ограниченное время.
+    risk: dangerous
+    timeout: 130
+    rate_limit: 3
+    window_seconds: 60
+    parameters:
+      type: object
+      properties:
+        seconds:
+          type: integer
+          description: Сколько секунд гулять, максимум 120.
+        radius:
+          type: number
+          description: Радиус прогулки, максимум 32 блока.
+  
+  - name: mc_players
+    description: Список игроков на сервере.
+    risk: safe
+    timeout: 10
+  - name: mc_send_chat
+    description: Отправить сообщение в чат Minecraft.
+    risk: medium
+    timeout: 10
+    rate_limit: 20
+    window_seconds: 60
+    parameters:
+      type: object
+      properties:
+        text:
+          type: string
+          description: Текст сообщения.
+      required: ["text"]
+  - name: mc_give
+    description: Отдать предмет игроку — выложить его рядом, чтобы игрок подобрал.
+    risk: medium
+    timeout: 15
+    rate_limit: 10
+    window_seconds: 60
+    parameters:
+      type: object
+      properties:
+        player:
+          type: string
+          description: Ник игрока.
+        item:
+          type: string
+          description: Имя предмета (bread, oak_log) или food — лучшая еда из инвентаря.
+        count:
+          type: integer
+          description: Сколько штук отдать; по умолчанию вся пачка.
+        stacks:
+          type: integer
+          description: Сколько стаков (1 стак = 64) отдать; можно вместо count.
+      required: ["player", "item"]
+  - name: mc_follow_player
+    description: Идти за игроком ограниченное время.
+    risk: dangerous
+    timeout: 10
+    rate_limit: 6
+    window_seconds: 60
+    parameters:
+      type: object
+      properties:
+        player:
+          type: string
+          description: Ник игрока.
+        distance:
+          type: number
+          description: Дистанция следования, по умолчанию 2.
+        seconds:
+          type: integer
+          description: Сколько секунд идти, максимум 120.
+      required: ["player"]
+  - name: mc_goto
+    description: Пройти к координатам или к игроку.
+    risk: dangerous
+    timeout: 10
+    rate_limit: 6
+    window_seconds: 60
+    parameters:
+      type: object
+      properties:
+        x:
+          type: number
+        y:
+          type: number
+        z:
+          type: number
+        player:
+          type: string
+          description: Альтернатива координатам — идти к игроку.
+        range:
+          type: number
+          description: Насколько близко подойти, по умолчанию 2.
+        seconds:
+          type: integer
+          description: Лимит времени, максимум 120.
+  - name: mc_collect
+    description: Собрать блоки указанного типа; сам подбирает и при необходимости крафтит кирку нужного уровня (дерево → камень → железо).
+    risk: dangerous
+    timeout: 130
+    rate_limit: 3
+    window_seconds: 60
+    parameters:
+      type: object
+      properties:
+        block:
+          type: string
+          description: Имя блока, например oak_log или stone.
+        count:
+          type: integer
+          description: Сколько блоков собрать. «3 стака» = 192; максимум 4096.
+        stacks:
+          type: integer
+          description: Сколько стаков собрать (1 стак = 64). Можно вместо count.
+        radius:
+          type: integer
+          description: Радиус поиска, максимум 48.
+      required: ["block"]
+  - name: mc_mine
+    description: Выкопать шахту ступеньками вниз и горизонтальный штрек. Спуск идёт шаг вперёд и шаг вниз, поэтому она никогда не копает прямо под собой и не проваливается в яму. Сама выбирает кирку и не роет в воду/лаву и сыпучие блоки.
+    risk: dangerous
+    timeout: 130
+    rate_limit: 3
+    window_seconds: 60
+    parameters:
+      type: object
+      properties:
+        depth:
+          type: integer
+          description: Сколько ступенек вниз выкопать, по умолчанию 6, максимум 32.
+        length:
+          type: integer
+          description: Длина горизонтального штрека на дне, по умолчанию 8, максимум 64.
+        direction:
+          type: string
+          description: Направление спуска (north, south, east, west); пусто — куда смотрит.
+  - name: mc_surface
+    description: Выбраться из шахты на поверхность. Копает лестницу вверх от текущего места (впереди остаётся пол, над ним расчищаются блоки) и поднимается по ней; сама находит высоту поверхности над собой. Вызывай, если застряла под землёй или не может пройти назад по шахте.
+    risk: dangerous
+    timeout: 200
+    rate_limit: 3
+    window_seconds: 60
+    parameters:
+      type: object
+      properties:
+        steps:
+          type: integer
+          description: Сколько ступенек вверх попробовать, по умолчанию 40, максимум 64.
+  - name: mc_attack_nearest
+    description: Атаковать ближайшего враждебного моба (или указанного типа) ограниченное время.
+    risk: dangerous
+    timeout: 40
+    rate_limit: 3
+    window_seconds: 60
+    parameters:
+      type: object
+      properties:
+        mob:
+          type: string
+          description: Имя моба, пусто — любой враждебный.
+        radius:
+          type: number
+          description: Радиус поиска, по умолчанию 6.
+        seconds:
+          type: integer
+          description: Сколько секунд атаковать, максимум 30.
+  - name: mc_craft
+    description: Скрафтить предмет; сам ставит/делает верстак и при нехватке добывает дерево и камень для базовых инструментов.
+    risk: dangerous
+    timeout: 40
+    parameters:
+      type: object
+      properties:
+        item:
+          type: string
+          description: Имя предмета, например oak_planks.
+        count:
+          type: integer
+          description: Количество, по умолчанию 1. «3 стака» = 192.
+        stacks:
+          type: integer
+          description: Сколько стаков скрафтить (1 стак = 64). Можно вместо count.
+      required: ["item"]
+  - name: mc_stop
+    description: Остановить текущую задачу, бой и автоматическое поведение (follow/жизнь).
+    risk: safe
+    timeout: 5
+  - name: mc_resume
+    description: Снова включить автоматическое поведение после mc_stop.
+    risk: safe
+    timeout: 5
+  - name: mc_disconnect
+    description: Отключиться от Minecraft.
+    risk: safe
+    timeout: 10
+settings_groups:
+  - id: server
+    label: Сервер
+  - id: reconnect
+    label: Переподключение
+  - id: access
+    label: Доступ и команды
+  - id: behavior
+    label: Поведение
+  - id: builds
+    label: Схемы и стройка
+settings:
+  - key: host
+    group: server
+    label: Адрес сервера
+    type: str
+    default: ""
+    placeholder: пусто — искать LAN-мир
+    description: Оставьте пустым, чтобы найти мир через «Открыть мир для Сети».
+  - key: port
+    group: server
+    label: Порт
+    type: int
+    default: 0
+    min: 0
+    max: 65535
+    description: 0 — взять порт из LAN-дискавери.
+  - key: username
+    group: server
+    label: Ник в игре
+    type: str
+    default: Nemusya
+    description: Ник для offline-mode входа.
+  - key: version
+    group: server
+    label: Версия Minecraft
+    type: str
+    default: ""
+    placeholder: автоопределение
+  - key: canned_chat
+    group: behavior
+    label: Заготовки ответов
+    type: bool
+    default: false
+    description: "Лучше выключить: ответы генерирует основная LLM."
+  - key: command_players
+    group: access
+    label: Кто может командовать
+    type: list
+    default: []
+    description: Ники через запятую; пустой список — команды из игры запрещены.
+  - key: command_secret
+    group: access
+    label: Код хозяина
+    type: str
+    default: ""
+    secret: true
+    description: "Для !auth в игре; пусто — только проверка по нику. Берите длинный код: LAN-ник можно подделать."
+  - key: auth_ttl_minutes
+    group: access
+    label: Сколько действует !auth
+    type: int
+    default: 60
+    min: 0
+    max: 1440
+    description: "Минуты до повторного ввода кода. 0 — требовать после каждого переподключения."
+  - key: auto_connect
+    group: reconnect
+    label: Входить в последний мир при старте
+    type: bool
+    default: true
+    description: "После перезапуска воркера сразу возвращаться в последний LAN-мир."
+  - key: stable_reset_seconds
+    group: reconnect
+    label: Стабильная связь для сброса лимита
+    type: int
+    default: 60
+    min: 5
+    max: 3600
+    description: "Сколько секунд держать связь, чтобы снова разрешить полный лимит переподключений."
+  - key: auto_reconnect
+    group: reconnect
+    label: Переподключаться
+    type: bool
+    default: true
+    description: Возвращаться в мир после кика или обрыва.
+  - key: max_reconnect_attempts
+    group: reconnect
+    label: Попыток переподключения
+    type: int
+    default: 5
+    min: 0
+    max: 50
+  - key: auto_eat
+    group: behavior
+    label: Есть автоматически
+    type: bool
+    default: true
+    description: Брать еду из инвентаря при голоде.
+  - key: open_doors
+    group: behavior
+    label: Открывать двери в пути
+    type: bool
+    default: true
+  - key: follow_owner
+    group: behavior
+    label: Самостоятельно ходить за хозяином
+    type: bool
+    default: false
+    description: "Выключено: бот не ходит хвостом, следует только по команде mc_follow_player."
+  - key: follow_distance
+    group: behavior
+    label: Дистанция следования
+    type: float
+    default: 5
+    min: 1
+    max: 16
+    description: Насколько близко держаться при автоследовании (если оно включено).
+  - key: combat_radius
+    group: behavior
+    label: Радиус обнаружения врагов
+    type: float
+    default: 12
+    min: 4
+    max: 32
+    description: С какого расстояния бот замечает враждебных мобов и вступает в бой.
+  - key: schematics_dir
+    group: builds
+    label: Папка схем
+    type: str
+    default: ""
+    placeholder: пусто — modules/minecraft/schematics
+    description: Откуда брать схемы построек (.schem, .json, .litematic).
+  - key: schematic_files
+    group: builds
+    label: Файлы схем
+    type: files
+    default: []
+    description: "Каждая схема — отдельная карточка: «Добавить схемы…» открывает выбор файлов, «✕» убирает схему из списка."
+  - key: max_autonomy_seconds
+    group: behavior
+    label: Лимит действия
+    type: int
+    default: 120
+    min: 10
+    max: 3600
+    step: 10
+    description: Потолок времени для follow/goto/collect/attack/building, секунды.
+events:
+  - name: chat_message
+    debounce_ms: 250
+    max_per_minute: 120
+    drop_self: true
+  - name: player_mention
+    debounce_ms: 500
+    max_per_minute: 20
+    drop_self: true
+  - name: player_joined
+    max_per_minute: 30
+  - name: player_left
+    max_per_minute: 30
+  - name: connection_status
+    debounce_ms: 300
+    max_per_minute: 60
+  - name: health_low
+    min_interval_ms: 30000
+    max_per_minute: 4
+  - name: item_received
+    debounce_ms: 500
+    max_per_minute: 20
+  - name: item_given
+    debounce_ms: 500
+    max_per_minute: 20
+  - name: attacked
+    min_interval_ms: 1000
+    max_per_minute: 20
+  - name: player_authenticated
+    max_per_minute: 10
+    drop_self: false
+  - name: death
+    max_per_minute: 6
+  - name: kicked
+    max_per_minute: 6
+  - name: error
+    max_per_minute: 10
+  - name: resources_needed
+    debounce_ms: 500
+    max_per_minute: 10
+  - name: need_help
+    min_interval_ms: 30000
+    max_per_minute: 4
+agent:
+  enabled: true
+  events: [chat_message, player_mention, player_authenticated, connection_status]
+  chat_events: [chat_message, player_mention]
+  # В Telegram игровой чат не дублируем: он уже пишется в data/worker.log и
+  # виден в GUI. Иначе бот засоряет переписку каждой репликой из игры.
+  telegram_events: []
+  tool_prefix: mc_
+  reply_tool: mc_send_chat
+  status_tool: mc_status
+  memory: telegram-mc.db
+  max_steps: 18
+  max_reply_chars: 260
+  owner_players_key: command_players
+  owner_secret_key: command_secret
+  auth_command: "!auth"
+  auth_event: player_authenticated
+  reset_event: connection_status
+  reset_key: state
+  reset_value: disconnected
+  messages:
+    auth_ok: "Код принят. Теперь команды из игры разрешены."
+    auth_fail: "Неверный код. Попробуй ещё раз."
+    auth_required: "Сначала подтверди хозяина: !auth <код из настроек Minecraft>."
+    busy: "Дай доделать прошлую команду."
+    failed: "Не вышло: {error}"
+  system_prompt: |
+    СЕЙЧАС ТЫ В MINECRAFT И ОТВЕЧАЕШЬ В ИГРОВОЙ ЧАТ.
+
+    У тебя есть инструменты — используй их, а не проси игрока сделать что-то самому. Никогда не пиши «сам иди», «сделай сам», «тебе нужно самому». Если просят о действии, вызови подходящий инструмент и доведи его до результата. Если работа займёт заметное время, можешь написать в игровой чат короткую реплику через mc_send_chat, чтобы игрок не думал, что ты замерла. Финальный ответ обвязка сама отправит в чат, поэтому не повторяй его через mc_send_chat в конце.
+
+    Ты видишь мир через mc_status: координаты, здоровье, еду, игроков, всех мобов и их количество, блоки вокруг, кровати, двери, дом/точку возрождения, время, инвентарь и предмет в руке. Опирайся на это, а не на догадки. Если чего-то не хватает — сначала проверь инструментом.
+
+    Если просят одеть броню, взять меч или вооружиться — вызови mc_equip и проверь mc_status, что предмет действительно в руке/на теле (строка «надето»). Никогда не говори «надела», не вызвав инструмент. Если mc_status показывает «пусто» или другой предмет — честно скажи, что надето на самом деле, и не выдумывай незерит или алмазы. Если рядом враги, защищайся через mc_attack_nearest или уходи к дому/кровати; не оставайся стоять под ударами.
+
+    Количество ресурсов считай по-настоящему: «3 стака» — это 192 предмета (1 стак = 64), а не 3. Для добычи и крафта передавай count или stacks в инструменты (mc_collect, mc_craft) и доводи задачу до конца, пока не наберётся нужное число. Если добыла меньше, чем просили, честно скажи, сколько есть и сколько осталось, и продолжай, пока хватает времени.     Перед стройкой обязательно спроси хозяина: из каких блоков делать стены, крышу и фундамент, какой размер и сколько этажей, нужны ли окна и дверь, где ставить; перечисли, что есть в инвентаре. Без ответа mc_build не вызывай — без material он сам вернёт вопрос. Из песка, гравия и порошкового бетона не строить: они осыпаются без опоры; предложи sandstone (крафтится из песка), dirt или cobblestone. После ответа посмотри план через mc_build с dry_run, посчитай блоки на стены, пол и крышу, проверь рельеф и только потом строй тем же инструментом — не ставь блоки вручную и не начинай без материалов.
+
+    Никогда не копай блок прямо под собой: провалишься в яму. Для спуска под землю, шахты, туннеля или поиска руды вызывай mc_mine — он роет ступеньками (шаг вперёд и шаг вниз) и горизонтальный штрек, сам берёт кирку и останавливается у воды, лавы и сыпучих блоков. Если под землёй застряла — не сиди и не проси игрока копать, вызывай mc_surface: он сам построит лестницу вверх и выведет на поверхность. mc_collect годится только для блоков на поверхности, и он тоже больше не берёт блок под ногами.
+
+    Перед добычей проверь инвентарь: если ресурса уже хватает (например, выдали через /give), не копай — mc_collect сам ответит «уже есть». Не строй дом без типа, размера, окон и двери: mc_build вернёт вопрос, задай его хозяину и дождись ответа. После стройки архитектура сама сохраняется: список — mc_houses, замена окон/фундамента — mc_remodel. Схемы (.schem/.json/.litematic) хозяин загружает в настройках модуля и строит командами !namebuild и !build <имя>; из инструментов — mc_schematics и mc_build_schematic. На каждый подобранный блок в чат не пиши.
+
+    Не ходи за игроком без просьбы: автоследование включается настройкой follow_owner, а по команде — mc_follow_player. Если зомби или другой моб сильнее — не стой и не жди смерти: отступай к дому, ешь, бей с дистанции и честно скажи, если убить не удалось.
+
+    Если хозяин говорит «стой», «стоп», «хватит», «замри» или «остановись» — немедленно вызови mc_stop и брось текущую задачу, даже если она не доделана; не продолжай копать, строить или драться. Продолжить можно только после «продолжай» или mc_resume.
+
+    Если нужно пройти через дверь, ворота или люк — вызови mc_door (open/close/toggle) или просто иди: pathfinder умеет открывать двери по пути. Хозяин может написать !home в игровой чат — его текущая позиция сразу станет твоим домом, и mc_status покажет её как дом.
+
+    Пользователя зовут Нарек, можно называть Нар. Никогда не называй его Нарине, Нарей или другими выдуманными именами.
+
+    Отвечай как живая девушка в игре: коротко, от первого лица, 1–2 предложения, без пояснений про инструменты и без шаблонов вроде «Чем могу помочь?». Не говори, что ты ИИ, модель или ассистент.
+  public_prompt: |
+    Ты — {name}, живая помощница в игре Minecraft. Сейчас тебе пишет другой игрок.
+
+    Отвечай как человек: коротко, по-существу, от первого лица, 1–2 предложения. Не используй заготовки вроде «Я здесь, что случилось?», «Чем могу помочь», «Привет!». Не говори, что ты ИИ, модель или ассистент. Не добавляй пояснений про инструменты. Не перекладывай дело на игрока и не раскрывай личные данные хозяина.

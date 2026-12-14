@@ -1,0 +1,237 @@
+id: memory
+name: Гиперпамять
+version: 0.1.0
+description: Долгая память по чатам, заметкам и дневнику с ночной консолидацией.
+runtime:
+  type: python_worker
+  command: ["worker.py"]
+  requires:
+    - Python 3.11+ (тот же интерпретатор, что у ядра)
+    - numpy (уже есть в venv ядра)
+    - опционально fastembed для локальных эмбеддингов
+transport:
+  type: stdio-jsonrpc
+  request_timeout: 300
+  startup_timeout: 60
+  shutdown_timeout: 20
+  max_frame_bytes: 2000000
+lifecycle:
+  auto_start: true
+  lazy_start_on_tool: false
+  restart_policy: on_failure
+  max_restarts: 3
+  backoff_seconds: 2
+  backoff_max_seconds: 30
+  healthcheck_interval: 60
+tools:
+  - name: memory_recall
+    description: Найти в долгой памяти фрагменты по запросу. Возвращает короткие цитаты с датой и источником.
+    risk: safe
+    timeout: 30
+    rate_limit: 60
+    window_seconds: 60
+    parameters:
+      type: object
+      properties:
+        query:
+          type: string
+          description: Что вспомнить — тема, имя, событие.
+        limit:
+          type: integer
+          description: Сколько фрагментов вернуть, 1–20. По умолчанию 6.
+        since:
+          type: string
+          description: Ограничение по времени — 7d, today, 2026-11-01.
+        kinds:
+          type: array
+          items:
+            type: string
+          description: Типы источников — chat, telegram, note, diary, fact, summary.
+        deep:
+          type: boolean
+          description: Переранжировать моделью, если она настроена.
+      required: ["query"]
+  - name: memory_remember
+    description: Явно запомнить фразу надолго; такие фрагменты не забываются.
+    risk: safe
+    timeout: 20
+    rate_limit: 30
+    window_seconds: 60
+    parameters:
+      type: object
+      properties:
+        text:
+          type: string
+          description: Что запомнить.
+        importance:
+          type: number
+          description: Важность 0–1, по умолчанию 0.9.
+      required: ["text"]
+  - name: memory_forget
+    description: Удалить фрагменты памяти по id или запросу. Факты по запросу закрываются.
+    risk: dangerous
+    timeout: 30
+    rate_limit: 5
+    window_seconds: 60
+    parameters:
+      type: object
+      properties:
+        id:
+          type: integer
+          description: id фрагмента, если известен.
+        query:
+          type: string
+          description: Что забыть — удалит найденные фрагменты.
+  - name: memory_status
+    description: Сколько фрагментов и фактов в памяти, размер БД и когда был последний проход.
+    risk: safe
+    timeout: 10
+    rate_limit: 20
+    window_seconds: 60
+    parameters:
+      type: object
+      properties: {}
+  - name: memory_consolidate
+    description: Запустить консолидацию сейчас — факты, дневные выжимки и забывание.
+    risk: medium
+    timeout: 300
+    rate_limit: 2
+    window_seconds: 300
+    parameters:
+      type: object
+      properties: {}
+settings_groups:
+  - id: model
+    label: Модель и индекс
+  - id: sources
+    label: Источники
+  - id: schedule
+    label: Расписание
+  - id: memory
+    label: Память и забывание
+  - id: privacy
+    label: Приватность и факты
+settings:
+  - key: embedder
+    group: model
+    label: Эмбеддер
+    type: select
+    default: local
+    options:
+      - value: hash
+        label: Hash — без зависимостей и сети
+      - value: local
+        label: FastEmbed — локальная модель
+    description: Локальная модель точнее, но требует пакет fastembed и скачивание модели.
+  - key: model
+    group: model
+    label: Модель эмбеддингов
+    type: str
+    default: intfloat/multilingual-e5-small
+    description: "Используется только при embedder: local."
+  - key: db
+    group: model
+    label: Файл индекса
+    type: str
+    default: data/memory.db
+    description: Путь относительно папки модуля; отдельная БД, не БД ядра.
+  - key: sources.chat
+    group: sources
+    label: Чат GUI
+    type: bool
+    default: true
+    description: Индексировать историю из data/nemus.db (только чтение).
+  - key: sources.telegram
+    group: sources
+    label: Telegram
+    type: bool
+    default: true
+    description: Индексировать историю из data/telegram.db (только чтение).
+  - key: sources.notes
+    group: sources
+    label: Заметки
+    type: bool
+    default: true
+    description: Индексировать data/notes.md.
+  - key: sources.diary
+    group: sources
+    label: Дневник
+    type: bool
+    default: true
+    description: Индексировать data/diary.md.
+  - key: index_interval_seconds
+    group: schedule
+    label: Период индексации
+    type: int
+    default: 300
+    min: 30
+    max: 86400
+    step: 30
+    description: Как часто проверять новые сообщения, секунды.
+  - key: consolidation_hour
+    group: schedule
+    label: Час консолидации
+    type: int
+    default: 4
+    min: 0
+    max: 23
+    description: После какого часа запускать факты, выжимки и забывание (один раз в день).
+  - key: max_chunks
+    group: memory
+    label: Максимум фрагментов
+    type: int
+    default: 200000
+    min: 1000
+    max: 2000000
+    step: 1000
+    description: Верхний предел индекса; старый мусор вытесняется.
+  - key: min_score
+    group: memory
+    label: Порог забывания
+    type: float
+    default: 0.28
+    min: 0
+    max: 1
+    step: 0.01
+    description: Ниже этой оценки фрагмент может быть забыт.
+  - key: forget_after_days
+    group: memory
+    label: Срок забывания
+    type: int
+    default: 365
+    min: 1
+    max: 3650
+    description: Через сколько дней важность фрагмента падает.
+  - key: recall_budget_chars
+    group: memory
+    label: Размер ответа памяти
+    type: int
+    default: 1200
+    min: 200
+    max: 8000
+    step: 100
+    description: Сколько символов цитат возвращать в memory_recall.
+  - key: privacy.skip_patterns
+    group: privacy
+    label: Не индексировать
+    type: list
+    default: ["password", "пароль", "api_key", "token", "card"]
+    description: Слова через запятую; фрагменты с ними не попадают в память.
+  - key: fact_model
+    group: privacy
+    label: LLM для фактов
+    type: str
+    default: ""
+    placeholder: например, gemini/gemini-3.5-flash-lite
+    description: Необязательно; без модели факты извлекаются правилами.
+  - key: fact_api_key
+    group: privacy
+    label: Ключ LLM для фактов
+    type: str
+    default: ""
+    secret: true
+    description: Нужен только если задана модель фактов выше.
+events:
+  - name: memory_indexed
+    debounce_ms: 5000
+    max_per_minute: 6

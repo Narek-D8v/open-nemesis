@@ -1,0 +1,6 @@
+{"blocks":[
+ {"x":0,"y":0,"z":0,"block":"dirt"},
+ {"x":1,"y":0,"z":0,"block":"dirt"},
+ {"x":0,"y":0,"z":1,"block":"dirt"},
+ {"x":1,"y":0,"z":1,"block":"dirt"}
+]}
