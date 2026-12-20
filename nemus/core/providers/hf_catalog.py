@@ -156,12 +156,14 @@ def search_hf_models(
     *,
     endpoint: str = "https://huggingface.co",
     limit: int = 25,
+    sort: str = "downloads",
 ) -> list[HFModel]:
     """Ищет публичные GGUF-репозитории по строке."""
+    allowed = {"downloads", "likes", "lastModified", "createdAt"}
     params = {
         "search": (query or "").strip(),
         "filter": "gguf",
-        "sort": "downloads",
+        "sort": sort if sort in allowed else "downloads",
         "direction": "-1",
         "limit": str(max(1, min(100, limit))),
         # full=true отдаёт siblings: так мы отсеиваем репозитории, где нет

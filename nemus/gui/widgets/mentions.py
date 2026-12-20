@@ -15,7 +15,7 @@ from PySide6.QtCore import QObject, Qt
 from PySide6.QtGui import QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import QCompleter, QLineEdit
 
-from nemus.gui.theme import ACCENT_PRIMARY, BG_ELEVATED, BORDER, TEXT
+from nemus.gui.theme import ACCENT_PRIMARY, BG_ELEVATED, BORDER, ON_ACCENT, TEXT
 
 #: служебные каталоги, которые не показываем в подсказке
 _SKIP_DIRS = {
@@ -44,19 +44,22 @@ QAbstractItemView {{
     background: {BG_ELEVATED};
     color: {TEXT};
     border: 1px solid {BORDER};
-    border-radius: 8px;
-    padding: 4px;
+    border-radius: 10px;
+    padding: 5px;
     outline: 0;
     selection-background-color: {ACCENT_PRIMARY};
 }}
 QAbstractItemView::item {{
-    padding: 6px 10px;
-    border-radius: 6px;
+    padding: 7px 10px;
+    border-radius: 7px;
     color: {TEXT};
+}}
+QAbstractItemView::item:hover {{
+    background: {BG_ELEVATED};
 }}
 QAbstractItemView::item:selected {{
     background: {ACCENT_PRIMARY};
-    color: #0a0d14;
+    color: {ON_ACCENT};
 }}
 """
 

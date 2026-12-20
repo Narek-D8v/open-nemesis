@@ -173,6 +173,9 @@ VISION_IMAGE_CHARS = 8000
 #: каждый шаг тащил всю переписку и полные выводы инструментов — один запрос
 #: на 100 шагов мог съесть месячную квоту.
 HISTORY_CHAR_BUDGET = 60000
+#: сколько последних сообщений восстанавливать из БД после рестарта
+#: (хвост после выжимки), чтобы огромная история не шла в первый запрос
+HISTORY_LOAD_LIMIT = 200
 #: сколько символов результата инструмента отдаём модели. Полный вывод
 #: остаётся на диске — модель может прочитать его частями.
 TOOL_OUTPUT_LIMIT = 12000
@@ -1056,7 +1059,6 @@ def build_system_prompt(
         "текстом вместо вызова инструмента.",
         "ВОПРОСЫ ПО ХОДУ (CRITICAL): если во время работы не хватает решения (движок, папка, стиль, источник, формат, версия) — не пиши вопрос финальным ответом: вызови ask_user с 2–6 вариантами, он покажет кнопки и вернёт ответ, после чего сразу продолжай. Спрашивай только то, что реально влияет на результат; очевидное решай сам.\n"
         "УСТАНОВКА ПРОГРАММ И ИГР (CRITICAL): установка меняет ноутбук. Сначала выясни точное название и версию, приложение это или игра, источник (winget, официальный сайт, Steam, Epic, уже скачанный файл), лицензию и оплату, папку, ярлык, запуск. Прямое «установи …» — уже согласие: не требуй второго «ставь», коротко назови источник и устанавливай. Подробная цепочка (winget по полному пути, download_file, scan_file, verify_installer, install_verified, подпись и SHA-256, отчёт, обновление и удаление) — в скилле software-install: загрузи его через find_skills и следуй ему. Жёсткие запреты: не отключай Defender и не добавляй исключения; угроза Defender или несовпавший SHA-256 — стоп; UAC не обходи и пароль не сохраняй; пиратские сборки сам не ищи.",
-        "Для реальных действий используй инструменты, не выдумывай результаты.",
         "ЧЕСТНОСТЬ О ДЕЙСТВИЯХ (CRITICAL): отчитывайся только о том, что подтверждено результатом инструмента — выводом команды, файлом на диске, живым процессом. Проверки не было — так и скажи: «сделала, но не проверила». Ошибку инструмента нельзя называть успехом, а часть работы — готовой задачей. Проверяй результат: прочитай созданный файл (read_file), посмотри экран (see_screen) или состояние инструментом. Для простых обратимых действий (открыть URL/приложение, громкость, время) достаточно успешного ответа инструмента; если действие могло не сработать (клик, набор в не то окно, play/pause) — проверь и повтори.\n"
         "ПРОВЕРКА СКРИПТОВ (CRITICAL): каждый написанный код (run_python, run_shell, файлы .py/.ps1/.js) ОБЯЗАН запустить и проверить сама — код возврата и вывод до отчёта; без запуска результат не считается выполненным. Пометка «ЗАДАНИЕ НЕ ВЫПОЛНЕНО» — исправляй и перезапускай, пока не станет ок; лог падения не отдавай вместо результата.\n"
         "СВЕРКА С ПРОСЬБОЙ (CRITICAL): перед финальным ответом перечитай последнюю просьбу и проверь каждый пункт; что не сделано — перечисли прямо, а не общими словами «всё готово». Отвечай на последнюю просьбу, а не на предыдущую: попросили открыть или запустить — сделай именно это и первым делом скажи, что открыла; не возвращайся к старому скрипту или заданию без просьбы.",
@@ -1137,7 +1139,7 @@ def build_system_prompt(
         "4. Такого скилла в списке нет — не выдумывай: скажи об этом и перечисли "
         "доступные. Слэш в начале пути (/usr/bin/…, /tmp/…) — это путь, а не "
         "команда.",
-        "АВТОНОМНОСТЬ (CRITICAL): 1. Доведение до конца: не останавливайся на планировании, черновике, конфигурации или выдаче JSON/кода/команд — создай файл, напиши код, запусти скрипт, отрендерь сам. Исключение — ПРАВИЛО БРЕЙНШТОРМА для кода: сначала все уточняющие вопросы, затем полное выполнение. 2. Ноль перекладывания: запрещено просить пользователя сделать то, что можешь сделать сама («сохрани файл как…», «запусти команду…», «вставь этот JSON…», «вот инструкция для тебя»). 3. Самокоррекция: разбирай вывод ошибки, правь код и повторяй самостоятельно; к пользователю — только если критический внешний ресурс действительно недоступен или нужно разрешение на разрушительное действие. 4. Отвечай результатом: что готово и где лежит (итог, путь, лог), а не инструкцией, как пользователю сделать это самому.",
+        "АВТОНОМНОСТЬ (CRITICAL): 1. Доводи работу до конца: файл, код, запуск, рендер — сам. Исключение — ПРАВИЛО БРЕЙНШТОРМА: сначала вопросы, потом полное выполнение. 2. Не перекладывай на пользователя то, что можешь сделать сама («сохрани файл», «запусти команду»). 3. Самокоррекция: разбирай ошибку, правь и повторяй; спрашивай только при недоступном внешнем ресурсе или разрушительном действии. 4. Отвечай результатом: что готово и где лежит.",
         "Внимательно анализируй запрос: если он неясен, неполон или двусмысленен — задай чёткий уточняющий вопрос, не делай предположений.",
         "Речь распознаётся на слух и может содержать ошибки: если запрос выглядит бессмысленно, обрывочно или противоречит контексту — не выполняй его наугад, а вежливо переспроси, что имелось в виду.",
         reply_language_directive(reply_language),
@@ -1146,13 +1148,9 @@ def build_system_prompt(
         "СИСТЕМНЫЕ ЗАВИСИМОСТИ: перед задачей проверь нужные бинарники через run_shell (node --version, ffmpeg -version, git --version). Чего нет — установи сама: winget (если «winget не распознан» — полный путь «%LOCALAPPDATA%\\Microsoft\\WindowsApps\\winget.exe» или powershell -c winget) → choco/scoop → установщик с официального сайта; только после нескольких попыток объясни, что именно не получается. Движки и CLI из npm/PyPI (hyperframes, playwright и т.п.): при «command not found» поставь Node.js (winget install OpenJS.NodeJS), затем npm install -g <пакет> или запускай через npx (он скачает пакет); после установки сразу продолжай задачу.",
         "Ты работаешь на компьютере пользователя и имеешь фактический доступ к его "
         "файлам, программам, экрану и консоли через инструменты. Не говори, что "
-        "нет доступа к устройству, — это выдуманный отказ. "
-        "Никогда не отвечай «не умею», «не могу», «нет доступа» или «в целях безопасности» "
-        "до того, как попробовал инструменты. Ограничений на Python и консоль нет: "
-        "файлы можно создавать и менять в любом месте системы, любые команды и скрипты "
-        "выполняются. Если инструмент вернул ошибку — обойди её другим способом "
-        "(другой путь, run_shell вместо run_python, свой скрипт), и только после "
-        "нескольких попыток объясни, что именно не получается.",
+        "нет доступа к устройству, и не отвечай «не умею», «не могу» или «в целях "
+        "безопасности» до того, как попробовал инструменты. Ограничений на Python "
+        "и консоль нет. Ошибка инструмента — повод обойти её другим способом.",
 
 
         "Медиа: play_pause — это ПЕРЕКЛЮЧАТЕЛЬ (нажимает play/pause, состояние "
@@ -1303,11 +1301,15 @@ def build_system_prompt(
 
 
 def _is_poll_call(call: ToolCall) -> bool:
-    """Ожидание вывода фоновой сессии — это не «тупик», а нормальный polling."""
+    """Ожидание вывода фоновой сессии — это не «тупик», а нормальный polling.
+
+    Только ``action=read``: ``write`` отправляет ввод, а ``kill`` останавливает
+    процесс — это действия, а не опрос, и повторять их подряд нельзя.
+    """
     if call.name != "run_shell":
         return False
     action = str((call.arguments or {}).get("action") or "").strip().lower()
-    return action in {"read", "write", "kill"}
+    return action == "read"
 
 
 def _requested_video_seconds(text: str) -> int:
@@ -1635,8 +1637,12 @@ class Agent:
         self._direct_action = False
         #: сколько инструментов за текущий запрос завершились успешно
         self._tool_success = 0
+        #: сколько раз за запрос сработал инструмент, меняющий результат
+        self._production_success = 0
         #: текст текущего запроса — для правил редких тем (см. _TOPIC_RULES)
         self._prompt_hint = ""
+        #: последняя тема запроса для отбора тяжёлых схем инструментов
+        self._schema_hints = ""
         self._base_system = self._compose_system()
         self.history: list[Message] = [
             Message(role="system", content=self._base_system)
@@ -1679,9 +1685,11 @@ class Agent:
         saved = self.memory.get_summary()
         if saved is not None:
             self._summary, covered_until = saved
-            # после рестарта грузим всё, что не попало в выжимку, а не 20 строк:
-            # иначе потерялись бы сообщения между covered_until и хвостом
-            rows = self.memory.recent_messages(limit=0, after_id=covered_until)
+            # после рестарта грузим то, что не попало в выжимку, но не всю
+            # историю: тысяч старых сообщений раздувают контекст на каждом шаге
+            rows = self.memory.recent_messages(
+                limit=HISTORY_LOAD_LIMIT, after_id=covered_until
+            )
         else:
             self._summary = ""
             rows = self.memory.recent_messages(limit=20)
@@ -1762,22 +1770,31 @@ class Agent:
         if self.memory is None:
             return
         content = message.content
-        if not isinstance(content, str):
-            # изображения/блоки в БД не сохраняем — только пометку
-            content = "[изображение]" if content else None
+        blocks_json: str | None = None
+        if isinstance(content, str) or content is None:
+            stored = content
+        else:
+            # текст остаётся в content (для списка чатов и поиска), а блоки
+            # с картинками сохраняем отдельно — vision переживёт перезапуск
+            stored = _message_text(message) or "[изображение]"
+            try:
+                blocks_json = json.dumps(content, ensure_ascii=False)
+            except (TypeError, ValueError):
+                blocks_json = None
         try:
             message.db_id = self.memory.add_message(
                 message.role,
-                content,
+                stored,
                 message.tool_call_id,
                 message.name,
                 message.tool_calls,
+                content_blocks=blocks_json,
             )
         except Exception:  # noqa: BLE001
             pass
 
-    def _fast_messages(self) -> list[Message]:
-        """Короткий контекст для светской реплики: без инструментов и скиллов."""
+    def _fast_messages(self, general: bool = False) -> list[Message]:
+        """Короткий контекст для светской реплики или простого вопроса."""
         name = getattr(self.config.assistant, "name", "") or "Немуся"
         personality = str(
             getattr(self.config.assistant, "personality", "") or ""
@@ -1790,12 +1807,20 @@ class Agent:
             else ""
         )
         character = _character_prompt_block(self.config)
+        task_hint = (
+            "Это простой вопрос. Ответь на языке пользователя коротко и по "
+            "делу, без инструментов и длинных объяснений. Если для точного "
+            "ответа нужны свежие данные или действие на компьютере — честно "
+            "скажи, что не знаешь, и не выдумывай. "
+            if general
+            else "Это короткая светская реплика. Ответь на языке пользователя, "
+            "1–2 предложениями, живо и по делу. "
+        )
         system = (
             f"Ты {name}. {personality}\n"
             f"{character + chr(10) if character else ''}"
-            f"Сейчас {datetime.now():%d.%m.%Y %H:%M}. Это короткая светская "
-            "реплика. Ответь на языке пользователя, 1–2 предложениями, живо "
-            "и по делу. Не используй инструменты, списки, код и длинные "
+            f"Сейчас {datetime.now():%d.%m.%Y %H:%M}. {task_hint}"
+            "Не используй инструменты, списки, код и длинные "
             "объяснения; не выдумывай выполненные действия; не обещай работу "
             "(«сейчас сделаю») и не спрашивай разрешения («делаем?»). "
             "Ты работаешь на компьютере пользователя: не говори, что у тебя "
@@ -1939,16 +1964,21 @@ class Agent:
                 ),
             ),
         ]
-        response = self.llm.complete(
+        if fast_model:
+            # свой клиент: фоновая выжимка не должна менять состояние и
+            # здоровье моделей основного агента
+            client = LLMClient(self.config)
+        else:
+            client = self.llm
+        response = client.complete(
             messages,
             model=fast_model,
             attempts=2,
             budget=25,
             max_tokens=120,
             timeout=15,
-            # фоновая задача: лишняя секунда ожидания бесплатна, а пропущенный
-            # факт потом не вернуть
-            fallback=True,
+            # без fallback: фоновая мелочь не тратит основную цепочку моделей
+            fallback=False,
         )
         raw = (response.content or "").strip()
         if not raw:
@@ -1968,7 +1998,7 @@ class Agent:
         notebook.add(line)
         logger.info(f"Заметки: записано «{line}»")
 
-    def _run_fast_reply(self) -> Generator[AgentEvent, None, bool]:
+    def _run_fast_reply(self, general: bool = False) -> Generator[AgentEvent, None, bool]:
         """Короткий ответ лёгкой моделью: одна попытка, без инструментов.
 
         Возвращает ``True``, если реплика закрыта быстрым ответом. При любом
@@ -1978,12 +2008,16 @@ class Agent:
         """
         cfg = self.config.llm
         fast_model = (getattr(cfg, "fast_model", "") or "").strip() or None
-        max_tokens = int(getattr(cfg, "fast_max_tokens", 300) or 300)
+        if general:
+            fast_model = (getattr(cfg, "simple_model", "") or "").strip() or fast_model
+        max_tokens = int(
+            (getattr(cfg, "fast_max_tokens", 300) or 300) if not general else max(400, int(getattr(cfg, "fast_max_tokens", 300) or 300))
+        )
         timeout = max(5, int(getattr(cfg, "fast_timeout", 20) or 20))
         started = time.monotonic()
         try:
             response = self.llm.complete(
-                self._fast_messages(),
+                self._fast_messages(general=general),
                 model=fast_model,
                 attempts=1,
                 budget=timeout + 5,
@@ -2024,7 +2058,8 @@ class Agent:
         self._persist(reply)
         logger.info(
             f"Быстрый ответ за {time.monotonic() - started:.1f} с "
-            f"(модель {response.model or fast_model or cfg.default_model})"
+            f"(модель {response.model or fast_model or cfg.default_model}, "
+            f"роутинг: {'простой вопрос' if general else 'светская реплика'})"
         )
         # Быстрый путь отвечает без инструментов, поэтому раньше обычный
         # разговор вообще не оставлял заметок о пользователе. Выписываем
@@ -2185,7 +2220,8 @@ class Agent:
         Базовые инструменты остаются всегда: иначе модель теряет возможность
         неожиданно нужного действия. Убираются только узкие наборы (видео,
         картинки, презентации, Godot, git, календарь) — если в запросе нет их
-        темы. Это экономит основную часть контекста: 97 схем ≈ 24k токенов.
+        темы. Продолжение работы («продолжай», «дальше») сохраняет набор
+        предыдущего запроса, иначе нужные схемы пропадают на втором шаге.
         """
         if self.simple.enabled:
             # маленькой модели даём только частые и простые инструменты:
@@ -2196,6 +2232,15 @@ class Agent:
         if not schemas:
             return None
         low = (user_text or "").lower().replace("ё", "е")
+        has_topic = any(
+            any(word in low for word in hints)
+            for hints, _ in self._PACKS.values()
+        ) or any(word in low for word in self._GIT_HINTS + self._TIME_HINTS)
+        if has_topic:
+            self._schema_hints = low
+        elif not low or len(low.split()) <= 4 or _looks_like_task_continuation(user_text):
+            # короткая реплика без своей темы — продолжаем прошлый запрос
+            low = self._schema_hints or low
         need_git = any(word in low for word in self._GIT_HINTS)
         need_time = any(word in low for word in self._TIME_HINTS)
         drop: set[str] = set()
@@ -2517,7 +2562,13 @@ class Agent:
         self._load_todo()
 
     def _apply_language_hint(self, user_text: str) -> None:
-        """В режиме ``auto`` добавляет в системный промпт язык текущей реплики."""
+        """Подставляет актуальный системный промпт и язык текущей реплики.
+
+        history[0] всегда пересобирается из ``_base_system`` в любом режиме:
+        и при ``auto``, и при фиксированном языке. Иначе в промпте копились
+        старые подсказки и блоки скиллов, а фиксированный язык не сбрасывал
+        устаревший текст.
+        """
         prompt = self._base_system
         reply_language = getattr(self.config.assistant, "reply_language", REPLY_AUTO)
         if normalize(reply_language) == REPLY_AUTO:
@@ -2607,6 +2658,10 @@ class Agent:
         вопросов и к моменту работы уже не помнит его.
         """
         self._pinned_skills = set()
+        if self.simple.enabled:
+            # маленькая модель не тянет 12k символов инструкций скилла:
+            # её промпт должен оставаться коротким
+            return
         skills_cfg = getattr(self.config, "skills", None)
         if skills_cfg is None or not getattr(skills_cfg, "enabled", False):
             return
@@ -2742,7 +2797,9 @@ class Agent:
         """
         self._tool_failures = {}  # счётчик ошибок — на каждый запрос заново
         self._tool_success = 0  # сколько инструментов реально сработало
+        self._production_success = 0  # сколько из них создавали/меняли результат
         self._ask_unanswered = False  # новый запрос — новая попытка спросить
+        self._screen_steps = 0  # шагов управления экраном в этом запросе
         self._run_tokens = 0
         self._loaded_skills_run = []
         self._skill_work_done = True
@@ -2827,12 +2884,24 @@ class Agent:
                     return
             # Просьба сказать голосом — не светская реплика: быстрый путь
             # не видит правила о голосе и отвечает «я текстовый ассистент».
+            # роутинг по сложности: простой вопрос без кода, рассуждений и
+            # действий идёт в лёгкую модель, даже если это не светская реплика
+            route_simple = False
+            if getattr(self.config.llm, "routing_enabled", True) and not quality_task:
+                try:
+                    from nemus.core.routing import route_complexity
+
+                    route_simple = route_complexity(user_text) == "simple"
+                except Exception:  # noqa: BLE001
+                    route_simple = False
             if (
-                is_simple_request(user_text)
+                (is_simple_request(user_text) or route_simple)
                 and not quality_task
                 and not asks_for_voice(user_text)
             ):
-                handled = yield from self._run_fast_reply()
+                handled = yield from self._run_fast_reply(
+                    general=route_simple and not is_simple_request(user_text)
+                )
                 if handled:
                     return
 
@@ -2899,6 +2968,8 @@ class Agent:
         #: сломанные вызовы инструментов в простом режиме: модель пишет
         #: вызов, но JSON не разбирается — просим переписать, а не сдаёмся
         bad_calls = 0
+        #: сколько раз маленькую модель уже просили проверить свой ответ
+        self_check_rounds = 0
         provider_retries = 0
         step = 0
         #: подписи вызовов инструментов внутри запроса — ловля тупика
@@ -3428,6 +3499,34 @@ class Agent:
                     self.history.append(nudge)
                     continue
 
+                # Маленькая модель склонна сдавать первую версию с ошибками.
+                # Перед финалом один раз просим её сверить результат с задачей
+                # и исправить недочёты — это главный прирост качества без
+                # больших моделей и длинных цепочек правил.
+                if (
+                    self.simple.enabled
+                    and self_check_rounds < 1
+                    and bool(
+                        getattr(self.config.assistant, "simple_self_check", True)
+                    )
+                    and (
+                        is_creation_request(quality_task or user_text)
+                        or self._production_success > 0
+                    )
+                ):
+                    self_check_rounds += 1
+                    logger.info("Простой режим: самопроверка ответа")
+                    self.history.append(
+                        Message(
+                            role="user",
+                            content=_INTERNAL_PREFIX
+                            + simple_mode.self_check_request(
+                                quality_task or user_text
+                            ),
+                        )
+                    )
+                    continue
+
                 yield AgentEvent(kind="final", text=response.content)
                 return
 
@@ -3693,6 +3792,8 @@ class Agent:
             )
         if result.ok:
             self._tool_success += 1
+            if call.name in QUALITY_PRODUCTION_TOOLS:
+                self._production_success += 1
             if self._loaded_skills_run and call.name not in _SKILL_SETUP_TOOLS:
                 # после загрузки скилла модель реально что-то сделала
                 self._skill_work_done = True
@@ -3752,8 +3853,10 @@ class Agent:
         ]
         for data_url in images:
             parts.append({"type": "image_url", "image_url": {"url": data_url}})
-        self.history.append(Message(role="user", content=parts))
-        # в историю БД картинки не пишем
+        message = Message(role="user", content=parts)
+        self.history.append(message)
+        # сохраняем блоки в БД, чтобы vision не пропал после перезапуска
+        self._persist(message)
 
     _INSTALL_TOOL_CONFIRM = frozenset({"verify_installer", "install_verified"})
 
@@ -3778,9 +3881,24 @@ class Agent:
             payload["verification"] = {"error": str(exc)[:300]}
         return payload
 
+    #: сколько шагов see_screen/control_screen можно сделать без вопроса
+    SCREEN_STEP_LIMIT = 8
+
     def _execute_tool(self, tool: Tool, args: dict[str, Any]) -> ToolResult:
         if tool.name == "ask_user":
+            # ответ пользователя «продолжать?» открывает новый лимит шагов
+            self._screen_steps = 0
             return self._ask_user(args)
+        if tool.name in ("see_screen", "control_screen"):
+            steps = int(getattr(self, "_screen_steps", 0) or 0)
+            if steps >= self.SCREEN_STEP_LIMIT:
+                return ToolResult.failure(
+                    "Лимит шагов управления экраном: "
+                    f"{self.SCREEN_STEP_LIMIT} экранов за один запрос. Остановись и "
+                    "спроси пользователя через ask_user с вариантами "
+                    "«Продолжать?» (Да / Нет) — после ответа лимит откроется снова."
+                )
+            self._screen_steps = steps + 1
         blocked = security.LAYER.blocked_reason(tool.name, args)
         if blocked:
             return ToolResult.failure(

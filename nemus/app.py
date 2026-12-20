@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import sys
+import os
 import threading
 import time
 from typing import Any
@@ -15,10 +16,13 @@ from nemus import __version__
 from nemus.config import get_config
 from nemus.core.agent import build_system_prompt
 from nemus.core.config_watch import WATCH_SECONDS, config_stamp, reload_if_changed
+from nemus.core import security
 from nemus.core.factory import GUI_AGENT_SUFFIX, Core, build_core
+from nemus.core.scenarios import ScenarioActions
 from nemus.core.state import AssistState
 from nemus.core.tools.base import Tool
 from nemus.gui import i18n, theme
+from nemus.gui.avatar import AvatarManager
 from nemus.gui.dialogs import ConfirmDialog
 from nemus.gui.main_window import MainWindow
 from nemus.gui.tray import Tray
@@ -90,6 +94,12 @@ class ModuleBridge(QObject):
     """Мост событий модулей: фоновая шина → главный поток Qt."""
 
     event = Signal(str, object)
+
+
+class ScenarioBridge(QObject):
+    """Мост уведомлений от сценариев-команд (фон → главный поток Qt)."""
+
+    notified = Signal(str)
 
 
 def _quiet_hours(start: str, end: str) -> bool:
@@ -187,6 +197,7 @@ class NemusApp:
         i18n.set_language(self.config.gui.language)
         self._ui_language = i18n.current_language()
         # палитра применяется до создания виджетов: цвета берутся при сборке
+        theme.set_acrylic_transparency(self.config.gui.acrylic_transparency)
         theme.apply_theme(self.config.gui.theme)
         self.qapp = QApplication(argv if argv is not None else sys.argv)
         self.qapp.setApplicationName(self.config.assistant.name)
@@ -208,9 +219,14 @@ class NemusApp:
         self.window.listen_toggled.connect(self._handle_listen_toggle)
         self.window.settings_saved.connect(self._on_settings_saved)
         self.window.restart_requested.connect(self._restart_app)
+        self.window.quit_requested.connect(self._quit)
         self.window.speak_request.connect(self._handle_speak_request)
         self.window.stop_speech.connect(self._handle_stop_speech)
         self.window.text_entered.connect(self._on_realtime_text)
+
+        # --- персонаж (аватар) поверх окон
+        self.avatar = AvatarManager(self.window)
+        self.window.state_changed.connect(self.avatar.set_state)
         self._tts_guard = 0
         self._tts_guard_lock = threading.Lock()
 
@@ -222,6 +238,11 @@ class NemusApp:
 
         # --- голос ---
         self.voice = None
+        #: запуск wake-слушателя идёт в фоне: создание модели Vosk на главном
+        #: потоке подвешивало окно на несколько секунд после старта
+        self._voice_lock = threading.Lock()
+        self._wake_starting = False
+        self._wake_generation = 0
         self._session_from_wake = False
         self._wake_skills = build_skills(self.config.voice.wake_word)
         self.bridge = VoiceBridge(self.window)
@@ -232,6 +253,12 @@ class NemusApp:
             lambda a: self.window.orb.set_amplitude(a)
         )
         self._setup_tts()
+
+        # --- сценарии-команды (визуальный редактор «Команды»)
+        self._scenario_confirm_lock = threading.Lock()
+        self.scenario_bridge = ScenarioBridge(self.window)
+        self.scenario_bridge.notified.connect(self._on_scenario_notified)
+        self._setup_scenarios()
 
         # --- проактивный автопилот ---
         self.autopilot: Any = None
@@ -362,6 +389,65 @@ class NemusApp:
         except Exception:  # noqa: BLE001
             logger.exception("Эмоции GUI: не удалось запустить менеджер")
             self.emotions = None
+
+    # ------------------------------------------------------------- сценарии
+    def _setup_scenarios(self) -> None:
+        """Подключает действия сценариев к окну, голосу и инструментам."""
+        engine = getattr(self.core, "scenarios", None)
+        if engine is None:
+            return
+        engine.actions = ScenarioActions(
+            notify=self.scenario_bridge.notified.emit,
+            speak=self.window.speak_request.emit,
+            run_tool=self._run_scenario_tool,
+        )
+
+    def _on_scenario_notified(self, text: str) -> None:
+        if text.strip():
+            self.window.chat.add_system(f"▶ {text}")
+
+    def _start_scenarios(self) -> None:
+        engine = getattr(self.core, "scenarios", None)
+        if engine is not None and engine.enabled:
+            engine.start()
+
+    def _scenario_confirm(self, name: str, args: dict[str, Any]) -> bool:
+        """Спрашивает человека в главном потоке (из фонового потока сценария)."""
+        if not self._scenario_confirm_lock.acquire(timeout=1):
+            return False
+        try:
+            event = threading.Event()
+            holder: dict[str, Any] = {"ok": False, "event": event}
+            self.window._scenario_confirm = holder
+            self.window.tool_confirm_requested.emit(name, dict(args))
+            event.wait(timeout=120)
+            self.window._scenario_confirm = None
+            return bool(holder.get("ok"))
+        finally:
+            self._scenario_confirm_lock.release()
+
+    def _run_scenario_tool(self, name: str, args: dict[str, Any]) -> str:
+        """Действие «Инструмент» из сценария: CommandGuard → права → запуск."""
+        from nemus.core.permissions import Decision
+
+        tool = self.core.registry.get(name)
+        if tool is None:
+            raise ValueError(f"Инструмент '{name}' не найден.")
+        blocked = security.LAYER.blocked_reason(name, args)
+        if blocked:
+            raise PermissionError(f"запрещено политикой безопасности: {blocked}")
+        decision = self.core.permissions.check(tool, args)
+        if decision == Decision.DENY:
+            raise PermissionError(f"инструмент '{name}' запрещён политикой.")
+        if decision == Decision.ASK:
+            if not self._scenario_confirm(name, args):
+                raise PermissionError(f"пользователь отклонил вызов '{name}'.")
+            security.LAYER.approve(name, args)
+        result = self.core.registry.execute(name, args)
+        content = str(getattr(result, "content", "") or "")
+        if not getattr(result, "ok", True):
+            raise RuntimeError(content or f"{name} завершился с ошибкой")
+        return content
 
     def _stop_emotions(self) -> None:
         if self.emotions is None:
@@ -587,6 +673,9 @@ class NemusApp:
         skill = match_skill(text, self._wake_skills)
         if skill is not None and self._run_wake_skill(skill, text):
             return
+        # фраза из команды-сценария выполняется сразу, без запроса к модели
+        if self.window.run_scenario_text(text):
+            return
         self.window.submit_text(text)
 
     def _run_wake_skill(self, skill: WakeSkill, text: str) -> bool:
@@ -800,6 +889,19 @@ class NemusApp:
             except Exception:  # noqa: BLE001
                 pass
         self._stop_emotions()
+        avatar = getattr(self, "avatar", None)
+        if avatar is not None:
+            try:
+                # окно аватара остаётся жить отдельным процессом
+                avatar.stop(detach=True)
+            except Exception:  # noqa: BLE001
+                pass
+        engine = getattr(self.core, "scenarios", None) if self.core is not None else None
+        if engine is not None:
+            try:
+                engine.stop()
+            except Exception:  # noqa: BLE001
+                pass
         if self.telegram is not None:
             try:
                 self.telegram.stop()
@@ -829,12 +931,7 @@ class NemusApp:
             except Exception:  # noqa: BLE001
                 pass
             self.realtime = None
-        if self.voice is not None:
-            try:
-                self.voice.stop()
-            except Exception:  # noqa: BLE001
-                pass
-            self.voice = None
+        self._stop_wake_only()
 
     # ------------------------------------------------------------- handlers
     def _handle_listen_toggle(self, active: bool) -> None:
@@ -846,32 +943,65 @@ class NemusApp:
             self._start_wake_only()
 
     def _start_wake_only(self) -> None:
-        """Держит микрофон в режиме слежения только за wake-word'ом."""
+        """Держит микрофон в режиме слежения только за wake-word'ом.
+
+        Создание VoiceManager и модели Vosk занимает секунды, поэтому идёт в
+        фоновом потоке: окно и чат остаются отзывчивыми сразу после старта.
+        """
         if self.realtime is not None:
             return
         if not self._should_run_wake_only():
             return
-        if self.voice is not None:
-            return
+        with self._voice_lock:
+            if self.voice is not None or self._wake_starting:
+                return
+            self._wake_starting = True
+            self._wake_generation += 1
+            generation = self._wake_generation
+        threading.Thread(
+            target=self._start_wake_only_bg,
+            args=(generation,),
+            daemon=True,
+            name="wake-start",
+        ).start()
+
+    def _start_wake_only_bg(self, generation: int) -> None:
+        """Фоновый запуск wake-слушателя; результат применяется под замком."""
+        manager: Any = None
         try:
             from nemus.voice.manager import VoiceManager
+
+            manager = VoiceManager(
+                config=self.config,
+                on_text=self.bridge.text_ready.emit,
+                on_state=self.bridge.state_changed.emit,
+                on_amplitude=self.bridge.amplitude_changed.emit,
+                on_wake=self.bridge.wake_detected.emit,
+                wake_only=True,
+                busy=self._voice_busy,
+            )
+            if not manager.start():
+                manager = None
         except Exception as exc:  # noqa: BLE001
             logger.error(f"Голос недоступен: {exc}")
-            return
-
-        on_wake = self.bridge.wake_detected.emit
-        self.voice = VoiceManager(
-            config=self.config,
-            on_text=self.bridge.text_ready.emit,
-            on_state=self.bridge.state_changed.emit,
-            on_amplitude=self.bridge.amplitude_changed.emit,
-            on_wake=on_wake,
-            wake_only=True,
-            busy=self._voice_busy,
-        )
-        if not self.voice.start():
-            self.voice = None
-            return
+            manager = None
+        with self._voice_lock:
+            current = generation == self._wake_generation
+            if current:
+                self._wake_starting = False
+            keep = (
+                manager is not None
+                and current
+                and not getattr(self, "_shutdown_done", False)
+            )
+            if keep and self.voice is None:
+                self.voice = manager
+                return
+        if manager is not None:
+            try:
+                manager.stop()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Остановка wake-слушателя: {exc}")
 
     def _should_run_wake_only(self) -> bool:
         """Нужен ли фоновый wake-only слушатель (микрофон слушает только wake word)."""
@@ -879,16 +1009,39 @@ class NemusApp:
         return bool(ww.enabled and ww.engine not in ("off", ""))
 
     def _stop_wake_only(self) -> None:
-        if self.voice is not None:
+        with self._voice_lock:
+            self._wake_generation += 1
+            self._wake_starting = False
+            voice, self.voice = self.voice, None
+        if voice is not None:
             try:
-                self.voice.stop()
+                voice.stop()
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"Остановка wake-слушателя: {exc}")
-            self.voice = None
+
+    def _mic_owner(self) -> str:
+        return f"gui-{os.getpid()}"
+
+    def _claim_mic(self) -> None:
+        try:
+            from nemus.voice import mic_guard
+
+            mic_guard.claim_manual(self._mic_owner())
+        except Exception:  # noqa: BLE001
+            logger.debug("Не удалось отметить ручной микрофон", exc_info=True)
+
+    def _release_mic(self) -> None:
+        try:
+            from nemus.voice import mic_guard
+
+            mic_guard.release_manual(self._mic_owner())
+        except Exception:  # noqa: BLE001
+            logger.debug("Не удалось снять отметку микрофона", exc_info=True)
 
     def _start_voice(self) -> bool:
         if self.voice is not None:
             self._stop_wake_only()
+        self._claim_mic()
         try:
             from nemus.voice.manager import VoiceManager
         except Exception as exc:  # noqa: BLE001
@@ -912,6 +1065,7 @@ class NemusApp:
         )
         if not self.voice.start():
             self.voice = None
+            self._release_mic()
             self.window.chat.add_error(i18n.tr("app.listen_failed"))
             self.window.set_state(AssistState.IDLE)
             self.window.listen_btn.setChecked(False)
@@ -927,6 +1081,7 @@ class NemusApp:
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"Остановка голосового ввода: {exc}")
             self.voice = None
+        self._release_mic()
         if self.tts is not None:
             self.tts.stop()
         self.window.set_state(AssistState.IDLE)
@@ -989,6 +1144,7 @@ class NemusApp:
         if self.realtime is not None:
             return
         self._stop_voice()
+        self._claim_mic()
         if self.config.voice.realtime.provider == "local":
             self._start_local_live()
             return
@@ -1020,6 +1176,7 @@ class NemusApp:
             return
         if not started:
             self.realtime = None
+            self._release_mic()
             self.window.set_realtime(False)
             self.window.set_state(AssistState.IDLE)
             self._maybe_rearm_after_fail()
@@ -1028,6 +1185,7 @@ class NemusApp:
         """Запускает локальный аналог Realtime (офлайн-диалог)."""
         if self.realtime is not None:
             return
+        self._claim_mic()
         from nemus.voice.local_live import LocalLiveSession
 
         try:
@@ -1072,6 +1230,7 @@ class NemusApp:
             return
         if not started:
             self.realtime = None
+            self._release_mic()
             self.window.set_realtime(False)
             self.window.set_state(AssistState.IDLE)
             self.window.chat.add_error(i18n.tr("app.local_failed"))
@@ -1089,6 +1248,7 @@ class NemusApp:
         if self.realtime is not None:
             self.realtime.stop()
             self.realtime = None
+        self._release_mic()
         self._companion_timer.stop()
         self.window.set_realtime(False)
         self.window.set_state(AssistState.IDLE)
@@ -1230,6 +1390,7 @@ class NemusApp:
         self.window.core = self.core
         self.window.model_label.setText(self.window._model_text())
         self._apply_window_flags()
+        self.avatar.restart(self.config.avatar)
         self._restart_telegram()
         if self.realtime is not None:
             self._stop_realtime(rearm=False)
@@ -1255,7 +1416,9 @@ class NemusApp:
         threading.Thread(target=warm_up, name="llm-warmup", daemon=True).start()
         # запускаем wake-слушателя уже в event loop, чтобы не блокировать старт
         QTimer.singleShot(0, self._start_wake_only)
+        QTimer.singleShot(0, lambda: self.avatar.start(self.config.avatar))
         QTimer.singleShot(100, self._start_autopilot)
+        QTimer.singleShot(150, self._start_scenarios)
         QTimer.singleShot(200, self._start_emotions)
         # Telegram-бот стартует после окна: сеть не должна задерживать запуск
         QTimer.singleShot(300, self._start_telegram)

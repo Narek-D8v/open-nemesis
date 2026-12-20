@@ -23,7 +23,7 @@ from typing import Any, Callable
 
 from nemus.config import PROJECT_ROOT, Config
 from nemus.core.providers import Message
-from nemus.utils.logger import logger
+from nemus.utils.logger import is_polling_noise, logger
 
 #: как часто читаем лог, сек
 SCAN_SECONDS = 8.0
@@ -247,6 +247,9 @@ class HealingManager:
                 continue
             if "nemus.core.self_healing" in line:
                 continue
+            # временные сбои сети и polling Telegram — не инциденты для патча
+            if is_polling_noise(line):
+                continue
             fingerprint = error_fingerprint(line)
             stamps = [
                 float(stamp)
@@ -287,7 +290,8 @@ class HealingManager:
         )
         self._save_incident(item)
         logger.warning(f"Self-healing: инцидент {item.id} — {item.title}")
-        if self.on_incident is not None:
+        # при авторазборе уведомим один раз — когда готов диагноз, а не дважды
+        if self.on_incident is not None and not self.cfg.auto_propose:
             try:
                 self.on_incident(item)
             except Exception:  # noqa: BLE001
@@ -320,6 +324,98 @@ class HealingManager:
         if diff and self.cfg.auto_apply:
             self.apply(incident_id)
 
+    def _complete_text(self, messages: list[Message]) -> str:
+        response = self.llm.complete(messages, max_tokens=5000)
+        return (
+            getattr(response, "text", "")
+            or getattr(response, "content", "")
+            or ""
+        ).strip()
+
+    @staticmethod
+    def _parse_patch_json(text: str) -> tuple[str, str] | None:
+        """Достаёт diagnosis и patch из ответа модели; None, если JSON не найден."""
+        if text.startswith("```"):
+            text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.S)
+        match = re.search(r"\{.*\}", text, re.S)
+        if not match:
+            return None
+        try:
+            # strict=False: модели часто вставляют в строку JSON настоящие переносы строк
+            data = json.loads(match.group(0), strict=False)
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        return (
+            str(data.get("diagnosis") or "").strip(),
+            str(data.get("patch") or "").strip(),
+        )
+
+    @staticmethod
+    def _normalize_patch(diff: str) -> str:
+        """Чинит типичные огрехи LLM в unified diff перед проверкой.
+
+        Убирает обёртку ```, добавляет префиксы a/ и b/ к путям и
+        пересчитывает количество строк в заголовках ханков @@ ... @@.
+        """
+        text = (diff or "").strip()
+        if not text:
+            return ""
+        if text.startswith("```"):
+            text = re.sub(r"^```(?:diff|patch)?\s*\n?|\n?```$", "", text, flags=re.S)
+        lines = text.splitlines()
+        out: list[str] = []
+        index = 0
+        while index < len(lines):
+            line = lines[index]
+            if line.startswith(("--- ", "+++ ")):
+                prefix = "a/" if line.startswith("--- ") else "b/"
+                raw = line[4:].split("\t")[0].strip()
+                if not raw:
+                    out.append(line)
+                elif raw == "/dev/null" or raw.startswith(("a/", "b/")):
+                    out.append(line[:4] + raw)
+                else:
+                    out.append(line[:4] + prefix + raw)
+                index += 1
+                continue
+            match = re.match(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$", line)
+            if match is None:
+                out.append(line)
+                index += 1
+                continue
+            start_old, start_new, tail = match.group(1), match.group(2), match.group(3)
+            body: list[str] = []
+            cursor = index + 1
+            while cursor < len(lines):
+                nxt = lines[cursor]
+                if nxt.startswith(("@@ ", "diff --git ")):
+                    break
+                if (
+                    nxt.startswith("--- ")
+                    and cursor + 1 < len(lines)
+                    and lines[cursor + 1].startswith("+++ ")
+                ):
+                    break
+                if nxt and nxt[0] not in " +-\\":
+                    nxt = " " + nxt
+                body.append(nxt)
+                cursor += 1
+            old_count = new_count = 0
+            for body_line in body:
+                if body_line.startswith(" "):
+                    old_count += 1
+                    new_count += 1
+                elif body_line.startswith("-"):
+                    old_count += 1
+                elif body_line.startswith("+"):
+                    new_count += 1
+            out.append(f"@@ -{start_old},{old_count} +{start_new},{new_count} @@{tail}")
+            out.extend(body)
+            index = cursor
+        return "\n".join(out).strip() + "\n"
+
     def _propose_patch(self, item: HealingIncident) -> tuple[str, str, str]:
         files = self._traceback_files(item.error, item.context)
         sources: list[str] = []
@@ -335,35 +431,56 @@ class HealingManager:
             "Предложи минимальный безопасный патч. Верни строго JSON без "
             "markdown-обёртки: {\"diagnosis\": \"...\", \"patch\": \"unified diff\"}. "
             "Патч только для файлов проекта; никаких секретов, удаления данных "
-            "и команд. Если исправление неочевидно, верни пустой patch.\n\n"
+            "и команд. В заголовке ханка @@ -начало,кол-во +начало,кол-во @@ "
+            "количество строк должно точно совпадать с телом ханка, пути с a/ и b/. "
+            "Если исправление неочевидно, верни пустой patch.\n\n"
             f"ОШИБКА:\n{item.error}\n\nКОНТЕКСТ:\n{item.context}\n\n"
             + "\n\n".join(sources)
         )
+        messages = [
+            Message(role="system", content="Отвечай только валидным JSON."),
+            Message(role="user", content=prompt),
+        ]
         try:
-            response = self.llm.complete(
-                [
-                    Message(role="system", content="Отвечай только валидным JSON."),
-                    Message(role="user", content=prompt),
-                ],
-                max_tokens=5000,
-            )
-            text = (
-                getattr(response, "text", "")
-                or getattr(response, "content", "")
-                or ""
-            ).strip()
-            if text.startswith("```"):
-                text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.S)
-            match = re.search(r"\{.*\}", text, re.S)
-            if not match:
+            text = self._complete_text(messages)
+            parsed = self._parse_patch_json(text)
+            if parsed is None:
                 return "Модель не вернула диагноз.", "", "ответ модели не JSON"
-            data = json.loads(match.group(0))
-            diagnosis = str(data.get("diagnosis") or "").strip()
-            diff = str(data.get("patch") or "").strip()
+            diagnosis, diff = parsed
+            diff = self._normalize_patch(diff)
             if not diff:
                 return diagnosis or "Патч не предложен.", "", ""
             error = self.validate_patch(diff)
-            return diagnosis or "Патч готов.", diff if not error else "", error
+            if error:
+                # одна повторная попытка с текстом ошибки проверки
+                retry_messages = messages + [
+                    Message(role="assistant", content=text[:8000]),
+                    Message(
+                        role="user",
+                        content=(
+                            "Патч не прошёл проверку: "
+                            + error
+                            + ". Верни исправленный JSON с тем же диагнозом и "
+                            "рабочим unified diff: заголовки ханков "
+                            "@@ -начало,кол-во +начало,кол-во @@ с точными "
+                            "количествами строк, пути a/ и b/."
+                        ),
+                    ),
+                ]
+                retry_text = self._complete_text(retry_messages)
+                retry_parsed = self._parse_patch_json(retry_text)
+                if retry_parsed is not None:
+                    retry_diagnosis, retry_diff = retry_parsed
+                    retry_diff = self._normalize_patch(retry_diff)
+                    if retry_diagnosis:
+                        diagnosis = retry_diagnosis
+                    if retry_diff:
+                        diff = retry_diff
+                        error = self.validate_patch(diff)
+            if not diagnosis:
+                diagnosis = "Патч готов." if not error else "Патч не прошёл проверку."
+            # отклонённый diff не выбрасываем: /heal show покажет причину, /heal apply — точную ошибку
+            return diagnosis, diff, error
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"Self-healing: не удалось предложить патч: {exc}")
             return "Не удалось сгенерировать патч.", "", str(exc)

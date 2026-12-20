@@ -1,0 +1,703 @@
+    * { margin: 0; padding: 0; outline: 0; }
+
+    QWidget {
+        background: $WIDGET_BG;
+        color: $TEXT;
+        font-family: $families;
+        font-size: $FONT_BASE;
+    }
+
+    QLabel { background: transparent; color: $TEXT; }
+
+    /* Заголовки */
+    #HeaderLabel {
+        font-size: $FONT_4XL;
+        font-weight: 700;
+        letter-spacing: -0.2px;
+        color: $TEXT;
+        background: transparent;
+    }
+    #SubLabel {
+        font-size: $FONT_SM;
+        color: $TEXT_DIMMER;
+        background: transparent;
+        letter-spacing: 0.3px;
+    }
+    #SectionLabel {
+        font-size: $FONT_XS;
+        font-weight: 700;
+        letter-spacing: 1.8px;
+        color: $TEXT_DIMMER;
+        background: transparent;
+    }
+    #StateLabel {
+        font-size: $FONT_MD;
+        font-weight: 600;
+        letter-spacing: 0.4px;
+        background: transparent;
+    }
+    #ModelLabel {
+        font-size: $FONT_SM;
+        color: $TEXT_DIMMER;
+        background: transparent;
+    }
+    #StatusLine {
+        font-size: $FONT_SM;
+        color: $TEXT_DIM;
+        background: transparent;
+        line-height: 1.5;
+    }
+    #AttachLabel {
+        background: $BG_ACTIVE;
+        border: 1px solid $BORDER;
+        border-radius: 9px;
+        padding: 5px $SPACE_LG;
+        color: $TEXT_DIM;
+        font-size: $FONT_SM;
+    }
+    QListWidget#PaletteList {
+        background: $BG_ELEVATED;
+        border: 1px solid $BORDER;
+        border-radius: $RADIUS_LG;
+        padding: $SPACE_XS;
+        outline: 0;
+    }
+
+    /* Карточки / панели */
+    #Sidebar {
+        background: $BG_SECONDARY;
+        border: 1px solid $BORDER;
+        border-radius: $RADIUS_4XL;
+    }
+    #Card {
+        background: $BG_SECONDARY;
+        border: 1px solid $BORDER;
+        border-radius: $RADIUS_3XL;
+    }
+    #ChatView {
+        background: $BG_SECONDARY;
+        border: 1px solid $BORDER;
+        border-radius: $RADIUS_4XL;
+        padding: $SPACE_SM $SPACE_LG;
+    }
+    #Divider {
+        background: $BORDER;
+        border: none;
+        max-height: 1px;
+        min-height: 1px;
+    }
+
+    /* Диалоги в отдельном окне: тёмный фон окна, карточка со списком
+       и отдельная панель действий — чтобы строки не сливались с кнопками */
+    #SessionsDialog {
+        background: $BG_SECONDARY;
+        border: none;
+    }
+    #SessionCard {
+        background: $BG;
+        border: 1px solid $BORDER;
+        border-radius: $RADIUS_XL;
+    }
+    QListWidget#SessionList {
+        background: transparent;
+        border: none;
+        outline: 0;
+        padding: 3px;
+    }
+    QListWidget#HFList {
+        background: $BG_ELEVATED;
+        border: 1px solid $BORDER;
+        border-radius: $RADIUS_LG;
+        padding: $SPACE_XS;
+        outline: 0;
+        font-size: $FONT_MD;
+    }
+    QListWidget#HFList::item {
+        padding: $SPACE_SM $SPACE_MD;
+        border-radius: 7px;
+    }
+    QListWidget#HFList::item:selected {
+        background: $accent_tint;
+        color: $TEXT;
+    }
+    QListWidget::item {
+        padding: 7px $SPACE_MD;
+        border-radius: $RADIUS_MD;
+        color: $TEXT_DIM;
+        background: transparent;
+    }
+    QListWidget::item:hover {
+        background: $BG_ACTIVE;
+        color: $TEXT;
+    }
+    QListWidget::item:selected {
+        background: $accent_tint;
+        color: $TEXT;
+    }
+    #SessionBar {
+        background: $BG_ACTIVE;
+        border: 1px solid $BORDER;
+        border-radius: $RADIUS_XL;
+        padding: $SPACE_XS;
+    }
+
+    /* Ввод */
+    QLineEdit, QSpinBox, QComboBox, QTextEdit {
+        background: $BG_ELEVATED;
+        color: $TEXT;
+        border: 1px solid $BORDER;
+        border-radius: $RADIUS_LG;
+        padding: 9px $SPACE_XL;
+        selection-background-color: $ACCENT_PRIMARY_DIM;
+        selection-color: #ffffff;
+        font-size: $FONT_BASE;
+    }
+    QLineEdit:hover, QSpinBox:hover, QComboBox:hover, QTextEdit:hover {
+        border-color: $BORDER_LIGHT;
+        background: $BG_HOVER;
+    }
+    QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QTextEdit:focus {
+        border: 2px solid $ACCENT_PRIMARY;
+        background: $BG_ELEVATED;
+    }
+    QLineEdit:disabled, QSpinBox:disabled, QComboBox:disabled, QTextEdit:disabled {
+        color: $TEXT_DIMMER;
+        background: $BG_SECONDARY;
+        border-color: $BORDER;
+    }
+
+    /* Пилюля ввода */
+    #InputPill {
+        background: $BG_ELEVATED;
+        border: 1px solid $BORDER;
+        border-radius: $RADIUS_5XL;
+    }
+    #InputPill[active="true"] {
+        border: 1px solid $ACCENT_PRIMARY;
+    }
+    QLineEdit#PillInput {
+        background: transparent;
+        border: none;
+        padding: $SPACE_XL $SPACE_XS $SPACE_XL $SPACE_4XL;
+        font-size: $FONT_LG;
+        color: $TEXT;
+    }
+    QPushButton[variant="send"] {
+        background: $ACCENT_PRIMARY;
+        color: $ON_ACCENT;
+        border: none;
+        border-radius: $RADIUS_4XL;
+        font-size: $FONT_XL;
+        font-weight: 800;
+        padding: 0;
+        min-height: 0;
+    }
+    QPushButton[variant="send"]:hover { background: $ACCENT_PRIMARY_HOVER; }
+    QPushButton[variant="send"]:pressed { background: $ACCENT_PRIMARY_DIM; }
+    QPushButton[variant="send"]:disabled {
+        background: $BG_ACTIVE;
+        color: $TEXT_DIMMER;
+    }
+    QPushButton[variant="send"]:focus { border: 2px solid $ON_ACCENT; }
+
+    /* QComboBox: стрелка как в Fluent, чтобы список было видно сразу */
+    QComboBox { padding-right: 32px; }
+    QComboBox::drop-down {
+        subcontrol-origin: padding;
+        subcontrol-position: center right;
+        border: none;
+        width: 28px;
+        background: transparent;
+    }
+    QComboBox::drop-down:hover {
+        background: $accent_soft;
+        border-radius: $RADIUS_MD;
+    }
+    QComboBox::down-arrow {
+        image: url($arrow_down);
+        width: 11px;
+        height: 11px;
+    }
+
+    /* QSpinBox: аккуратные стрелки вверх/вниз вместо системных */
+    QSpinBox { padding-right: 28px; }
+    QSpinBox::up-button, QSpinBox::down-button {
+        subcontrol-origin: border;
+        width: 22px;
+        border: none;
+        background: transparent;
+    }
+    QSpinBox::up-button {
+        subcontrol-position: top right;
+        margin: $SPACE_XS 5px 0 0;
+        border-top-right-radius: 8px;
+    }
+    QSpinBox::down-button {
+        subcontrol-position: bottom right;
+        margin: 0 5px $SPACE_XS 0;
+        border-bottom-right-radius: 8px;
+    }
+    QSpinBox::up-button:hover, QSpinBox::down-button:hover {
+        background: $accent_soft;
+    }
+    QSpinBox::up-arrow {
+        image: url($arrow_up);
+        width: 9px;
+        height: 9px;
+    }
+    QSpinBox::down-arrow {
+        image: url($arrow_down);
+        width: 9px;
+        height: 9px;
+    }
+    QComboBox QAbstractItemView {
+        background: $BG_ELEVATED;
+        border: 1px solid $BORDER_LIGHT;
+        border-radius: $RADIUS_LG;
+        padding: $SPACE_SM;
+        color: $TEXT;
+        outline: 0;
+    }
+    QComboBox QAbstractItemView::item {
+        padding: $SPACE_MD $SPACE_LG;
+        border-radius: $RADIUS_SM;
+        min-height: 22px;
+    }
+    QComboBox QAbstractItemView::item:selected {
+        background: $ACCENT_PRIMARY_DIM;
+        color: #ffffff;
+    }
+
+    /* Кнопки */
+    QPushButton {
+        background: $BG_ELEVATED;
+        color: $TEXT;
+        border: 1px solid $BORDER;
+        border-radius: $RADIUS_XL;
+        padding: $SPACE_LG $SPACE_3XL;
+        min-height: 20px;
+        font-size: $FONT_BASE;
+        font-weight: 500;
+    }
+    QPushButton:hover { background: $BG_HOVER; border-color: $BORDER_LIGHT; }
+    QPushButton:pressed { background: $BG_ACTIVE; border-color: $BORDER; }
+    QPushButton:focus { border: 2px solid $ACCENT_PRIMARY; }
+    QPushButton:disabled {
+        color: $TEXT_DIMMER;
+        background: $BG_SECONDARY;
+        border-color: $BORDER;
+    }
+
+    QPushButton[variant="primary"] {
+        background: $ACCENT_PRIMARY;
+        color: $ON_ACCENT;
+        border: none;
+        border-radius: $RADIUS_XL;
+        padding: $SPACE_XL $SPACE_5XL;
+        font-size: $FONT_BASE;
+        font-weight: 700;
+    }
+    QPushButton[variant="primary"]:hover { background: $ACCENT_PRIMARY_HOVER; }
+    QPushButton[variant="primary"]:pressed { background: $ACCENT_PRIMARY_DIM; }
+    QPushButton[variant="primary"]:disabled { background: $BG_ACTIVE; color: $TEXT_DIMMER; }
+    QPushButton[variant="primary"]:checked { background: $ACCENT_PRIMARY_DIM; color: #ffffff; }
+    QPushButton[variant="primary"]:focus { border: 2px solid $ON_ACCENT; }
+
+    QPushButton[variant="ghost"] {
+        background: transparent;
+        border: 1px solid $BORDER;
+        color: $TEXT_DIM;
+        font-weight: 500;
+    }
+    QPushButton[variant="ghost"]:hover {
+        border-color: $accent_border;
+        color: $ACCENT_PRIMARY;
+        background: $accent_soft;
+    }
+    QPushButton[variant="ghost"]:checked {
+        border-color: $ACCENT_PRIMARY;
+        color: $ACCENT_PRIMARY;
+        background: $accent_tint;
+    }
+    QPushButton[variant="ghost"]:focus { border: 2px solid $ACCENT_PRIMARY; }
+
+    QPushButton[variant="danger"] {
+        background: $danger_soft;
+        border: 1px solid $danger_border;
+        color: $ACCENT_DANGER;
+    }
+    QPushButton[variant="danger"]:hover { background: $danger_tint; }
+    QPushButton[variant="danger"]:focus { border: 2px solid $ACCENT_DANGER; }
+
+    /* Полоса прогресса: тонкая и скруглённая, как в Fluent */
+    QProgressBar {
+        background: $BG_ACTIVE;
+        border: none;
+        border-radius: $RADIUS_XS;
+        min-height: 8px;
+        max-height: 8px;
+        text-align: center;
+        color: $TEXT_DIM;
+        font-size: $FONT_SM;
+    }
+    QProgressBar::chunk {
+        background: $ACCENT_PRIMARY;
+        border-radius: $RADIUS_XS;
+    }
+
+    /* GroupBox */
+    QGroupBox {
+        background: $BG_SECONDARY;
+        border: 1px solid $BORDER;
+        border-radius: $RADIUS_2XL;
+        margin-top: $SPACE_4XL;
+        padding: $SPACE_4XL $SPACE_3XL $SPACE_3XL $SPACE_3XL;
+        font-weight: 600;
+    }
+    QGroupBox::title {
+        subcontrol-origin: margin;
+        subcontrol-position: top left;
+        left: 16px;
+        padding: 0 $SPACE_MD;
+        color: $TEXT_DIM;
+        font-size: $FONT_XS;
+        font-weight: 700;
+        letter-spacing: 1.6px;
+        text-transform: uppercase;
+    }
+
+    /* Вкладки: компактные пилюли в цветах темы вместо светлых системных */
+    QTabWidget::pane {
+        border: 1px solid $BORDER;
+        border-radius: $RADIUS_2XL;
+        top: -1px;
+    }
+    QTabBar::tab {
+        background: transparent;
+        color: $TEXT_DIM;
+        border: 1px solid transparent;
+        border-radius: 9px;
+        padding: $SPACE_SM 11px;
+        margin: 0 $SPACE_XS $SPACE_SM 0;
+        font-size: $FONT_MD;
+        font-weight: 600;
+    }
+    QTabBar::tab:hover { color: $TEXT; background: $BG_ELEVATED; }
+    QTabBar::tab:focus { border: 2px solid $ACCENT_PRIMARY; }
+    QTabBar::tab:selected {
+        color: $TEXT;
+        background: $BG_SECONDARY;
+        border-color: $BORDER_LIGHT;
+    }
+    QTabBar::scroller { width: 32px; }
+    QTabBar QToolButton {
+        background: $BG_ELEVATED;
+        border: 1px solid $BORDER;
+        border-radius: $RADIUS_MD;
+        color: $TEXT_DIM;
+        padding: 2px $SPACE_SM;
+    }
+    QTabBar QToolButton:hover {
+        background: $accent_soft;
+        border-color: $accent_border;
+        color: $ACCENT_PRIMARY;
+    }
+
+    /* CheckBox */
+    QCheckBox { spacing: 10px; background: transparent; color: $TEXT; font-size: $FONT_BASE; }
+    QCheckBox::indicator {
+        width: 18px;
+        height: 18px;
+        border: 1.5px solid $BORDER_LIGHT;
+        border-radius: 5px;
+        background: $BG_ELEVATED;
+    }
+    QCheckBox::indicator:checked {
+        background: $ACCENT_PRIMARY;
+        border-color: $ACCENT_PRIMARY;
+        image: url($check);
+    }
+    QCheckBox::indicator:checked:hover { background: $ACCENT_PRIMARY_HOVER; }
+    QCheckBox::indicator:disabled { background: $BG_SECONDARY; border-color: $BORDER; }
+    QCheckBox:disabled { color: $TEXT_DIMMER; }
+
+    /* Ползунок: ручка больше дорожки, иначе её срезает по высоте */
+    QSlider {
+        min-height: 24px;
+        background: transparent;
+        border: none;
+    }
+    QSlider::groove:horizontal {
+        height: 6px;
+        background: $BG_ACTIVE;
+        border-radius: 3px;
+    }
+    QSlider::sub-page:horizontal {
+        background: $ACCENT_PRIMARY_DIM;
+        border-radius: 3px;
+    }
+    QSlider::add-page:horizontal {
+        background: $BG_ELEVATED;
+        border: 1px solid $BORDER;
+        border-radius: 3px;
+    }
+    QSlider::handle:horizontal {
+        width: 18px;
+        height: 18px;
+        margin: -$SPACE_SM 0;
+        border-radius: 9px;
+        background: $TEXT;
+        border: 1px solid $BG;
+    }
+    QSlider::handle:horizontal:hover { background: $ACCENT_PRIMARY; }
+    QSlider::handle:horizontal:pressed {
+        background: $ACCENT_PRIMARY;
+        border-color: $ACCENT_PRIMARY;
+    }
+    QSlider:disabled::groove:horizontal { background: $BG_SECONDARY; }
+    QSlider:disabled::handle:horizontal { background: $TEXT_DIMMER; }
+
+    /* Строка скилла в настройках */
+    #SkillRow {
+        background: $BG_SECONDARY;
+        border: 1px solid $BORDER;
+        border-radius: $RADIUS_XL;
+    }
+    #SkillRow:hover { border-color: $BORDER_LIGHT; }
+    #SkillRow[state="off"] { background: $BG; }
+
+    /* Магазин скиллов: карточки и кнопка установки */
+    QDialog#SkillStore { background: $BG; }
+    #StoreTitle { font-size: $FONT_3XL; font-weight: 700; }
+    /* «Скиллы»/«Плагины» — разделы магазина; у вложенных вкладок нет второй рамки */
+    #StoreSections::pane { border: 1px solid $BORDER; border-radius: $RADIUS_2XL; }
+    #StoreSections QTabWidget::pane { border: none; border-radius: 0; top: 0; }
+    #StoreHint, #StoreStatus { color: $TEXT_DIM; font-size: $FONT_MD; }
+    /* заголовки групп в «Скачанных»: самостоятельные скиллы и скиллы плагинов */
+    #StoreGroup {
+        color: $TEXT_DIM;
+        font-size: $FONT_MD;
+        font-weight: 600;
+        padding: $SPACE_MD 2px 0 2px;
+    }
+    #StoreCard {
+        background: $BG_SECONDARY;
+        border: 1px solid $BORDER;
+        border-radius: $RADIUS_2XL;
+    }
+    #StoreCard:hover { border-color: $BORDER_LIGHT; background: $BG_ELEVATED; }
+    #StoreCardTitle { font-size: $FONT_LG; font-weight: 600; }
+    #StoreCardMeta { color: $TEXT_DIM; font-size: $FONT_SM; }
+    #StoreCardDesc { color: $TEXT; font-size: $FONT_MD; }
+    #StoreCardFiles { color: $TEXT_DIMMER; font-size: $FONT_SM; }
+    #StoreCardBadge {
+        color: $ACCENT_SUCCESS;
+        font-size: $FONT_SM;
+        background: $success_tint;
+        border: 1px solid $success_border;
+        border-radius: $RADIUS_MD;
+        padding: 1px 7px;
+    }
+    #StoreInstalledMark { color: $ACCENT_SUCCESS; font-size: $FONT_3XL; font-weight: 700; }
+    /* «⟳» на карточке скачанного скилла: тихая, синеет при наведении */
+    QPushButton[variant="update"] {
+        background: transparent;
+        color: $TEXT_DIM;
+        border: 1px solid transparent;
+        border-radius: 17px;
+        font-size: $FONT_XL;
+        padding: 0;
+    }
+    QPushButton[variant="update"]:hover {
+        background: $accent_tint;
+        color: $ACCENT_PRIMARY;
+        border-color: $accent_border;
+    }
+    QPushButton[variant="update"]:focus { border: 2px solid $ACCENT_PRIMARY; }
+
+    /* «×» на карточке скачанного скилла: тихая, краснеет при наведении */
+    QPushButton[variant="remove"] {
+        background: transparent;
+        color: $TEXT_DIM;
+        border: 1px solid transparent;
+        border-radius: 17px;
+        font-size: $FONT_2XL;
+        font-weight: 600;
+        padding: 0;
+    }
+    QPushButton[variant="remove"]:hover {
+        background: $danger_tint;
+        color: $ACCENT_DANGER;
+        border-color: $danger_border;
+    }
+    QPushButton[variant="remove"]:focus { border: 2px solid $ACCENT_DANGER; }
+    QPushButton[variant="install"] {
+        background: $BG_ELEVATED;
+        color: $ACCENT_PRIMARY;
+        border: 1px solid $BORDER_LIGHT;
+        border-radius: 17px;
+        font-size: $FONT_3XL;
+        font-weight: 600;
+        padding: 0;
+    }
+    QPushButton[variant="install"]:hover {
+        background: $ACCENT_PRIMARY;
+        color: $ON_ACCENT;
+        border-color: $ACCENT_PRIMARY;
+    }
+    QPushButton[variant="install"]:focus { border: 2px solid $ACCENT_PRIMARY; }
+    /* фильтр по репозиторию и порядок витрины */
+    QComboBox#StoreFilter {
+        background: $BG_ELEVATED;
+        border: 1px solid $BORDER;
+        border-radius: $RADIUS_LG;
+        padding: 7px $SPACE_LG;
+        font-size: $FONT_BASE;
+        min-height: 20px;
+    }
+    QComboBox#StoreFilter:hover { border-color: $BORDER_LIGHT; }
+    QComboBox#StoreFilter:focus { border: 2px solid $ACCENT_PRIMARY; }
+    QPushButton[variant="install"]:disabled { color: $TEXT_DIMMER; background: $BG_ELEVATED; }
+    /* галочка важнее серого «выключено»: установленный скилл зелёный */
+    QPushButton[variant="install"][installed="true"],
+    QPushButton[variant="install"][installed="true"]:disabled {
+        color: $ACCENT_SUCCESS;
+        background: $success_tint;
+        border-color: $success_border;
+    }
+
+    /* Подробности скилла: раскрываются по клику на описание, в ширину строки */
+    #SkillDetail {
+        background: $BG;
+        border: 1px solid $BORDER;
+        border-left: 2px solid $ACCENT_SECONDARY;
+        border-radius: $RADIUS_MD;
+    }
+
+    /* Карточка MCP-сервера */
+    #MCPCard {
+        background: $BG_SECONDARY;
+        border: 1px solid $BORDER;
+        border-radius: $RADIUS_2XL;
+    }
+    #MCPCard:hover {
+        border-color: $BORDER_LIGHT;
+    }
+    #MCPCard[probe="ok"] {
+        border-color: $success_border;
+    }
+    #MCPCard[probe="fail"] {
+        border-color: $danger_border;
+    }
+    #MCPCard #MCPCardForm {
+        background: transparent;
+        border: none;
+    }
+    #MCPCard QLabel#DotLabel {
+        font-size: $FONT_BASE;
+        background: transparent;
+    }
+
+    /* Сворачиваемые темы настроек модуля */
+    QPushButton[variant="section"] {
+        text-align: left;
+        background: transparent;
+        border: none;
+        border-radius: $RADIUS_MD;
+        padding: $SPACE_MD $SPACE_SM;
+        font-size: $FONT_BASE;
+        font-weight: 600;
+        color: $TEXT_DIM;
+    }
+    QPushButton[variant="section"]:hover {
+        background: $accent_soft;
+        color: $TEXT;
+    }
+    QPushButton[variant="section"]:focus { border: 2px solid $ACCENT_PRIMARY; }
+    QPushButton[variant="section"]:checked { color: $TEXT; }
+
+    /* Карточки выбранных файлов в настройках модуля */
+    #FileCard {
+        background: $BG_SECONDARY;
+        border: 1px solid $BORDER;
+        border-radius: $RADIUS_XL;
+    }
+    #FileCard:hover { border-color: $BORDER_LIGHT; }
+    #FileCardTitle {
+        font-size: $FONT_BASE;
+        font-weight: 600;
+        background: transparent;
+    }
+    #FileCardPath {
+        color: $TEXT_DIMMER;
+        font-size: $FONT_SM;
+        background: transparent;
+    }
+    #FileCardEmpty {
+        color: $TEXT_DIMMER;
+        font-size: $FONT_MD;
+        border: 1px dashed $BORDER;
+        border-radius: $RADIUS_XL;
+        padding: $SPACE_2XL;
+    }
+    QPushButton[variant="file-remove"] {
+        background: transparent;
+        color: $TEXT_DIM;
+        border: 1px solid transparent;
+        border-radius: 13px;
+        font-size: $FONT_LG;
+        font-weight: 600;
+        padding: 0;
+    }
+    QPushButton[variant="file-remove"]:hover {
+        background: $danger_tint;
+        border-color: $danger_border;
+        color: $ACCENT_DANGER;
+    }
+    QPushButton[variant="file-remove"]:focus { border: 2px solid $ACCENT_DANGER; }
+
+    /* Скроллбары: тонкие, скругляются и подсвечиваются при наведении */
+    QScrollBar:vertical {
+        background: transparent;
+        width: 10px;
+        margin: 5px 2px 5px 0;
+    }
+    QScrollBar::handle:vertical {
+        background: $BORDER_STRONG;
+        border-radius: $RADIUS_XS;
+        min-height: 36px;
+    }
+    QScrollBar::handle:vertical:hover { background: $TEXT_DIM; }
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+    QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+        background: transparent;
+    }
+
+    QScrollBar:horizontal {
+        background: transparent;
+        height: 10px;
+        margin: 0 5px 3px 5px;
+    }
+    QScrollBar::handle:horizontal {
+        background: $BORDER_STRONG;
+        border-radius: $RADIUS_XS;
+        min-width: 36px;
+    }
+    QScrollBar::handle:horizontal:hover { background: $TEXT_DIM; }
+    QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
+
+    /* Диалоги */
+    QDialog { background: $BG; }
+
+    /* ToolTip */
+    QToolTip {
+        background: $BG_ELEVATED;
+        color: $TEXT;
+        border: 1px solid $BORDER_LIGHT;
+        border-radius: $RADIUS_MD;
+        padding: 7px $SPACE_LG;
+        font-size: $FONT_MD;
+    }
+
+    /* Акриловая тема (когда включено размытие фона окна) */
+    $acrylic_extra

@@ -250,6 +250,15 @@ COMMANDS: tuple[CommandInfo, ...] = (
         "/id",
     ),
     CommandInfo(
+        "restart",
+        "main",
+        "Перезапустить бота",
+        "/restart",
+        "Перезапускает Telegram-бота: headless-демон поднимается заново, "
+        "а в GUI перезапускается Немуся.",
+        "/restart",
+    ),
+    CommandInfo(
         "stop",
         "main",
         "Остановить бота",

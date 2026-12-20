@@ -1,16 +1,17 @@
-/* Немуся · админ-чат. Тема задаётся через html[data-theme] (chats.js). */
+/* Немуся · админ-чат. Тема задаётся через html[data-theme] (chats.js).
+   Цвета совпадают с темами GUI (nemus/gui/theme.py: dark / light). */
 :root {
-  --bg: #0e1621; --side: #17212b; --surface: #242f3d; --raised: #1f2b38; --line: #0b121a;
-  --text: #f5f5f5; --muted: #708499; --accent: #6ab3f3; --accent-ink: #fff; --btn: #3390ec;
-  --in: #182533; --out: #2b5278; --out-text: #fff; --active: #2b5278; --pill: rgba(23,33,43,.85);
-  --danger: #ec7070; --radius: 12px; --small: 5px; --shadow: 0 8px 30px rgba(0,0,0,.45);
+  --bg: #08090d; --side: #0e1016; --surface: #151821; --raised: #1b1f2b; --line: #1c2130;
+  --text: #e9edf5; --muted: #8b96aa; --accent: #7cb6ff; --accent-ink: #0a0d14; --btn: #4a8fe0;
+  --in: #151821; --out: #1e3a5f; --out-text: #e9edf5; --active: #222736; --pill: rgba(14,16,22,.85);
+  --danger: #ff7575; --radius: 12px; --small: 5px; --shadow: 0 8px 30px rgba(0,0,0,.45);
   --font: "Roboto", "Segoe UI", system-ui, -apple-system, sans-serif;
 }
 [data-theme="light"] {
-  --bg: #cfdcc3; --side: #fff; --surface: #f1f3f4; --raised: #fff; --line: #e7e7e7;
-  --text: #000; --muted: #707579; --accent: #3390ec; --btn: #3390ec;
-  --in: #fff; --out: #eeffde; --out-text: #000; --active: #3390ec; --pill: rgba(60,80,50,.45);
-  --danger: #e53935; --shadow: 0 8px 30px rgba(0,0,0,.18);
+  --bg: #f2f5fa; --side: #fff; --surface: #e9eff8; --raised: #fff; --line: #d7dfec;
+  --text: #18202d; --muted: #47566c; --accent: #2f6fd0; --accent-ink: #fff; --btn: #2f6fd0;
+  --in: #fff; --out: #dfeaf8; --out-text: #18202d; --active: #e2e9f4; --pill: rgba(255,255,255,.85);
+  --danger: #c23b3b; --shadow: 0 8px 30px rgba(30,52,78,.18);
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
@@ -268,3 +269,14 @@ button { cursor: pointer; border: 0; background: none; }
 .empty-chat { background: var(--pill); color: #fff; padding: 4px 14px; border-radius: 14px; font-size: 14px; max-width: none; }
 .drawer, .toast { background: var(--side); } .btn.primary { background: var(--btn); color: #fff; }
 @media (max-width: 820px) { .sidebar { width: 100%; } .composer-wrap { padding: 6px 8px max(8px, env(safe-area-inset-bottom)); } }
+
+/* ===== Fluent polish: hover/press и аккуратная прокрутка ===== */
+.chat-item, .icon-btn, .btn, .ghost, .mini, .ctx-item, .ctx-view, .ctx-del, .send-btn {
+  transition: background .15s, color .15s, border-color .15s, transform .1s, filter .15s;
+}
+.chat-item:active, .icon-btn:active, .btn:active, .ghost:active, .mini:active, .ctx-item:active { transform: scale(.97); }
+*::-webkit-scrollbar { width: 7px; height: 7px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb { background: rgba(127,127,127,.35); border-radius: 7px; }
+*::-webkit-scrollbar-thumb:hover { background: rgba(127,127,127,.6); }
+.ctx, .drawer, .toast { backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); }

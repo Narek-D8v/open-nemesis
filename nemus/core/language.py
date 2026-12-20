@@ -533,18 +533,36 @@ CREATION_ACTIONS: tuple[str, ...] = (
     "պատրաստել", "ստեղծել",
 )
 
-#: короткие объекты, которые нельзя искать подстрокой: «роман» внутри «романтический»
-#: и «book» внутри «notebook» — это другое слово, а не артефакт
-_WHOLE_WORD_OBJECTS = frozenset({"роман", "book"})
+#: короткие объекты, которые нельзя искать подстрокой: «роман» внутри
+#: «романтический», «book» в «notebook», «код» в «кодировка», «тест» в
+#: «latest», «текст» в «контекст» — это другое слово, а не артефакт
+_WHOLE_WORD_OBJECTS = frozenset({"роман", "book", "код", "тест", "текст"})
+
+#: допустимые окончания для русских корней из _WHOLE_WORD_OBJECTS
+_WHOLE_WORD_SUFFIXES = {
+    "роман": "(?:а|у|ом|е|ы|ов|ам|ами|ах)?",
+    "код": "(?:а|у|ом|е|ы|ов|ам|ами|ах)?",
+    "тест": "(?:а|у|ом|е|ы|ов|ам|ами|ах)?",
+    "текст": "(?:а|у|ом|е|ы|ов|ам|ами|ах)?",
+}
+
+
+def _mentions_word(low: str, word: str) -> bool:
+    """Встречается ли слово целиком (хотя бы с начала слова)."""
+    return bool(
+        re.search(rf"(?<![{_WORD_CHARS}]){re.escape(word)}", low)
+    )
 
 
 def _mentions_object(low: str, obj: str) -> bool:
     """Встречается ли объект как отдельное слово (для коротких рискованных)."""
     if obj not in _WHOLE_WORD_OBJECTS:
-        return obj in low
+        return _mentions_word(low, obj)
+    suffix = _WHOLE_WORD_SUFFIXES.get(obj, "")
     return bool(
         re.search(
-            rf"(?<![{_WORD_CHARS}]){re.escape(obj)}(?![{_WORD_CHARS}])", low
+            rf"(?<![{_WORD_CHARS}]){re.escape(obj)}{suffix}(?![{_WORD_CHARS}])",
+            low,
         )
     )
 
@@ -669,9 +687,9 @@ def is_creation_request(text: str) -> bool:
         return False
     # эти действия сами по себе означают создание артефакта, даже если
     # предмет назван иначе («нарисуй кота», «сверстай вот это»)
-    if any(action in low for action in ("нарисуй", "сверстай", "смонтируй", "draw")):
+    if any(_mentions_word(low, action) for action in ("нарисуй", "сверстай", "смонтируй", "draw")):
         return True
-    if not any(action in low for action in CREATION_ACTIONS):
+    if not any(_mentions_word(low, action) for action in CREATION_ACTIONS):
         return False
     return any(_mentions_object(low, obj) for obj in CREATION_OBJECTS)
 

@@ -261,6 +261,38 @@ def test_agent_skips_quality_gate_for_code_in_simple_mode(tmp_path):
     assert agent._quality_gate is None
 
 
+def test_small_model_self_checks_creation_task(tmp_path):
+    # после первого ответа модель получает шанс проверить и исправить работу
+    agent = _agent(
+        tmp_path,
+        [
+            Turn(content="Первый ответ."),
+            Turn(content="Второй ответ после проверки."),
+        ],
+    )
+    events = list(agent.run("напиши сайт на python", observe=False))
+    assert events[-1].kind == "final"
+    assert "после проверки" in (events[-1].text or "")
+
+
+def test_simple_self_check_can_be_turned_off(tmp_path):
+    config = make_config(tmp_path)
+    config.assistant.simple_mode = "on"
+    config.assistant.simple_self_check = False
+    llm = ScriptedLLM([Turn(content="Первый ответ."), Turn(content="Лишний ход")])
+    llm.model = "smollm-135m"
+    agent = Agent(
+        config,
+        llm,  # type: ignore[arg-type]
+        make_registry(tmp_path),
+        PermissionManager(config),
+        memory=None,
+    )
+    events = list(agent.run("напиши сайт на python", observe=False))
+    assert events[-1].kind == "final"
+    assert events[-1].text == "Первый ответ."
+
+
 def test_quality_gate_stays_on_for_big_models(tmp_path):
     config = make_config(tmp_path)
     config.assistant.simple_mode = "off"

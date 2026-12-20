@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import re
+import threading
 from typing import Any
 
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
@@ -53,7 +55,7 @@ from nemus.core.providers.hf_download import (
 from nemus.core.skill_commands import parse_skill_commands
 from nemus.core.skills import load_skills, skill_highlights
 from nemus.core.state import AssistState
-from nemus.gui import i18n, theme
+from nemus.gui import acrylic, i18n, theme
 from nemus.gui.dialogs import SettingsDialog
 from nemus.gui.palette import CommandPalette, PaletteAction
 from nemus.gui.theme import (
@@ -66,10 +68,12 @@ from nemus.gui.theme import (
     qss,
 )
 from nemus.gui.widgets.chat import ChatView
+from nemus.gui.widgets.command_editor import CommandEditorDialog
 from nemus.gui.widgets.elide import ElidedLabel
 from nemus.gui.widgets.mentions import MentionSuggester
 from nemus.gui.widgets.pill_input import PillInput
 from nemus.gui.widgets.skill_suggest import SkillSuggester
+from nemus.gui.widgets.theme_picker import ThemePicker
 from nemus.gui.widgets.waveform import WaveformWidget
 from nemus.gui.worker import AgentWorker
 
@@ -146,7 +150,7 @@ class SessionsDialog(QDialog):
             ("🗑", "sessions.delete", self._delete_selected),
         ):
             button = QPushButton(text)
-            button.setObjectName("Ghost")
+            button.setProperty("variant", "ghost")
             button.setToolTip(i18n.tr(tip))
             button.clicked.connect(slot)
             bar_box.addWidget(button)
@@ -257,10 +261,10 @@ class TimelineDialog(QDialog):
         empty.setObjectName("SubLabel")
 
         rewind = QPushButton(i18n.tr("timeline.rewind"))
-        rewind.setObjectName("Primary")
+        rewind.setProperty("variant", "primary")
         rewind.clicked.connect(self._accept_current)
         close = QPushButton(i18n.tr("timeline.close"))
-        close.setObjectName("Ghost")
+        close.setProperty("variant", "ghost")
         close.clicked.connect(self.reject)
         bar = QHBoxLayout()
         bar.addStretch(1)
@@ -300,15 +304,24 @@ class MainWindow(QMainWindow):
     settings_saved = Signal()
     #: перезапуск всего приложения (кнопка и запрос из Mini App)
     restart_requested = Signal()
+    #: полное закрытие приложения (после установки обновления exe)
+    quit_requested = Signal()
     speak_request = Signal(str)
     stop_speech = Signal()
     #: текст, введённый в поле ввода во время realtime-сессии
     text_entered = Signal(str)
+    #: подсказки /скиллов готовы (номер запроса, команды)
+    skill_commands_ready = Signal(int, object)
+    #: сценарий-команда просит подтвердить инструмент (фон → главный поток)
+    tool_confirm_requested = Signal(str, object)
+    #: состояние ассистента изменилось (для окна персонажа)
+    state_changed = Signal(object)
 
     def __init__(self, core: Any = None, app_name: str = "Немуся") -> None:
         super().__init__()
         self.core = core
         self._worker: AgentWorker | None = None
+        self._skill_reload_seq = 0
         self._realtime_active = False
         self._sessions_dialog: SessionsDialog | None = None
         #: текст последнего отменённого хода — для повтора
@@ -317,6 +330,10 @@ class MainWindow(QMainWindow):
         self._changed_files: list[str] = []
         #: подтверждение, ожидающее ответа: (инструмент, аргументы)
         self._pending_confirm: tuple[Any, dict] | None = None
+        #: ожидающий ответа запрос подтверждения от сценария
+        self._scenario_confirm: dict[str, Any] | None = None
+        self._scenario_shortcuts: list[QShortcut] = []
+        self.tool_confirm_requested.connect(self._on_tool_confirm_requested)
         self.setWindowTitle(f"{app_name} — Немесис")
         self.resize(1180, 800)
         self.setStyleSheet(qss())
@@ -353,7 +370,13 @@ class MainWindow(QMainWindow):
         self._status_timer.timeout.connect(self._refresh_status)
         self._status_timer.start()
         self._install_shortcuts()
+        QTimer.singleShot(0, self._install_scenario_shortcuts)
         self._refresh_status()
+        if self._sync_acrylic():
+            app = QApplication.instance()
+            if app is not None:
+                app.setStyleSheet(qss())
+            self.setStyleSheet(qss())
 
     # ---------------------------------------------------------------- brand
     @staticmethod
@@ -495,42 +518,59 @@ class MainWindow(QMainWindow):
         box.addStretch(2)
 
         self.listen_btn = QPushButton(i18n.tr("btn.listen"))
-        self.listen_btn.setObjectName("Primary")
+        self.listen_btn.setProperty("variant", "primary")
         self.listen_btn.setCheckable(True)
         self.listen_btn.clicked.connect(self._on_listen_clicked)
 
         self.realtime_btn = QPushButton(i18n.tr("btn.realtime"))
-        self.realtime_btn.setObjectName("Ghost")
+        self.realtime_btn.setProperty("variant", "ghost")
         self.realtime_btn.setCheckable(True)
         self.realtime_btn.clicked.connect(self._on_realtime_clicked)
 
         clear_btn = QPushButton(i18n.tr("btn.clear"))
-        clear_btn.setObjectName("Ghost")
+        clear_btn.setProperty("variant", "ghost")
         clear_btn.clicked.connect(self._on_clear)
 
+        commands_btn = QPushButton(i18n.tr("btn.commands"))
+        commands_btn.setProperty("variant", "ghost")
+        commands_btn.setToolTip(i18n.tr("btn.commands_tip"))
+        commands_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        commands_btn.clicked.connect(self._open_commands)
+
         store_btn = QPushButton(i18n.tr("btn.store"))
-        store_btn.setObjectName("Ghost")
+        store_btn.setProperty("variant", "ghost")
         store_btn.setToolTip(i18n.tr("store.button_tip"))
         store_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         store_btn.clicked.connect(self._open_skill_store)
 
         restart_btn = QPushButton(i18n.tr("btn.restart"))
-        restart_btn.setObjectName("Ghost")
+        restart_btn.setProperty("variant", "ghost")
         restart_btn.setToolTip(i18n.tr("restart.confirm"))
         restart_btn.clicked.connect(self._on_restart)
 
         theme_btn = QPushButton(i18n.tr("btn.theme"))
-        theme_btn.setObjectName("Ghost")
+        theme_btn.setProperty("variant", "ghost")
         theme_btn.setToolTip(i18n.tr("btn.theme_tip"))
-        theme_btn.clicked.connect(self._cycle_theme)
+        theme_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        theme_btn.clicked.connect(self._open_theme_picker)
+        self._theme_btn = theme_btn
+        self._theme_picker = ThemePicker(self)
+        self._theme_picker.chosen.connect(self._apply_theme)
+        self._theme_picker.opacity_changed.connect(self._on_acrylic_transparency)
+        # при перетаскивании ползунка не перестраиваем QSS на каждый пиксель
+        self._acrylic_timer = QTimer(self)
+        self._acrylic_timer.setSingleShot(True)
+        self._acrylic_timer.setInterval(140)
+        self._acrylic_timer.timeout.connect(self._apply_acrylic_transparency)
 
         settings_btn = QPushButton(i18n.tr("btn.settings"))
-        settings_btn.setObjectName("Ghost")
+        settings_btn.setProperty("variant", "ghost")
         settings_btn.clicked.connect(self._on_settings)
 
         box.addWidget(self.listen_btn)
         box.addWidget(self.realtime_btn)
         box.addWidget(clear_btn)
+        box.addWidget(commands_btn)
         box.addWidget(store_btn)
         box.addWidget(theme_btn)
         box.addWidget(restart_btn)
@@ -556,7 +596,7 @@ class MainWindow(QMainWindow):
 
         # переключатель диалогов: кнопка с выпадающим меню сессий
         self.session_btn = QPushButton(i18n.tr("sessions.button", title="…"))
-        self.session_btn.setObjectName("Ghost")
+        self.session_btn.setProperty("variant", "ghost")
         self.session_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         # одна плашка в шапке — она и открывает окно со списком диалогов
         self.session_btn.clicked.connect(self._open_sessions)
@@ -586,13 +626,16 @@ class MainWindow(QMainWindow):
 
         # подсказки команд из скиллов прямо в поле ввода (без лишних кликов)
         self.suggest = SkillSuggester(self.input, self)
+        self.skill_commands_ready.connect(self._on_skill_commands_ready)
         QTimer.singleShot(0, self._reload_skill_commands)
         # «@» — файлы рабочей папки, как в opencode
         self.mentions = MentionSuggester(self.input, self)
         self.mentions.set_root(self._workspace_root())
 
         self.send_btn = QPushButton("↑")
-        self.send_btn.setObjectName("SendButton")
+        self.send_btn.setProperty("variant", "send")
+        self.send_btn.setToolTip(i18n.tr("btn.send_tip"))
+        self.send_btn.setAccessibleName(i18n.tr("btn.send_tip"))
         self.send_btn.setFixedSize(38, 38)
         self.send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.send_btn.clicked.connect(self._on_submit)
@@ -1000,6 +1043,13 @@ class MainWindow(QMainWindow):
             return
         if self._show_skill_help(text):
             return
+        if self._try_fast_command(text):
+            return
+        if self.run_scenario_text(text):
+            self.input.take_images()
+            self._update_attachments()
+            self.input.clear()
+            return
         images = self.input.take_images()
         self._update_attachments()
         self.input.clear()
@@ -1009,6 +1059,23 @@ class MainWindow(QMainWindow):
             self.text_entered.emit(text)
             return
         self._start_agent(text, images=images)
+
+    def _try_fast_command(self, text: str) -> bool:
+        """Мгновенная системная команда (время, громкость, медиа, блокировка)."""
+        from nemus.core.fast_commands import try_fast_command
+
+        reply = try_fast_command(text)
+        if not reply:
+            return False
+        self.chat.add_user(text)
+        name = ""
+        cfg = getattr(self.core, "config", None) if self.core is not None else None
+        if cfg is not None:
+            name = getattr(cfg.assistant, "name", "")
+        self.chat.add_assistant(reply, name)
+        self.speak_request.emit(reply)
+        self.set_state(AssistState.IDLE)
+        return True
 
     def _show_skill_help(self, text: str) -> bool:
         """«/имя» без задачи — карточка справки, без запроса к модели.
@@ -1134,6 +1201,8 @@ class MainWindow(QMainWindow):
     def submit_text(self, text: str) -> None:
         """Внешний вход (например, из голосового модуля)."""
         if self._worker is not None or not text.strip():
+            return
+        if self._try_fast_command(text):
             return
         self._start_agent(text)
 
@@ -1424,6 +1493,25 @@ class MainWindow(QMainWindow):
         self._update_attachments()
 
     # --------------------------------------------------------- темы и палитра
+    def _sync_acrylic(self) -> bool:
+        """Включает/выключает нативное размытие окна под акриловую тему.
+
+        Возвращает True, если поменялся режим прозрачности и QSS надо
+        пересобрать.
+        """
+        want = theme.is_acrylic()
+        if want:
+            if theme.ACRYLIC_BLUR:
+                return False
+            ok = acrylic.apply_accent(self, True)
+            theme.ACRYLIC_BLUR = bool(ok)
+            return bool(ok)
+        if theme.ACRYLIC_BLUR:
+            acrylic.apply_accent(self, False)
+            theme.ACRYLIC_BLUR = False
+            return True
+        return False
+
     def _apply_theme(self, name: str) -> None:
         """Переключает тему на лету: QSS + перерисовка HTML-ленты."""
         if self._worker is not None:
@@ -1437,6 +1525,7 @@ class MainWindow(QMainWindow):
                 save_config(cfg)
             except Exception as exc:  # noqa: BLE001 — тема важнее записи в файл
                 self.chat.add_error(i18n.tr("app.settings_failed", msg=str(exc)))
+        self._sync_acrylic()
         app = QApplication.instance()
         if app is not None:
             app.setStyleSheet(qss())
@@ -1450,6 +1539,32 @@ class MainWindow(QMainWindow):
             self.chat.clear_chat()
         self.chat.add_system(i18n.tr("theme.applied", name=label))
         self._refresh_status()
+
+    def _on_acrylic_transparency(self, value: int) -> None:
+        """Ползунок прозрачности: значение применяется с короткой задержкой."""
+        theme.set_acrylic_transparency(value)
+        cfg = getattr(self.core, "config", None)
+        if cfg is not None:
+            cfg.gui.acrylic_transparency = theme.ACRYLIC_TRANSPARENCY
+        self._acrylic_timer.start()
+
+    def _apply_acrylic_transparency(self) -> None:
+        """Сохраняет прозрачность и перекрашивает окно одним проходом."""
+        cfg = getattr(self.core, "config", None)
+        if cfg is not None:
+            try:
+                save_config(cfg)
+            except Exception as exc:  # noqa: BLE001
+                self.chat.add_error(i18n.tr("app.settings_failed", msg=str(exc)))
+        sheet = qss()
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(sheet)
+        self.setStyleSheet(sheet)
+
+    def _open_theme_picker(self) -> None:
+        """Показывает сетку тем над кнопкой «Тема»."""
+        self._theme_picker.open_near(self._theme_btn)
 
     def _cycle_theme(self) -> None:
         names = [name for name, _ in theme.available_themes()]
@@ -1507,6 +1622,10 @@ class MainWindow(QMainWindow):
                 i18n.tr("palette.store"), self._open_skill_store, "", "скиллы магазин skills"
             ),
             PaletteAction(
+                i18n.tr("palette.commands"), self._open_commands, "",
+                "команды сценарии command editor",
+            ),
+            PaletteAction(
                 i18n.tr("palette.clear"), self._on_clear, "", "очистить clear"
             ),
             PaletteAction(
@@ -1548,8 +1667,100 @@ class MainWindow(QMainWindow):
             self._reload_skill_commands()
             # рабочая папка могла измениться — подсказка «@» должна это учесть
             self.mentions.set_root(self._workspace_root())
+            self._install_scenario_shortcuts()
             self._refresh_status()
             self.settings_saved.emit()
+
+    # ------------------------------------------------------- команды/сценарии
+    def _scenario_engine(self) -> Any:
+        return getattr(self.core, "scenarios", None) if self.core is not None else None
+
+    def _open_commands(self) -> None:
+        """Открывает визуальный редактор команд-сценариев."""
+        engine = self._scenario_engine()
+        if engine is None:
+            self.chat.add_error(i18n.tr("commands.empty"))
+            return
+        dialog = CommandEditorDialog(engine, self)
+        dialog.exec()
+        self._install_scenario_shortcuts()
+
+    def _install_scenario_shortcuts(self) -> None:
+        """Вешает горячие клавиши из триггеров сценариев на окно."""
+        for shortcut in self._scenario_shortcuts:
+            shortcut.setEnabled(False)
+        self._scenario_shortcuts = []
+        engine = self._scenario_engine()
+        if engine is None:
+            return
+        seen: set[str] = set()
+        for scenario in engine.all():
+            if not scenario.get("enabled", True):
+                continue
+            for node in scenario["nodes"]:
+                if node["kind"] != "trigger_hotkey":
+                    continue
+                keys = str(node["params"].get("keys") or "").strip()
+                if not keys or keys in seen:
+                    continue
+                seen.add(keys)
+                sequence = QKeySequence(keys)
+                if sequence.isEmpty():
+                    continue
+                shortcut = QShortcut(sequence, self)
+                shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
+                shortcut.activated.connect(
+                    lambda k=keys: self._fire_scenario_hotkey(k)
+                )
+                self._scenario_shortcuts.append(shortcut)
+
+    def _fire_scenario_hotkey(self, keys: str) -> None:
+        engine = self._scenario_engine()
+        if engine is None:
+            return
+        try:
+            names = engine.handle_hotkey(keys)
+        except Exception as exc:  # noqa: BLE001
+            self.chat.add_error(f"Команда: {exc}")
+            return
+        if names:
+            self.chat.add_system(
+                i18n.tr("scenario.triggered", names=", ".join(names))
+            )
+
+    def run_scenario_text(self, text: str) -> bool:
+        """Запускает сценарии по фразе; True — фраза совпала с командой."""
+        engine = self._scenario_engine()
+        if engine is None or not getattr(engine, "enabled", True):
+            return False
+        try:
+            names = engine.handle_text(text)
+        except Exception as exc:  # noqa: BLE001
+            self.chat.add_error(f"Команда: {exc}")
+            return False
+        if not names:
+            return False
+        self.chat.add_system(i18n.tr("scenario.triggered", names=", ".join(names)))
+        return True
+
+    def _on_tool_confirm_requested(self, name: str, args: Any) -> None:
+        """Подтверждение инструмента из сценария (вызывается в главном потоке)."""
+        holder = self._scenario_confirm
+        body = i18n.tr(
+            "scenario.confirm_body",
+            tool=name,
+            args=json.dumps(args or {}, ensure_ascii=False)[:300],
+        )
+        answer = QMessageBox.question(
+            self,
+            i18n.tr("scenario.confirm_title"),
+            body,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if holder is not None:
+            holder["ok"] = answer == QMessageBox.StandardButton.Yes
+            holder["event"].set()
 
     def _open_skill_store(self) -> None:
         """Открывает магазин скиллов в отдельном окне (не модально для чата)."""
@@ -1593,20 +1804,36 @@ class MainWindow(QMainWindow):
         self.chat.add_system(i18n.tr("store.updated_chat", name=name))
 
     def _reload_skill_commands(self) -> None:
-        """Перечитывает скиллы и обновляет подсказки команд в поле ввода."""
+        """Перечитывает скиллы в фоне и обновляет подсказки /команд."""
         cfg = getattr(self.core, "config", None)
         skills_cfg = getattr(cfg, "skills", None)
+        self._skill_reload_seq += 1
+        seq = self._skill_reload_seq
         if skills_cfg is None or not getattr(skills_cfg, "enabled", False):
             self.suggest.set_commands([])
             return
-        try:
-            skills = load_skills(
-                getattr(skills_cfg, "dir", None),
-                disabled=getattr(skills_cfg, "disabled", ()),
-            )
-        except OSError:
-            skills = []
-        self.suggest.set_commands(parse_skill_commands(skills))
+        directory = getattr(skills_cfg, "dir", None)
+        disabled = tuple(getattr(skills_cfg, "disabled", ()) or ())
+
+        def work() -> None:
+            try:
+                skills = load_skills(directory, disabled=disabled)
+            except OSError:
+                skills = []
+            commands = parse_skill_commands(skills)
+            try:
+                self.skill_commands_ready.emit(seq, commands)
+            except RuntimeError:
+                pass  # окно уже закрыто
+
+        threading.Thread(
+            target=work, name="skills-reload", daemon=True
+        ).start()
+
+    def _on_skill_commands_ready(self, seq: int, commands: object) -> None:
+        """Применяет подсказки, только если это ответ на последний запрос."""
+        if seq == self._skill_reload_seq:
+            self.suggest.set_commands(commands)
 
     # ------------------------------------------------------------- state/close
     def _apply_state_label(self, state: AssistState) -> None:
@@ -1621,6 +1848,7 @@ class MainWindow(QMainWindow):
             self.model_label.setStyleSheet(f"color: {TEXT_DIMMER};")
         else:
             self.model_label.setStyleSheet(f"color: {TEXT_DIM};")
+        self.state_changed.emit(state)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if getattr(self, "_tray_available", False):

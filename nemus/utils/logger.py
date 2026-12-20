@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import sys
 import traceback
 from pathlib import Path
@@ -20,6 +21,29 @@ from loguru import logger
 from nemus.utils.redact import redact_secrets
 
 _configured = False
+
+#: стандартная строка python-telegram-bot при сбое опроса Telegram
+_POLLING_ERROR_MESSAGE = "Exception happened while polling for updates."
+#: временные сетевые сбои: DNS/таймаут/обрыв; лечить патчем нечего
+_TRANSIENT_NETWORK_RE = re.compile(
+    r"getaddrinfo failed|temporary failure in name resolution|"
+    r"name or service not known|all connection attempts failed|"
+    r"\b(?:ConnectError|NetworkError|ReadTimeout|WriteTimeout|"
+    r"ConnectTimeout|TimedOut|ServerDisconnectedError|RemoteProtocolError)"
+    r"\b|connection (?:reset|refused)|timed out",
+    re.IGNORECASE,
+)
+
+
+def is_transient_network_error(text: str) -> bool:
+    """True для временных сетевых ошибок, которые проходят сами."""
+    return bool(_TRANSIENT_NETWORK_RE.search(str(text or "")))
+
+
+def is_polling_noise(text: str) -> bool:
+    """True для строки о сбое polling Telegram (транзиентный шум)."""
+    raw = str(text or "")
+    return _POLLING_ERROR_MESSAGE in raw or is_transient_network_error(raw)
 
 
 class _InterceptHandler(logging.Handler):
@@ -36,9 +60,26 @@ class _InterceptHandler(logging.Handler):
         except ValueError:
             level = record.levelno
         try:
+            message = record.getMessage()
+            # Сбой polling из-за DNS/таймаута — не ERROR и не повод для
+            # self-healing/автопилота: пишем короткий WARNING без трейсбека.
+            if (
+                record.levelno >= logging.ERROR
+                and message.strip() == _POLLING_ERROR_MESSAGE
+            ):
+                cause = ""
+                if record.exc_info and record.exc_info[1] is not None:
+                    cause = (
+                        f"{type(record.exc_info[1]).__name__}: "
+                        f"{record.exc_info[1]}"
+                    )
+                if not cause or is_transient_network_error(cause):
+                    first = cause.splitlines()[0][:240] if cause else message
+                    logger.warning(f"Telegram polling: временный сетевой сбой — {first}")
+                    return
             # Без depth: неверная глубина стека уронила бы сам обработчик,
             # и сообщение снова потерялось бы — важнее доставить его.
-            logger.opt(exception=record.exc_info).log(level, record.getMessage())
+            logger.opt(exception=record.exc_info).log(level, message)
         except Exception:  # noqa: BLE001
             pass
 

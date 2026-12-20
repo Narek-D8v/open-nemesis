@@ -577,6 +577,19 @@ class SeeScreenTool(Tool):
         if not settings.enabled:
             return ToolResult.failure("Просмотр экрана отключён в настройках.")
 
+        uia_block = ""
+        try:
+            from nemus.core import uia
+
+            if uia.focused_is_password():
+                return ToolResult.failure(
+                    "Фокус сейчас в поле пароля — снимок экрана не делается и в облако "
+                    "не отправляется. Попроси пользователя самому закрыть поле пароля "
+                    "или нажать Tab, затем повтори see_screen."
+                )
+        except Exception:  # noqa: BLE001
+            pass
+
         screen = _screen_size()
         use_image = self._use_image()
         limit = settings.max_width if use_image else settings.ocr_max_width
@@ -588,7 +601,15 @@ class SeeScreenTool(Tool):
 
         elements = _build_elements(image, raw, scale, settings)
         _store_state(screen, (image.width, image.height), scale, elements)
+        try:
+            from nemus.core import uia
+
+            uia_block = uia.describe_foreground(limit=60)
+        except Exception:  # noqa: BLE001
+            uia_block = ""
         listing = _format_elements(elements)
+        if uia_block:
+            listing = listing + "\n" + uia_block
         hint = (
             "Чтобы кликнуть по элементу, вызови "
             "control_screen(action='click_element', id=N) или "
@@ -665,7 +686,9 @@ class ControlScreenTool(Tool):
         "персонажи), 'click_element' (id — надёжнее всего), 'click_text' "
         "(text), 'move'/'click'/'double_click'/'right_click' (x, y; button, "
         "clicks), 'drag' (x, y, x2, y2), 'scroll' (amount), 'type' (text), "
-        "'key' (keys, напр. ['ctrl','s']).\n"
+        "'key' (keys, напр. ['ctrl','s']), 'uia' (список кнопок/полей активного "
+        "окна без скриншота), 'click_uia' (text — имя кнопки/поля из UIA).\n"
+        "Аварийная остановка: Esc дважды.\n"
         "Клавиатура идёт в активное окно: перед 'hold'/'key' — 'focus'; hold "
         "показывает, какое окно получило клавиши. Одиночное 'key' не "
         "удерживает газ."
@@ -730,6 +753,26 @@ class ControlScreenTool(Tool):
             return ToolResult.failure("Управление экраном отключено в настройках.")
 
         try:
+            from nemus.core import uia as _uia
+
+            if _uia.emergency_escape_pressed():
+                _uia.reset_escape()
+                return ToolResult.failure(
+                    "Аварийная остановка: Esc нажата дважды. Управление прервано — "
+                    "спроси пользователя через ask_user, продолжать ли."
+                )
+        except Exception:  # noqa: BLE001
+            pass
+
+        if action == "uia":
+            try:
+                from nemus.core import uia as _uia
+
+                return ToolResult.success(_uia.describe_foreground(limit=60))
+            except Exception as exc:  # noqa: BLE001
+                return ToolResult.failure(f"UI Automation недоступен: {exc}")
+
+        try:
             import pyautogui
         except Exception as exc:  # noqa: BLE001
             return ToolResult.failure(f"pyautogui недоступен: {exc}")
@@ -748,6 +791,21 @@ class ControlScreenTool(Tool):
             )
 
         try:
+            if action == "click_uia":
+                from nemus.core import uia as _uia
+
+                query = str(kwargs.get("text") or "").strip()
+                match = _uia.find_element(query)
+                if match is None:
+                    return ToolResult.failure(
+                        f"Элемент «{query}» не найден через UI Automation. "
+                        "Посмотри список: control_screen(action='uia')."
+                    )
+                pyautogui.click(x=match["cx"], y=match["cy"])
+                return ToolResult.success(
+                    f"Клик по [{match['kind']}] «{match['name']}» "
+                    f"в ({match['cx']}, {match['cy']}) через UI Automation."
+                )
             if action == "click_element":
                 return self._click_element(pyautogui, kwargs, settings)
             if action == "click_text":
@@ -887,10 +945,37 @@ class ControlScreenTool(Tool):
             )
         duration = max(0.05, min(duration, 30.0))
         active = _active_window_title()
+        aborted = ""
         try:
             for key in keys:
                 pg.keyDown(key)
-            time.sleep(duration)
+            deadline = time.monotonic() + duration
+            last_pos: tuple[int, int] | None = None
+            last_ts = time.monotonic()
+            while time.monotonic() < deadline:
+                time.sleep(0.1)
+                try:
+                    from nemus.core import uia as _uia
+
+                    if _uia.emergency_escape_pressed():
+                        _uia.reset_escape()
+                        aborted = "Esc дважды"
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
+                # резкий рывок курсора (пользователь перехватил мышь) — стоп
+                try:
+                    pos = pg.position()
+                    now_ts = time.monotonic()
+                    if last_pos is not None:
+                        dist = ((pos[0] - last_pos[0]) ** 2 + (pos[1] - last_pos[1]) ** 2) ** 0.5
+                        if dist > 500 and now_ts - last_ts < 0.35:
+                            aborted = "резкое движение мыши"
+                            break
+                    last_pos = (int(pos[0]), int(pos[1]))
+                    last_ts = now_ts
+                except Exception:  # noqa: BLE001
+                    pass
         finally:
             # Отпускаем всегда: иначе клавиша «залипнет» и машина поедет
             # сама, даже когда Немуся уже закончила.
@@ -899,6 +984,11 @@ class ControlScreenTool(Tool):
                     pg.keyUp(key)
                 except Exception:  # noqa: BLE001
                     pass
+        if aborted:
+            return ToolResult.failure(
+                f"Удержание клавиш прервано ({aborted}). Спроси пользователя "
+                "через ask_user, продолжать ли."
+            )
         return ToolResult.success(
             f"Клавиши {'+'.join(keys)} удерживались {duration:g} с. "
             f"Активное окно: «{active}»."

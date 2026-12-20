@@ -15,32 +15,33 @@ from PySide6.QtGui import QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import QCompleter, QLineEdit
 
 from nemus.core.skill_commands import SLASH_PREFIX, SkillCommand
-from nemus.gui.theme import ACCENT_PRIMARY, BG_ELEVATED, BORDER, TEXT
+from nemus.gui.theme import ACCENT_PRIMARY, BG_ELEVATED, BORDER, ON_ACCENT, TEXT
 
 _POPUP_QSS = f"""
 QAbstractItemView {{
     background: {BG_ELEVATED};
     color: {TEXT};
     border: 1px solid {BORDER};
-    border-radius: 8px;
-    padding: 4px;
+    border-radius: 10px;
+    padding: 5px;
     outline: 0;
     selection-background-color: {ACCENT_PRIMARY};
 }}
 QAbstractItemView::item {{
-    padding: 7px 10px;
-    border-radius: 6px;
+    padding: 8px 10px;
+    border-radius: 7px;
     color: {TEXT};
 }}
 QAbstractItemView::item:selected {{
     background: {ACCENT_PRIMARY};
-    color: #0a0d14;
+    color: {ON_ACCENT};
 }}
 QToolTip {{
     color: {TEXT};
     background: {BG_ELEVATED};
     border: 1px solid {BORDER};
-    padding: 6px 8px;
+    border-radius: 8px;
+    padding: 7px 10px;
 }}
 """
 

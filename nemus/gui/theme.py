@@ -6,6 +6,8 @@ import json
 import os
 import sys
 import tempfile
+from pathlib import Path
+from string import Template
 
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
@@ -57,7 +59,7 @@ THEMES: dict[str, dict[str, str]] = {
         "BORDER_STRONG": "#3a4256",
         "TEXT": "#e9edf5",
         "TEXT_DIM": "#8b96aa",
-        "TEXT_DIMMER": "#565f73",
+        "TEXT_DIMMER": "#7b8293",
         "ACCENT_PRIMARY": "#7cb6ff",
         "ACCENT_PRIMARY_DIM": "#4a8fe0",
         "ACCENT_PRIMARY_HOVER": "#96c4ff",
@@ -81,7 +83,7 @@ THEMES: dict[str, dict[str, str]] = {
         "BORDER_STRONG": "#a7b3c6",
         "TEXT": "#18202d",
         "TEXT_DIM": "#47566c",
-        "TEXT_DIMMER": "#7b889b",
+        "TEXT_DIMMER": "#647081",
         "ACCENT_PRIMARY": "#2f6fd0",
         "ACCENT_PRIMARY_DIM": "#2459a8",
         "ACCENT_PRIMARY_HOVER": "#4a86e2",
@@ -105,7 +107,7 @@ THEMES: dict[str, dict[str, str]] = {
         "BORDER_STRONG": "#545c7e",
         "TEXT": "#c0caf5",
         "TEXT_DIM": "#a9b1d6",
-        "TEXT_DIMMER": "#565f89",
+        "TEXT_DIMMER": "#868fb9",
         "ACCENT_PRIMARY": "#7aa2f7",
         "ACCENT_PRIMARY_DIM": "#5a7fd6",
         "ACCENT_PRIMARY_HOVER": "#8fb3ff",
@@ -115,6 +117,177 @@ THEMES: dict[str, dict[str, str]] = {
         "ACCENT_DANGER": "#f7768e",
         "ON_ACCENT": "#15161e",
         "USER_BG": "#1e2436",
+    },
+    "nord": {
+        "label": "Nord",
+        "BG": "#2e3440",
+        "BG_SECONDARY": "#3b4252",
+        "BG_PANEL": "#3b4252",
+        "BG_ELEVATED": "#434c5e",
+        "BG_HOVER": "#4c566a",
+        "BG_ACTIVE": "#4c566a",
+        "BORDER": "#434c5e",
+        "BORDER_LIGHT": "#4c566a",
+        "BORDER_STRONG": "#616e88",
+        "TEXT": "#eceff4",
+        "TEXT_DIM": "#d8dee9",
+        "TEXT_DIMMER": "#b6becc",
+        "ACCENT_PRIMARY": "#88c0d0",
+        "ACCENT_PRIMARY_DIM": "#5e94a5",
+        "ACCENT_PRIMARY_HOVER": "#9fd4e0",
+        "ACCENT_SECONDARY": "#b48ead",
+        "ACCENT_SUCCESS": "#a3be8c",
+        "ACCENT_WARNING": "#ebcb8b",
+        "ACCENT_DANGER": "#bf616a",
+        "ON_ACCENT": "#2e3440",
+        "USER_BG": "#333b4b",
+    },
+    "dracula": {
+        "label": "Dracula",
+        "BG": "#282a36",
+        "BG_SECONDARY": "#21222c",
+        "BG_PANEL": "#21222c",
+        "BG_ELEVATED": "#343746",
+        "BG_HOVER": "#3c3f52",
+        "BG_ACTIVE": "#44475a",
+        "BORDER": "#373a4a",
+        "BORDER_LIGHT": "#4b4f63",
+        "BORDER_STRONG": "#6272a4",
+        "TEXT": "#f8f8f2",
+        "TEXT_DIM": "#bdc0d0",
+        "TEXT_DIMMER": "#a0a1af",
+        "ACCENT_PRIMARY": "#bd93f9",
+        "ACCENT_PRIMARY_DIM": "#9a74d6",
+        "ACCENT_PRIMARY_HOVER": "#caa4ff",
+        "ACCENT_SECONDARY": "#ff79c6",
+        "ACCENT_SUCCESS": "#50fa7b",
+        "ACCENT_WARNING": "#f1fa8c",
+        "ACCENT_DANGER": "#ff5555",
+        "ON_ACCENT": "#1b1c25",
+        "USER_BG": "#2f3242",
+    },
+    "gruvbox": {
+        "label": "Gruvbox",
+        "BG": "#1d2021",
+        "BG_SECONDARY": "#282828",
+        "BG_PANEL": "#282828",
+        "BG_ELEVATED": "#32302f",
+        "BG_HOVER": "#3c3836",
+        "BG_ACTIVE": "#45403d",
+        "BORDER": "#3c3836",
+        "BORDER_LIGHT": "#504945",
+        "BORDER_STRONG": "#665c54",
+        "TEXT": "#ebdbb2",
+        "TEXT_DIM": "#bdae93",
+        "TEXT_DIMMER": "#a69781",
+        "ACCENT_PRIMARY": "#fabd2f",
+        "ACCENT_PRIMARY_DIM": "#d79921",
+        "ACCENT_PRIMARY_HOVER": "#ffd46b",
+        "ACCENT_SECONDARY": "#d3869b",
+        "ACCENT_SUCCESS": "#b8bb26",
+        "ACCENT_WARNING": "#fe8019",
+        "ACCENT_DANGER": "#fb4934",
+        "ON_ACCENT": "#1d2021",
+        "USER_BG": "#2c2a27",
+    },
+    "catppuccin": {
+        "label": "Catppuccin Mocha",
+        "BG": "#1e1e2e",
+        "BG_SECONDARY": "#181825",
+        "BG_PANEL": "#181825",
+        "BG_ELEVATED": "#313244",
+        "BG_HOVER": "#3a3d52",
+        "BG_ACTIVE": "#45475a",
+        "BORDER": "#313244",
+        "BORDER_LIGHT": "#45475a",
+        "BORDER_STRONG": "#585b70",
+        "TEXT": "#cdd6f4",
+        "TEXT_DIM": "#a6adc8",
+        "TEXT_DIMMER": "#959cb5",
+        "ACCENT_PRIMARY": "#89b4fa",
+        "ACCENT_PRIMARY_DIM": "#6c95e0",
+        "ACCENT_PRIMARY_HOVER": "#a4c4ff",
+        "ACCENT_SECONDARY": "#cba6f7",
+        "ACCENT_SUCCESS": "#a6e3a1",
+        "ACCENT_WARNING": "#f9e2af",
+        "ACCENT_DANGER": "#f38ba8",
+        "ON_ACCENT": "#11111b",
+        "USER_BG": "#24273a",
+    },
+    "solarized-light": {
+        "label": "Solarized Light",
+        "BG": "#fdf6e3",
+        "BG_SECONDARY": "#eee8d5",
+        "BG_PANEL": "#eee8d5",
+        "BG_ELEVATED": "#f4eddb",
+        "BG_HOVER": "#e9e2ce",
+        "BG_ACTIVE": "#e0d9c4",
+        "BORDER": "#d9d2be",
+        "BORDER_LIGHT": "#c9c2ae",
+        "BORDER_STRONG": "#93a1a1",
+        "TEXT": "#073642",
+        "TEXT_DIM": "#586e75",
+        "TEXT_DIMMER": "#4e6c72",
+        "ACCENT_PRIMARY": "#268bd2",
+        "ACCENT_PRIMARY_DIM": "#1f6fa8",
+        "ACCENT_PRIMARY_HOVER": "#3a9de0",
+        "ACCENT_SECONDARY": "#6c71c4",
+        "ACCENT_SUCCESS": "#2aa198",
+        "ACCENT_WARNING": "#b58900",
+        "ACCENT_DANGER": "#dc322f",
+        "ON_ACCENT": "#fdf6e3",
+        "USER_BG": "#e4ecf2",
+    },
+    "github-light": {
+        "label": "GitHub Light",
+        "BG": "#f6f8fa",
+        "BG_SECONDARY": "#ffffff",
+        "BG_PANEL": "#ffffff",
+        "BG_ELEVATED": "#f3f4f6",
+        "BG_HOVER": "#eaeef2",
+        "BG_ACTIVE": "#e4e8ed",
+        "BORDER": "#d0d7de",
+        "BORDER_LIGHT": "#bcc4cd",
+        "BORDER_STRONG": "#8c959f",
+        "TEXT": "#1f2328",
+        "TEXT_DIM": "#57606a",
+        "TEXT_DIMMER": "#686f78",
+        "ACCENT_PRIMARY": "#0969da",
+        "ACCENT_PRIMARY_DIM": "#0550ae",
+        "ACCENT_PRIMARY_HOVER": "#218bff",
+        "ACCENT_SECONDARY": "#8250df",
+        "ACCENT_SUCCESS": "#1a7f37",
+        "ACCENT_WARNING": "#9a6700",
+        "ACCENT_DANGER": "#cf222e",
+        "ON_ACCENT": "#ffffff",
+        "USER_BG": "#e7f0fb",
+    },
+    # «Акрил»: тёмное стекло. На Windows включается размытие фона окна
+    # (см. nemus/gui/acrylic.py), без него — обычная тёмно-синяя палитра.
+    "acrylic": {
+        "label": "Акрил",
+        "acrylic": "true",
+        "BG": "#202020",
+        "BG_SECONDARY": "#141414",
+        "BG_PANEL": "#1c1c1c",
+        "BG_ELEVATED": "#2c2c2c",
+        "BG_HOVER": "#303030",
+        "BG_ACTIVE": "#383838",
+        "BORDER": "#333333",
+        "BORDER_LIGHT": "#3d3d3d",
+        "BORDER_STRONG": "#5a5a5a",
+        "TEXT": "#f2f2f2",
+        "TEXT_DIM": "#b3b3b3",
+        "TEXT_DIMMER": "#999999",
+        "ACCENT_PRIMARY": "#60cdff",
+        "ACCENT_PRIMARY_DIM": "#3aa4d8",
+        "ACCENT_PRIMARY_HOVER": "#8adcff",
+        "ACCENT_SECONDARY": "#b9a4ff",
+        "ACCENT_SUCCESS": "#6ccb5f",
+        "ACCENT_WARNING": "#fce100",
+        "ACCENT_DANGER": "#ff99a4",
+        "ON_ACCENT": "#0a0a0a",
+        "USER_BG": "#2b2b2b",
     },
 }
 
@@ -137,7 +310,7 @@ BORDER_STRONG = "#3a4256"
 
 TEXT = "#e9edf5"
 TEXT_DIM = "#8b96aa"
-TEXT_DIMMER = "#565f73"
+TEXT_DIMMER = "#7b8293"
 
 ACCENT_PRIMARY = "#7cb6ff"
 ACCENT_PRIMARY_DIM = "#4a8fe0"
@@ -274,8 +447,100 @@ def apply_theme(name: str) -> str:
 def current_theme() -> str:
     return CURRENT_THEME
 
+
+def set_acrylic_transparency(percent: int) -> None:
+    """Задаёт прозрачность фона темы «Акрил» (0..95 %)."""
+    global ACRYLIC_TRANSPARENCY
+    ACRYLIC_TRANSPARENCY = max(0, min(95, int(percent)))
+
 FONT_FAMILY = "Inter, SF Pro Display, Segoe UI, -apple-system, sans-serif"
 FONT_FAMILY_MONO = "JetBrains Mono, SF Mono, Fira Code, Consolas, monospace"
+
+# ===========================================================================
+#  Токены размеров: отступы, радиусы, шрифты (единый масштаб для QSS)
+# ===========================================================================
+
+SPACE_XS = 4
+SPACE_SM = 6
+SPACE_MD = 8
+SPACE_LG = 10
+SPACE_XL = 12
+SPACE_2XL = 14
+SPACE_3XL = 16
+SPACE_4XL = 18
+SPACE_5XL = 20
+SPACE_6XL = 24
+
+RADIUS_XS = 4
+RADIUS_SM = 6
+RADIUS_MD = 8
+RADIUS_LG = 10
+RADIUS_XL = 12
+RADIUS_2XL = 14
+RADIUS_3XL = 16
+RADIUS_4XL = 18
+RADIUS_5XL = 24
+
+FONT_XS = 10
+FONT_SM = 11
+FONT_MD = 12
+FONT_BASE = 13
+FONT_LG = 14
+FONT_XL = 16
+FONT_2XL = 17
+FONT_3XL = 18
+FONT_4XL = 19
+
+_TOKEN_VALUES: dict[str, int] = {
+    "SPACE_XS": SPACE_XS, "SPACE_SM": SPACE_SM, "SPACE_MD": SPACE_MD,
+    "SPACE_LG": SPACE_LG, "SPACE_XL": SPACE_XL, "SPACE_2XL": SPACE_2XL,
+    "SPACE_3XL": SPACE_3XL, "SPACE_4XL": SPACE_4XL, "SPACE_5XL": SPACE_5XL,
+    "SPACE_6XL": SPACE_6XL,
+    "RADIUS_XS": RADIUS_XS, "RADIUS_SM": RADIUS_SM, "RADIUS_MD": RADIUS_MD,
+    "RADIUS_LG": RADIUS_LG, "RADIUS_XL": RADIUS_XL, "RADIUS_2XL": RADIUS_2XL,
+    "RADIUS_3XL": RADIUS_3XL, "RADIUS_4XL": RADIUS_4XL, "RADIUS_5XL": RADIUS_5XL,
+    "FONT_XS": FONT_XS, "FONT_SM": FONT_SM, "FONT_MD": FONT_MD,
+    "FONT_BASE": FONT_BASE, "FONT_LG": FONT_LG, "FONT_XL": FONT_XL,
+    "FONT_2XL": FONT_2XL, "FONT_3XL": FONT_3XL, "FONT_4XL": FONT_4XL,
+}
+
+#: шаблон QSS лежит отдельным файлом рядом с пакетом
+_STYLE_PATH = Path(__file__).resolve().parent / "styles" / "base.qss"
+_STYLE_TEMPLATE: str | None = None
+
+#: включено ли нативное размытие фона (ставит MainWindow после проверки ОС)
+ACRYLIC_BLUR = False
+
+#: прозрачность фона в теме «Акрил», % (0 — плотный фон, 95 — почти прозрачный)
+ACRYLIC_TRANSPARENCY = 60
+
+#: слои поверх подложки окна: (цвет, альфа). Панели затемняют стекло,
+#: поля и кнопки чуть светлее панелей, границы заметные
+_ACRYLIC_ALPHA: dict[str, tuple[str, float]] = {
+    "BG_SECONDARY": ("#000000", 0.18),
+    "BG_PANEL": ("#000000", 0.18),
+    "BG_ELEVATED": ("#ffffff", 0.07),
+    "BG_HOVER": ("#ffffff", 0.12),
+    "BG_ACTIVE": ("#ffffff", 0.16),
+    "BORDER": ("#ffffff", 0.12),
+    "BORDER_LIGHT": ("#ffffff", 0.20),
+    "BORDER_STRONG": ("#ffffff", 0.42),
+    "USER_BG": ("#ffffff", 0.10),
+}
+
+
+def is_acrylic(name: str | None = None) -> bool:
+    """True, если тема помечена как акриловая."""
+    key = name or CURRENT_THEME
+    return str(THEMES.get(key, {}).get("acrylic", "")) == "true"
+
+
+def _rgba(color: str, alpha: float) -> str:
+    """`#rrggbb` -> `rgba(r, g, b, a)` для полупрозрачных фонов QSS."""
+    c = QColor(color)
+    if not c.isValid():
+        return color
+    return f"rgba({c.red()}, {c.green()}, {c.blue()}, {alpha:.2f})"
 
 
 def _families(family_list: str) -> str:
@@ -288,32 +553,67 @@ def _families(family_list: str) -> str:
 # ===========================================================================
 
 _CHECK_PATH: str | None = None
+_ICON_PATHS: dict[str, str] = {}
 
 
-def _check_icon_path() -> str:
-    """Рисует галочку один раз и кладёт во временный файл (для QSS)."""
-    global _CHECK_PATH
-    if _CHECK_PATH and os.path.exists(_CHECK_PATH):
-        return _CHECK_PATH
-
-    path = os.path.join(tempfile.gettempdir(), "nemus_check.png")
+def _paint_icon(key: str, color: str, width: int, height: int, draw) -> str:
+    """Рисует маленькую иконку в цвете темы и отдаёт путь для QSS."""
+    safe = color.lstrip("#") or "current"
+    cache_key = f"{key}_{safe}"
+    cached = _ICON_PATHS.get(cache_key)
+    if cached and os.path.exists(cached):
+        return cached
+    path = os.path.join(tempfile.gettempdir(), f"nemus_{cache_key}.png")
     try:
-        pm = QPixmap(28, 28)
+        pm = QPixmap(width, height)
         pm.fill(Qt.GlobalColor.transparent)
         p = QPainter(pm)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        pen = QPen(QColor("#0a0d14"), 3)
+        pen = QPen(QColor(color), 2.6)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         p.setPen(pen)
-        p.drawLine(QPointF(7, 14), QPointF(12, 19))
-        p.drawLine(QPointF(12, 19), QPointF(21, 9))
+        draw(p)
         p.end()
         pm.save(path, "PNG")
     except Exception:  # noqa: BLE001 — без QApplication картинка не создастся
         pass
-    _CHECK_PATH = path
+    _ICON_PATHS[cache_key] = path
     return path
+
+
+def _check_icon_path() -> str:
+    """Галочка в цвете текста на акценте (для QSS и любой темы)."""
+    global _CHECK_PATH
+    path = _paint_icon(
+        "check",
+        ON_ACCENT,
+        28,
+        28,
+        lambda p: (
+            p.drawLine(QPointF(7, 14), QPointF(12, 19)),
+            p.drawLine(QPointF(12, 19), QPointF(21, 9)),
+        ),
+    )
+    if os.path.exists(path):
+        _CHECK_PATH = path
+        return path
+    return _CHECK_PATH or ""
+
+
+def _chevron_icon_path(color: str, *, up: bool = False) -> str:
+    """Стрелка для выпадающих списков и полей с числом."""
+    points = (
+        ((8, 16), (14, 10), (20, 16))
+        if up
+        else ((8, 12), (14, 18), (20, 12))
+    )
+
+    def draw(p: QPainter) -> None:
+        p.drawLine(QPointF(*points[0]), QPointF(*points[1]))
+        p.drawLine(QPointF(*points[1]), QPointF(*points[2]))
+
+    return _paint_icon("up" if up else "down", color, 28, 28, draw)
 
 
 # ===========================================================================
@@ -322,610 +622,66 @@ def _check_icon_path() -> str:
 
 
 def qss() -> str:
-    """Возвращает таблицу стилей приложения (редизайн 2025)."""
+    """Собирает таблицу стилей из ``styles/base.qss`` и цветов текущей темы."""
+    global _STYLE_TEMPLATE
     check = _check_icon_path().replace("\\", "/")
+    arrow_down = _chevron_icon_path(TEXT_DIM).replace("\\", "/")
+    arrow_up = _chevron_icon_path(TEXT_DIM, up=True).replace("\\", "/")
     families = _families(FONT_FAMILY)
-    return f"""
-    * {{ margin: 0; padding: 0; outline: 0; }}
+    # полупрозрачные подложки считаем от палитры, чтобы светлая и
+    # пользовательские темы не тащили синий оттенок тёмной
+    accent_tint = _blend(ACCENT_PRIMARY, BG, 0.17)
+    accent_soft = _blend(ACCENT_PRIMARY, BG, 0.07)
+    accent_border = _blend(ACCENT_PRIMARY, BG, 0.44)
+    danger_tint = _blend(ACCENT_DANGER, BG, 0.17)
+    danger_soft = _blend(ACCENT_DANGER, BG, 0.10)
+    danger_border = _blend(ACCENT_DANGER, BG, 0.50)
+    success_tint = _blend(ACCENT_SUCCESS, BG, 0.14)
+    success_border = _blend(ACCENT_SUCCESS, BG, 0.40)
 
-    QWidget {{
-        background: {BG};
-        color: {TEXT};
-        font-family: {families};
-        font-size: 13px;
-    }}
-
-    QLabel {{ background: transparent; color: {TEXT}; }}
-
-    /* Заголовки */
-    #HeaderLabel {{
-        font-size: 19px;
-        font-weight: 700;
-        letter-spacing: -0.2px;
-        color: {TEXT};
-        background: transparent;
-    }}
-    #SubLabel {{
-        font-size: 11px;
-        color: {TEXT_DIMMER};
-        background: transparent;
-        letter-spacing: 0.3px;
-    }}
-    #SectionLabel {{
-        font-size: 10px;
-        font-weight: 700;
-        letter-spacing: 1.8px;
-        color: {TEXT_DIMMER};
-        background: transparent;
-    }}
-    #StateLabel {{
-        font-size: 12px;
-        font-weight: 600;
-        letter-spacing: 0.4px;
-        background: transparent;
-    }}
-    #ModelLabel {{
-        font-size: 11px;
-        color: {TEXT_DIMMER};
-        background: transparent;
-    }}
-    #StatusLine {{
-        font-size: 11px;
-        color: {TEXT_DIM};
-        background: transparent;
-        line-height: 1.5;
-    }}
-    #AttachLabel {{
-        background: {BG_ACTIVE};
-        border: 1px solid {BORDER};
-        border-radius: 9px;
-        padding: 5px 10px;
-        color: {TEXT_DIM};
-        font-size: 11px;
-    }}
-    QListWidget#PaletteList {{
-        background: {BG_ELEVATED};
-        border: 1px solid {BORDER};
-        border-radius: 10px;
-        padding: 4px;
-        outline: 0;
-    }}
-
-    /* Карточки / панели */
-    #Sidebar {{
-        background: {BG_SECONDARY};
-        border: 1px solid {BORDER};
-        border-radius: 18px;
-    }}
-    #Card {{
-        background: {BG_SECONDARY};
-        border: 1px solid {BORDER};
-        border-radius: 16px;
-    }}
-    #ChatView {{
-        background: {BG_SECONDARY};
-        border: 1px solid {BORDER};
-        border-radius: 18px;
-        padding: 6px 10px;
-    }}
-    #Divider {{
-        background: {BORDER};
-        border: none;
-        max-height: 1px;
-        min-height: 1px;
-    }}
-
-    /* Диалоги в отдельном окне: тёмный фон окна, карточка со списком
-       и отдельная панель действий — чтобы строки не сливались с кнопками */
-    #SessionsDialog {{
-        background: {BG_SECONDARY};
-        border: none;
-    }}
-    #SessionCard {{
-        background: {BG};
-        border: 1px solid {BORDER};
-        border-radius: 12px;
-    }}
-    QListWidget#SessionList {{
-        background: transparent;
-        border: none;
-        outline: 0;
-        padding: 3px;
-    }}
-    QListWidget#HFList {{
-        background: {BG_ELEVATED};
-        border: 1px solid {BORDER};
-        border-radius: 10px;
-        padding: 4px;
-        outline: 0;
-        font-size: 12px;
-    }}
-    QListWidget#HFList::item {{
-        padding: 6px 8px;
-        border-radius: 7px;
-    }}
-    QListWidget#HFList::item:selected {{
-        background: rgba(124, 182, 255, 0.16);
-        color: {TEXT};
-    }}
-    QListWidget::item {{
-        padding: 7px 8px;
-        border-radius: 8px;
-        color: {TEXT_DIM};
-        background: transparent;
-    }}
-    QListWidget::item:hover {{
-        background: {BG_ACTIVE};
-        color: {TEXT};
-    }}
-    QListWidget::item:selected {{
-        background: rgba(124, 182, 255, 0.16);
-        color: {TEXT};
-    }}
-    #SessionBar {{
-        background: {BG_ACTIVE};
-        border: 1px solid {BORDER};
-        border-radius: 12px;
-        padding: 4px;
-    }}
-
-    /* Ввод */
-    QLineEdit, QSpinBox, QComboBox, QTextEdit {{
-        background: {BG_ELEVATED};
-        color: {TEXT};
-        border: 1px solid {BORDER};
-        border-radius: 10px;
-        padding: 9px 12px;
-        selection-background-color: {ACCENT_PRIMARY_DIM};
-        selection-color: #ffffff;
-        font-size: 13px;
-    }}
-    QLineEdit:hover, QSpinBox:hover, QComboBox:hover, QTextEdit:hover {{
-        border-color: {BORDER_LIGHT};
-    }}
-    QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QTextEdit:focus {{
-        border: 1px solid {ACCENT_PRIMARY};
-    }}
-
-    /* Пилюля ввода */
-    #InputPill {{
-        background: {BG_ELEVATED};
-        border: 1px solid {BORDER};
-        border-radius: 24px;
-    }}
-    #InputPill[active="true"] {{
-        border: 1px solid {ACCENT_PRIMARY};
-    }}
-    QLineEdit#PillInput {{
-        background: transparent;
-        border: none;
-        padding: 12px 4px 12px 18px;
-        font-size: 14px;
-        color: {TEXT};
-    }}
-    QPushButton#SendButton {{
-        background: {ACCENT_PRIMARY};
-        color: {ON_ACCENT};
-        border: none;
-        border-radius: 18px;
-        font-size: 16px;
-        font-weight: 800;
-        padding: 0;
-        min-height: 0;
-    }}
-    QPushButton#SendButton:hover {{ background: {ACCENT_PRIMARY_HOVER}; }}
-    QPushButton#SendButton:pressed {{ background: {ACCENT_PRIMARY_DIM}; }}
-    QPushButton#SendButton:disabled {{
-        background: {BG_ACTIVE};
-        color: {TEXT_DIMMER};
-    }}
-
-    /* QComboBox */
-    QComboBox::drop-down {{ border: none; width: 26px; background: transparent; }}
-    QComboBox::down-arrow {{ image: none; }}
-    QComboBox QAbstractItemView {{
-        background: {BG_ELEVATED};
-        border: 1px solid {BORDER_LIGHT};
-        border-radius: 10px;
-        padding: 6px;
-        color: {TEXT};
-        outline: 0;
-    }}
-    QComboBox QAbstractItemView::item {{
-        padding: 8px 10px;
-        border-radius: 6px;
-        min-height: 22px;
-    }}
-    QComboBox QAbstractItemView::item:selected {{
-        background: {ACCENT_PRIMARY_DIM};
-        color: #ffffff;
-    }}
-
-    /* Кнопки */
-    QPushButton {{
-        background: {BG_ELEVATED};
-        color: {TEXT};
-        border: 1px solid {BORDER};
-        border-radius: 11px;
-        padding: 9px 16px;
-        min-height: 20px;
-        font-size: 13px;
-        font-weight: 500;
-    }}
-    QPushButton:hover {{ background: {BG_HOVER}; border-color: {BORDER_LIGHT}; }}
-    QPushButton:pressed {{ background: {BG_ACTIVE}; }}
-    QPushButton:disabled {{
-        color: {TEXT_DIMMER};
-        background: {BG_SECONDARY};
-        border-color: {BORDER};
-    }}
-
-    QPushButton#Primary {{
-        background: {ACCENT_PRIMARY};
-        color: {ON_ACCENT};
-        border: none;
-        border-radius: 12px;
-        padding: 12px 20px;
-        font-size: 13px;
-        font-weight: 700;
-    }}
-    QPushButton#Primary:hover {{ background: {ACCENT_PRIMARY_HOVER}; }}
-    QPushButton#Primary:pressed {{ background: {ACCENT_PRIMARY_DIM}; }}
-    QPushButton#Primary:disabled {{ background: {BG_ACTIVE}; color: {TEXT_DIMMER}; }}
-    QPushButton#Primary:checked {{ background: {ACCENT_PRIMARY_DIM}; color: #ffffff; }}
-
-    QPushButton#Ghost {{
-        background: transparent;
-        border: 1px solid {BORDER};
-        color: {TEXT_DIM};
-        font-weight: 500;
-    }}
-    QPushButton#Ghost:hover {{
-        border-color: {ACCENT_PRIMARY};
-        color: {ACCENT_PRIMARY};
-        background: rgba(124, 182, 255, 0.06);
-    }}
-    QPushButton#Ghost:checked {{
-        border-color: {ACCENT_PRIMARY};
-        color: {ACCENT_PRIMARY};
-        background: rgba(124, 182, 255, 0.14);
-    }}
-
-    QPushButton#Danger {{
-        background: rgba(255, 117, 117, 0.10);
-        border: 1px solid rgba(255, 117, 117, 0.55);
-        color: {ACCENT_DANGER};
-    }}
-    QPushButton#Danger:hover {{ background: rgba(255, 117, 117, 0.20); }}
-
-    /* GroupBox */
-    QGroupBox {{
-        background: {BG_SECONDARY};
-        border: 1px solid {BORDER};
-        border-radius: 14px;
-        margin-top: 18px;
-        padding: 18px 16px 16px 16px;
-        font-weight: 600;
-    }}
-    QGroupBox::title {{
-        subcontrol-origin: margin;
-        subcontrol-position: top left;
-        left: 16px;
-        padding: 0 8px;
-        color: {TEXT_DIM};
-        font-size: 10px;
-        font-weight: 700;
-        letter-spacing: 1.6px;
-        text-transform: uppercase;
-    }}
-
-    /* Вкладки: компактные пилюли в цветах темы вместо светлых системных */
-    QTabWidget::pane {{
-        border: 1px solid {BORDER};
-        border-radius: 14px;
-        top: -1px;
-    }}
-    QTabBar::tab {{
-        background: transparent;
-        color: {TEXT_DIM};
-        border: 1px solid transparent;
-        border-radius: 9px;
-        padding: 6px 11px;
-        margin: 0 4px 6px 0;
-        font-size: 12px;
-        font-weight: 600;
-    }}
-    QTabBar::tab:hover {{ color: {TEXT}; background: {BG_ELEVATED}; }}
-    QTabBar::tab:selected {{
-        color: {TEXT};
-        background: {BG_SECONDARY};
-        border-color: {BORDER_LIGHT};
-    }}
-    QTabBar::scroller {{ width: 32px; }}
-
-    /* CheckBox */
-    QCheckBox {{ spacing: 10px; background: transparent; color: {TEXT}; font-size: 13px; }}
-    QCheckBox::indicator {{
-        width: 18px;
-        height: 18px;
-        border: 1.5px solid {BORDER_LIGHT};
-        border-radius: 5px;
-        background: {BG_ELEVATED};
-    }}
-    QCheckBox::indicator:hover {{ border-color: {ACCENT_PRIMARY}; }}
-    QCheckBox::indicator:checked {{
-        background: {ACCENT_PRIMARY};
-        border-color: {ACCENT_PRIMARY};
-        image: url({check});
-    }}
-
-    /* Ползунок: ручка больше дорожки, иначе её срезает по высоте */
-    QSlider {{ min-height: 24px; }}
-    QSlider::groove:horizontal {{
-        height: 6px;
-        background: {BG_ACTIVE};
-        border-radius: 3px;
-    }}
-    QSlider::sub-page:horizontal {{
-        background: {ACCENT_PRIMARY_DIM};
-        border-radius: 3px;
-    }}
-    QSlider::add-page:horizontal {{
-        background: {BG_ELEVATED};
-        border: 1px solid {BORDER};
-        border-radius: 3px;
-    }}
-    QSlider::handle:horizontal {{
-        width: 18px;
-        height: 18px;
-        margin: -6px 0;
-        border-radius: 9px;
-        background: {TEXT};
-        border: 1px solid {BG};
-    }}
-    QSlider::handle:horizontal:hover {{ background: {ACCENT_PRIMARY}; }}
-    QSlider::handle:horizontal:pressed {{
-        background: {ACCENT_PRIMARY};
-        border-color: {ACCENT_PRIMARY};
-    }}
-    QSlider:disabled::groove:horizontal {{ background: {BG_SECONDARY}; }}
-    QSlider:disabled::handle:horizontal {{ background: {TEXT_DIMMER}; }}
-
-    /* Строка скилла в настройках */
-    #SkillRow {{
-        background: {BG_SECONDARY};
-        border: 1px solid {BORDER};
-        border-radius: 12px;
-    }}
-    #SkillRow:hover {{ border-color: {BORDER_LIGHT}; }}
-    #SkillRow[state="off"] {{ background: {BG}; }}
-
-    /* Магазин скиллов: карточки и кнопка установки */
-    QDialog#SkillStore {{ background: {BG}; }}
-    #StoreTitle {{ font-size: 18px; font-weight: 700; }}
-    /* «Скиллы»/«Плагины» — разделы магазина; у вложенных вкладок нет второй рамки */
-    #StoreSections::pane {{ border: 1px solid {BORDER}; border-radius: 14px; }}
-    #StoreSections QTabWidget::pane {{ border: none; border-radius: 0; top: 0; }}
-    #StoreHint, #StoreStatus {{ color: {TEXT_DIM}; font-size: 12px; }}
-    /* заголовки групп в «Скачанных»: самостоятельные скиллы и скиллы плагинов */
-    #StoreGroup {{
-        color: {TEXT_DIM};
-        font-size: 12px;
-        font-weight: 600;
-        padding: 8px 2px 0 2px;
-    }}
-    #StoreCard {{
-        background: {BG_SECONDARY};
-        border: 1px solid {BORDER};
-        border-radius: 14px;
-    }}
-    #StoreCard:hover {{ border-color: {BORDER_LIGHT}; background: {BG_ELEVATED}; }}
-    #StoreCardTitle {{ font-size: 14px; font-weight: 600; }}
-    #StoreCardMeta {{ color: {TEXT_DIM}; font-size: 11px; }}
-    #StoreCardDesc {{ color: {TEXT}; font-size: 12px; }}
-    #StoreCardFiles {{ color: {TEXT_DIMMER}; font-size: 11px; }}
-    #StoreCardBadge {{
-        color: {ACCENT_SUCCESS};
-        font-size: 11px;
-        border: 1px solid rgba(94, 234, 165, 0.35);
-        border-radius: 8px;
-        padding: 1px 7px;
-    }}
-    #StoreInstalledMark {{ color: {ACCENT_SUCCESS}; font-size: 18px; font-weight: 700; }}
-    /* «⟳» на карточке скачанного скилла: тихая, синеет при наведении */
-    QPushButton#StoreUpdate {{
-        background: transparent;
-        color: {TEXT_DIM};
-        border: 1px solid transparent;
-        border-radius: 17px;
-        font-size: 16px;
-        padding: 0;
-    }}
-    QPushButton#StoreUpdate:hover {{
-        background: rgba(124, 182, 255, 0.14);
-        color: {ACCENT_PRIMARY};
-        border-color: rgba(124, 182, 255, 0.45);
-    }}
-
-    /* «×» на карточке скачанного скилла: тихая, краснеет при наведении */
-    QPushButton#StoreRemove {{
-        background: transparent;
-        color: {TEXT_DIM};
-        border: 1px solid transparent;
-        border-radius: 17px;
-        font-size: 17px;
-        font-weight: 600;
-        padding: 0;
-    }}
-    QPushButton#StoreRemove:hover {{
-        background: rgba(255, 117, 117, 0.14);
-        color: {ACCENT_DANGER};
-        border-color: rgba(255, 117, 117, 0.45);
-    }}
-    QPushButton#StoreInstall {{
-        background: {BG_ELEVATED};
-        color: {ACCENT_PRIMARY};
-        border: 1px solid {BORDER_LIGHT};
-        border-radius: 17px;
-        font-size: 18px;
-        font-weight: 600;
-        padding: 0;
-    }}
-    QPushButton#StoreInstall:hover {{
-        background: {ACCENT_PRIMARY};
-        color: #0a0d14;
-        border-color: {ACCENT_PRIMARY};
-    }}
-    /* фильтр по репозиторию и порядок витрины */
-    QComboBox#StoreFilter {{
-        background: {BG_ELEVATED};
-        border: 1px solid {BORDER};
-        border-radius: 10px;
-        padding: 7px 10px;
-        font-size: 13px;
-        min-height: 20px;
-    }}
-    QComboBox#StoreFilter:hover {{ border-color: {BORDER_LIGHT}; }}
-    QComboBox#StoreFilter:focus {{ border-color: {ACCENT_PRIMARY}; }}
-    QPushButton#StoreInstall:disabled {{ color: {TEXT_DIMMER}; background: {BG_ELEVATED}; }}
-    /* галочка важнее серого «выключено»: установленный скилл зелёный */
-    QPushButton#StoreInstall[installed="true"],
-    QPushButton#StoreInstall[installed="true"]:disabled {{
-        color: {ACCENT_SUCCESS};
-        border-color: rgba(94, 234, 165, 0.45);
-    }}
-
-    /* Подробности скилла: раскрываются по клику на описание, в ширину строки */
-    #SkillDetail {{
-        background: {BG};
-        border: 1px solid {BORDER};
-        border-left: 2px solid {ACCENT_SECONDARY};
-        border-radius: 8px;
-    }}
-
-    /* Карточка MCP-сервера */
-    #MCPCard {{
-        background: {BG_SECONDARY};
-        border: 1px solid {BORDER};
-        border-radius: 14px;
-    }}
-    #MCPCard:hover {{
-        border-color: {BORDER_LIGHT};
-    }}
-    #MCPCard[probe="ok"] {{
-        border-color: rgba(94, 234, 165, 0.45);
-    }}
-    #MCPCard[probe="fail"] {{
-        border-color: rgba(255, 117, 117, 0.45);
-    }}
-    #MCPCard #MCPCardForm {{
-        background: transparent;
-        border: none;
-    }}
-    #MCPCard QLabel#DotLabel {{
-        font-size: 13px;
-        background: transparent;
-    }}
-
-    /* Сворачиваемые темы настроек модуля */
-    QPushButton#SectionHeader {{
-        text-align: left;
-        background: transparent;
-        border: none;
-        border-radius: 8px;
-        padding: 8px 6px;
-        font-size: 13px;
-        font-weight: 600;
-        color: {TEXT_DIM};
-    }}
-    QPushButton#SectionHeader:hover {{
-        background: rgba(124, 182, 255, 0.06);
-        color: {TEXT};
-    }}
-    QPushButton#SectionHeader:checked {{ color: {TEXT}; }}
-
-    /* Карточки выбранных файлов в настройках модуля */
-    #FileCard {{
-        background: {BG_SECONDARY};
-        border: 1px solid {BORDER};
-        border-radius: 12px;
-    }}
-    #FileCard:hover {{ border-color: {BORDER_LIGHT}; }}
-    #FileCardTitle {{
-        font-size: 13px;
-        font-weight: 600;
-        background: transparent;
-    }}
-    #FileCardPath {{
-        color: {TEXT_DIMMER};
-        font-size: 11px;
-        background: transparent;
-    }}
-    #FileCardEmpty {{
-        color: {TEXT_DIMMER};
-        font-size: 12px;
-        border: 1px dashed {BORDER};
-        border-radius: 12px;
-        padding: 14px;
-    }}
-    QPushButton#FileCardRemove {{
-        background: transparent;
-        color: {TEXT_DIM};
-        border: 1px solid transparent;
-        border-radius: 13px;
-        font-size: 14px;
-        font-weight: 600;
-        padding: 0;
-    }}
-    QPushButton#FileCardRemove:hover {{
-        background: rgba(255, 117, 117, 0.16);
-        border-color: rgba(255, 117, 117, 0.5);
-        color: {ACCENT_DANGER};
-    }}
-
-    /* Скроллбары */
-    QScrollBar:vertical {{
-        background: transparent;
-        width: 12px;
-        margin: 6px 2px 6px 0;
-    }}
-    QScrollBar::handle:vertical {{
-        background: {BORDER_STRONG};
-        border-radius: 5px;
-        min-height: 40px;
-    }}
-    QScrollBar::handle:vertical:hover {{ background: {TEXT_DIM}; }}
-    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
-    QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
-        background: transparent;
-    }}
-
-    QScrollBar:horizontal {{
-        background: transparent;
-        height: 12px;
-        margin: 0 6px 3px 6px;
-    }}
-    QScrollBar::handle:horizontal {{
-        background: {BORDER_STRONG};
-        border-radius: 5px;
-        min-width: 40px;
-    }}
-    QScrollBar::handle:horizontal:hover {{ background: {TEXT_DIM}; }}
-    QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; }}
-
-    /* Диалоги */
-    QDialog {{ background: {BG}; }}
-
-    /* ToolTip */
-    QToolTip {{
-        background: {BG_ELEVATED};
-        color: {TEXT};
-        border: 1px solid {BORDER_LIGHT};
-        border-radius: 6px;
-        padding: 6px 8px;
-        font-size: 12px;
-    }}
-    """
+    if _STYLE_TEMPLATE is None:
+        _STYLE_TEMPLATE = _STYLE_PATH.read_text(encoding="utf-8")
+    acrylic_on = ACRYLIC_BLUR and is_acrylic()
+    context: dict[str, object] = {key: globals()[key] for key in PALETTE_KEYS}
+    # в акриле обычные QWidget не красят фон, подложку даёт только окно
+    context["WIDGET_BG"] = "transparent" if acrylic_on else BG
+    acrylic_extra = ""
+    # без размытия под окном ничего нет, поэтому тема остаётся непрозрачной
+    if acrylic_on:
+        for key, (color, alpha) in _ACRYLIC_ALPHA.items():
+            context[key] = _rgba(color, alpha)
+        # как в macOS: боковая панель стеклянная, область чтения почти плотная
+        window_bg = _rgba("#1e1e1e", 0.90 - 0.40 * ACRYLIC_TRANSPARENCY / 100.0)
+        content_bg = _rgba("#1e1e1e", 0.80)
+        # диалоги и всплывающие окна непрозрачные: у них нет своего размытия
+        acrylic_extra = f"""
+            QMainWindow {{ background: {window_bg}; }}
+            #Sidebar {{ background: transparent; }}
+            #ChatView {{ background: {content_bg}; }}
+            QDialog {{ background: {BG}; }}
+            QComboBox QAbstractItemView, QToolTip, QMenu {{
+                background: {BG_ELEVATED};
+                border: 1px solid {BORDER_LIGHT};
+            }}
+        """
+    context.update(
+        acrylic_extra=acrylic_extra,
+        check=check,
+        arrow_down=arrow_down,
+        arrow_up=arrow_up,
+        families=families,
+        accent_tint=accent_tint,
+        accent_soft=accent_soft,
+        accent_border=accent_border,
+        danger_tint=danger_tint,
+        danger_soft=danger_soft,
+        danger_border=danger_border,
+        success_tint=success_tint,
+        success_border=success_border,
+    )
+    for token, value in _TOKEN_VALUES.items():
+        context[token] = f"{value}px"
+    return Template(_STYLE_TEMPLATE).safe_substitute(context)
 
 
 __all__ = [
@@ -954,6 +710,13 @@ __all__ = [
     "STATE_COLORS",
     "FONT_FAMILY",
     "FONT_FAMILY_MONO",
+    "SPACE_XS", "SPACE_SM", "SPACE_MD", "SPACE_LG", "SPACE_XL",
+    "SPACE_2XL", "SPACE_3XL", "SPACE_4XL", "SPACE_5XL", "SPACE_6XL",
+    "RADIUS_XS", "RADIUS_SM", "RADIUS_MD", "RADIUS_LG", "RADIUS_XL",
+    "RADIUS_2XL", "RADIUS_3XL", "RADIUS_4XL", "RADIUS_5XL",
+    "FONT_XS", "FONT_SM", "FONT_MD", "FONT_BASE", "FONT_LG",
+    "FONT_XL", "FONT_2XL", "FONT_3XL", "FONT_4XL",
+    "_STYLE_PATH",
     "THEMES",
     "THEMES_DIR",
     "PALETTE_KEYS",
@@ -961,7 +724,10 @@ __all__ = [
     "external_themes",
     "apply_theme",
     "current_theme",
+    "set_acrylic_transparency",
     "qss",
+    "ACRYLIC_BLUR",
+    "is_acrylic",
     "_families",
     "_check_icon_path",
 ]

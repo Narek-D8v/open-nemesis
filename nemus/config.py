@@ -73,6 +73,10 @@ class AssistantConfig(BaseModel):
     simple_tool_limit: int = 6
     #: сколько символов истории уходит модели в простом режиме
     simple_history_chars: int = 12000
+    #: маленькая модель после ответа на задачу-создание один раз проверяет
+    #: себя по задаче и исправляет ошибки (поднимает качество до уровня
+    #: больших моделей ценой одного короткого запроса)
+    simple_self_check: bool = True
     #: файл с дополнительным системным промптом; правки подхватываются
     #: без перезапуска (читается по времени изменения)
     prompt_file: str = ""
@@ -177,6 +181,11 @@ class LLMConfig(BaseModel):
     auto_free_limit: int = 3
     #: модель для коротких светских ответов; пусто — default_model
     fast_model: str = ""
+    #: роутинг по сложности: простые вопросы — лёгкой модели, код и
+    #: рассуждения — старшей (default_model)
+    routing_enabled: bool = True
+    #: модель для простых вопросов (пусто — fast_model, затем default_model)
+    simple_model: str = ""
     #: потолок ответа быстрого пути: короткая реплика, а не простыня
     fast_max_tokens: int = 300
     #: таймаут быстрого пути, сек: лучше быстро уйти в резерв, чем ждать 120 с
@@ -329,6 +338,16 @@ class CompanionConfig(BaseModel):
     quiet_hours_end: str = "08:00"
 
 
+class VoiceIdConfig(BaseModel):
+    """Локальный отпечаток голоса владельца (WeSpeaker ResNet34 ONNX)."""
+
+    enabled: bool = True
+    model_path: str = "data/models/voiceid/model_quantized.onnx"
+    profile_path: str = "data/voice_id.json"
+    #: 0 — порог берётся из профиля (калибруется по 3 фразам при записи)
+    threshold: float = 0.0
+
+
 class VoiceConfig(BaseModel):
     enabled: bool = True
     wake_word: WakeWordConfig = Field(default_factory=WakeWordConfig)
@@ -338,6 +357,7 @@ class VoiceConfig(BaseModel):
     companion: CompanionConfig = Field(default_factory=CompanionConfig)
     barge_in: bool = True
     noise: NoiseConfig = Field(default_factory=NoiseConfig)
+    voice_id: VoiceIdConfig = Field(default_factory=VoiceIdConfig)
 
 
 class AutopilotRule(BaseModel):
@@ -654,6 +674,8 @@ class StickersConfig(BaseModel):
 class GUIConfig(BaseModel):
     #: dark | light | tokyonight | имя файла из data/themes/*.json
     theme: str = "dark"
+    #: прозрачность фона темы «Акрил», % (0 — плотный фон, 95 — почти прозрачный)
+    acrylic_transparency: int = 60
     #: держать окно поверх других окон
     always_on_top: bool = False
     start_minimized: bool = False
@@ -661,6 +683,23 @@ class GUIConfig(BaseModel):
     language: str = "ru"
     #: переопределение горячих клавиш: действие → последовательность
     keybinds: dict[str, str] = Field(default_factory=dict)
+
+
+class AvatarConfig(BaseModel):
+    """Окно персонажа (аватар) поверх остальных окон.
+
+    ``mode``: ``sprites`` (2D-спрайты PNG/WebP/APNG), ``skeleton``
+    (2D-скелет без SDK) или ``3d`` (отдельный процесс WebGL/Three.js).
+    """
+
+    enabled: bool = False
+    mode: str = "3d"
+    size: int = 280
+    opacity: float = 1.0
+    #: VRM/GLB/GLTF для режима 3d; по умолчанию — модель Немуси
+    model_path: str = "data/avatar/models/Nemesis.vrm"
+    #: папка со спрайтами состояний для режима sprites
+    sprites_dir: str = "data/avatar/sprites"
 
 
 class LoggingConfig(BaseModel):
@@ -768,6 +807,15 @@ class SchedulerConfig(BaseModel):
     retry_delay_minutes: int = 10
 
 
+class ScenariosConfig(BaseModel):
+    """Сценарии («команды»): триггер → условие → действие."""
+
+    enabled: bool = True
+    state_file: str = "data/scenarios.json"
+    #: как часто проверять расписание сценариев, секунд
+    poll_seconds: int = 10
+
+
 class Config(BaseModel):
     assistant: AssistantConfig = Field(default_factory=AssistantConfig)
     character: CharacterConfig = Field(default_factory=CharacterConfig)
@@ -782,6 +830,7 @@ class Config(BaseModel):
     rituals: RitualsConfig = Field(default_factory=RitualsConfig)
     stickers: StickersConfig = Field(default_factory=StickersConfig)
     gui: GUIConfig = Field(default_factory=GUIConfig)
+    avatar: AvatarConfig = Field(default_factory=AvatarConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     autopilot: AutopilotConfig = Field(default_factory=AutopilotConfig)
     healing: HealingConfig = Field(default_factory=HealingConfig)
@@ -791,6 +840,7 @@ class Config(BaseModel):
     telemetry: TelemetryConfig = Field(default_factory=TelemetryConfig)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
     scheduler: SchedulerConfig = Field(default_factory=SchedulerConfig)
+    scenarios: ScenariosConfig = Field(default_factory=ScenariosConfig)
 
 
 # --------------------------------------------------------------------------

@@ -15,9 +15,9 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/Narek-D8v/Nemesis-desktop"
-Repository = "https://github.com/Narek-D8v/Nemesis-desktop"
-Issues = "https://github.com/Narek-D8v/Nemesis-desktop/issues"
+Homepage = "https://github.com/Narek-D8v/open-nemesis"
+Repository = "https://github.com/Narek-D8v/open-nemesis"
+Issues = "https://github.com/Narek-D8v/open-nemesis/issues"
 
 [project.scripts]
 nemus = "nemus.app:main"

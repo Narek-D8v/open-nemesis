@@ -5,6 +5,7 @@ from PyInstaller.utils.hooks import collect_all
 datas = [('nemus/voice/_rnnoise/rnnoise.dll', 'nemus/voice/_rnnoise'),
          ('nemus/skills', 'nemus/skills'),
          ('nemus/core/webapp/index.html', 'nemus/core/webapp'),
+         ('nemus/gui/styles/base.qss', 'nemus/gui/styles'),
          # образец конфига для первой установки (bootstrap ищет его рядом с exe
          # и в _internal)
          ('config/config.example.yaml', 'config')]

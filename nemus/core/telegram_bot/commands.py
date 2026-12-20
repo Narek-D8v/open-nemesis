@@ -850,6 +850,21 @@ class CommandsMixin:
         )
 
 
+    async def _cmd_restart(self, update: Any, context: Any) -> None:
+        """Перезапускает Telegram-бота: headless-демон или Немусю в GUI."""
+        if not self._authorized(update):
+            await self._deny(update)
+            return
+        if getattr(self, "_restarting", False):
+            await update.message.reply_text("Перезапуск уже идёт, подожди немного.")
+            return
+        await update.message.reply_text(
+            "♻️ Перезапускаю бота… Вернусь через несколько секунд."
+        )
+        if not self.request_restart():
+            await update.message.reply_text("Не удалось начать перезапуск.")
+
+
     async def _cmd_stop(self, update: Any, context: Any) -> None:
         if not self._authorized(update):
             await self._deny(update)

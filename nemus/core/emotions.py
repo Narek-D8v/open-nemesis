@@ -585,16 +585,43 @@ class EmotionStore:
             self.state = EmotionState.from_dict(data)
 
     def _save_locked(self) -> None:
+        payload = json.dumps(asdict(self.state), ensure_ascii=False, indent=2)
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_name(self.path.name + ".tmp")
-            tmp.write_text(
-                json.dumps(asdict(self.state), ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            tmp.replace(self.path)
         except OSError as exc:
             logger.warning(f"Эмоции: не удалось сохранить состояние: {exc}")
+            return
+        # уникальное имя tmp: GUI и демон могут писать одновременно
+        tmp = self.path.with_name(
+            f"{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        try:
+            tmp.write_text(payload, encoding="utf-8")
+        except OSError as exc:
+            logger.warning(f"Эмоции: не удалось сохранить состояние: {exc}")
+            return
+        # На Windows замена может временно не удаться: файл держит другой
+        # процесс (читатель, антивирус, демон) — пробуем ещё раз с паузой.
+        last_exc: OSError | None = None
+        for attempt in range(6):
+            try:
+                os.replace(tmp, self.path)
+                return
+            except OSError as exc:
+                last_exc = exc
+                time.sleep(0.04 * (attempt + 1))
+        # Запасной путь: перезаписать файл напрямую, чтобы не терять состояние.
+        try:
+            self.path.write_text(payload, encoding="utf-8")
+            last_exc = None
+        except OSError as exc:
+            last_exc = exc
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        if last_exc is not None:
+            logger.warning(f"Эмоции: не удалось сохранить состояние: {last_exc}")
 
     def claim_reach_out(
         self, *, now: float | None = None, ttl: float = 180.0

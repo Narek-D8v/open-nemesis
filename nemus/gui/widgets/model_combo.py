@@ -48,29 +48,31 @@ _POPUP_QSS = f"""
 QWidget {{
     background: {BG_ELEVATED};
     border: 1px solid {BORDER_LIGHT};
-    border-radius: 10px;
+    border-radius: 12px;
     font-family: {FONT_FAMILY};
     color: {TEXT};
 }}
 QLineEdit#ModelSearch {{
     background: {BG_HOVER};
     border: 1px solid {BORDER_LIGHT};
-    border-radius: 8px;
-    padding: 7px 10px;
+    border-radius: 9px;
+    padding: 8px 11px;
     font-size: 13px;
 }}
 QLineEdit#ModelSearch:focus {{ border-color: {ACCENT_PRIMARY}; }}
 QPushButton#ModelFilter {{
     background: transparent;
     border: 1px solid {BORDER_LIGHT};
-    border-radius: 8px;
-    padding: 4px 10px;
+    border-radius: 9px;
+    padding: 5px 11px;
     color: {TEXT_DIM};
     font-size: 12px;
 }}
+QPushButton#ModelFilter:hover {{ background: {BG_HOVER}; color: {TEXT}; }}
 QPushButton#ModelFilter:checked {{
     border-color: {ACCENT_PRIMARY};
     color: {ACCENT_PRIMARY};
+    background: {BG_HOVER};
 }}
 QListView#ModelList {{
     background: transparent;
@@ -79,8 +81,8 @@ QListView#ModelList {{
     font-size: 13px;
 }}
 QListView#ModelList::item {{
-    padding: 5px 8px;
-    border-radius: 6px;
+    padding: 6px 9px;
+    border-radius: 7px;
 }}
 QListView#ModelList::item:hover {{ background: {BG_HOVER}; }}
 QListView#ModelList::item:selected {{ background: {BG_HOVER}; color: {TEXT}; }}

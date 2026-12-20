@@ -18,8 +18,10 @@ GUI, и остаётся на связи, пока живёт процесс. В
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import signal
+import sys
 import threading
 import time
 from pathlib import Path
@@ -29,6 +31,7 @@ from nemus.config import Config, get_config, load_config
 from nemus.core.factory import Core, build_core
 from nemus.core.llm import warm_up
 from nemus.core.telegram_bot import TelegramBot
+from nemus.utils.avatar_state import ensure_process, stop_process, write_state
 from nemus.utils.instance_lock import (
     acquire_headless_lock,
     gui_running,
@@ -73,6 +76,16 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--health",
         action="store_true",
         help="проверить heartbeat работающего бота (для Docker healthcheck)",
+    )
+    parser.add_argument(
+        "--no-voice",
+        action="store_true",
+        help="не слушать микрофон и слово активации в headless-режиме",
+    )
+    parser.add_argument(
+        "--no-avatar",
+        action="store_true",
+        help="не показывать окно аватара в headless-режиме",
     )
     return parser.parse_args(argv)
 
@@ -224,6 +237,36 @@ def _forward_module_event(bot: TelegramBot, event: Any) -> None:
         )
 
 
+def _avatar_allowed(config: Config, args: argparse.Namespace) -> bool:
+    """Можно ли показывать окно аватара на этой машине."""
+    if not config.avatar.enabled or args.no_avatar:
+        return False
+    if sys.platform != "win32" and not (
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    ):
+        logger.info("Аватар включён, но графического дисплея нет — пропускаю.")
+        return False
+    if importlib.util.find_spec("PySide6") is None:
+        logger.warning("Аватар включён, но PySide6 не установлен.")
+        return False
+    return True
+
+
+def _ensure_avatar(config: Config, args: argparse.Namespace) -> bool:
+    """Поднимает отдельный процесс окна аватара (если ещё не запущен)."""
+    if not _avatar_allowed(config, args):
+        return False
+    config_arg = str(args.config.resolve()) if args.config is not None else None
+    try:
+        ok = ensure_process(config_arg)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"Аватар не запущен: {exc}")
+        return False
+    if not ok:
+        logger.warning("Аватар не запущен.")
+    return ok
+
+
 def main(argv: list[str] | None = None) -> int:
     """Точка входа headless-бота. Возвращает код выхода процесса."""
     config, args = _load(argv)
@@ -245,6 +288,12 @@ def main(argv: list[str] | None = None) -> int:
         logger.error(f"Нет свежего heartbeat ({path}) — бот не работает.")
         return 1
 
+    # Аватар — отдельный процесс: поднимаем его сразу, даже если сам бот
+    # уже запущен в другом экземпляре или открыт GUI.
+    early_avatar = _ensure_avatar(config, args)
+    if early_avatar:
+        logger.info("Аватар запущен отдельным окном (демон).")
+
     # Если открыт GUI, headless не нужен: два ядра поднимают два экземпляра
     # игрового бота с одним ником, и они выкидывают друг друга из мира.
     gui_pid = gui_running()
@@ -263,7 +312,36 @@ def main(argv: list[str] | None = None) -> int:
     logger.info("Запуск Telegram-бота без GUI…")
     core: Core | None = None
     bot: TelegramBot | None = None
+    voice: Any = None
+    avatar_on = False
+    avatar_last_state = "idle"
     stop = threading.Event()
+
+    def _avatar_send(state: str) -> None:
+        """Пишет состояние персонажа в общий файл — его читает окно аватара."""
+        nonlocal avatar_last_state
+        avatar_last_state = str(state or "idle")
+        if avatar_on:
+            write_state(avatar_last_state)
+
+    def _start_avatar() -> None:
+        """Окно персонажа без GUI: если avatar.enabled в настройках."""
+        nonlocal avatar_on
+        if not _ensure_avatar(config, args):
+            return
+        avatar_on = True
+        write_state(avatar_last_state)
+
+        def _heartbeat() -> None:
+            while not stop.wait(2.5):
+                if avatar_on:
+                    write_state(avatar_last_state)
+
+        threading.Thread(
+            target=_heartbeat, name="avatar-heartbeat", daemon=True
+        ).start()
+        if not early_avatar:
+            logger.info("Аватар запущен отдельным окном (демон).")
     _install_signals(stop)
     acquire_headless_lock()
 
@@ -314,6 +392,26 @@ def main(argv: list[str] | None = None) -> int:
             _write_health(health)
         except OSError as exc:
             logger.warning(f"Не удалось записать heartbeat {health}: {exc}")
+
+        _start_avatar()
+        if config.voice.wake_word.enabled and config.voice.enabled and not args.no_voice:
+            # Демон тоже слушает «Немуся» и другие слова активации: команда
+            # уходит агенту, ответ озвучивается. Без микрофона просто
+            # пишется предупреждение в лог, бот работает дальше.
+            try:
+                from nemus.voice.daemon import DaemonVoice
+
+                voice = DaemonVoice(
+                    config,
+                    core,
+                    on_reply=lambda text: bot.send_text(f"🎙 {text}", owner=True),
+                    on_state=_avatar_send,
+                )
+                if not voice.start():
+                    voice = None
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Голосовой режим демона не запущен: {exc}")
+                voice = None
 
         logger.info("Telegram-бот работает. Ctrl+C — остановка.")
         down_since = 0.0
@@ -421,11 +519,21 @@ def main(argv: list[str] | None = None) -> int:
         logger.exception("Headless-бот упал")
         return 1
     finally:
+        if avatar_on:
+            try:
+                stop_process()
+            except Exception:  # noqa: BLE001
+                logger.exception("Не удалось остановить аватар")
         if bot is not None:
             try:
                 bot.stop()
             except Exception:  # noqa: BLE001
                 logger.exception("Не удалось остановить Telegram-бота")
+        if voice is not None:
+            try:
+                voice.stop()
+            except Exception:  # noqa: BLE001
+                logger.exception("Не удалось остановить голос демона")
         if core is not None:
             if core.modules is not None:
                 try:

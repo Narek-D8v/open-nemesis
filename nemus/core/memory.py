@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -51,8 +52,11 @@ class Memory:
             check_same_thread=False,
         )
         self._conn.row_factory = sqlite3.Row
+        #: путь к notes.md — заметки тоже попадают в полнотекстовый индекс
+        self.notes_path: Path | None = None
         self._configure()
         self._init_schema()
+        self._init_fts()
         self._current_session_id = self._ensure_session()
 
     def _configure(self) -> None:
@@ -142,6 +146,131 @@ class Memory:
                     "ALTER TABLE messages ADD COLUMN session_id "
                     "INTEGER NOT NULL DEFAULT 1"
                 )
+            if "content_blocks" not in columns:
+                # JSON-блоки сообщения (текст + картинки vision) для
+                # восстановления после перезапуска; content остаётся текстом
+                self._add_column(
+                    "ALTER TABLE messages ADD COLUMN content_blocks TEXT"
+                )
+
+    def _init_fts(self) -> None:
+        """FTS5-индекс фактов и заметок + триггеры синхронизации.
+
+        SQLite + FTS5 + BM25 — без внешних векторных баз: поиск по старым
+        фактам и заметкам остаётся лёгким и работает офлайн.
+        """
+        try:
+            with self._lock, self._conn:
+                self._conn.executescript(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+                        scope UNINDEXED,
+                        ref UNINDEXED,
+                        text,
+                        tokenize = 'unicode61 remove_diacritics 2'
+                    );
+                    CREATE TRIGGER IF NOT EXISTS facts_fts_ai AFTER INSERT ON facts BEGIN
+                        DELETE FROM memory_fts WHERE scope = 'fact' AND ref = new.key;
+                        INSERT INTO memory_fts(scope, ref, text)
+                        VALUES ('fact', new.key, new.key || ' ' || coalesce(new.value, ''));
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS facts_fts_au AFTER UPDATE ON facts BEGIN
+                        DELETE FROM memory_fts WHERE scope = 'fact' AND ref = new.key;
+                        INSERT INTO memory_fts(scope, ref, text)
+                        VALUES ('fact', new.key, new.key || ' ' || coalesce(new.value, ''));
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS facts_fts_ad AFTER DELETE ON facts BEGIN
+                        DELETE FROM memory_fts WHERE scope = 'fact' AND ref = old.key;
+                    END;
+                    """
+                )
+                self._conn.execute(
+                    "INSERT INTO memory_fts(scope, ref, text) "
+                    "SELECT 'fact', key, key || ' ' || coalesce(value, '') FROM facts "
+                    "WHERE NOT EXISTS (SELECT 1 FROM memory_fts "
+                    "WHERE scope = 'fact' AND ref = facts.key)"
+                )
+        except sqlite3.Error as exc:
+            logger.warning(f"Память: FTS5-индекс недоступен: {exc}")
+
+    def sync_notes(self, notes: list[str] | None = None) -> None:
+        """Перестраивает FTS-часть заметок из notes.md (или готового списка)."""
+        if notes is None:
+            if self.notes_path is None:
+                return
+            try:
+                lines = self.notes_path.read_text(
+                    encoding="utf-8", errors="replace"
+                ).splitlines()
+            except OSError:
+                lines = []
+            notes = [ln.strip() for ln in lines if ln.strip().startswith("- ")]
+        try:
+            with self._lock, self._conn:
+                self._conn.execute("DELETE FROM memory_fts WHERE scope = 'note'")
+                self._conn.executemany(
+                    "INSERT INTO memory_fts(scope, ref, text) VALUES ('note', ?, ?)",
+                    [(str(i), note) for i, note in enumerate(notes)],
+                )
+        except sqlite3.Error as exc:
+            logger.debug(f"Память: не удалось обновить заметки в FTS: {exc}")
+
+    def search(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
+        """Гибридный поиск по фактам и заметкам: FTS5 + BM25, затем подстрока."""
+        q = (query or "").strip()
+        if not q:
+            return []
+        self.sync_notes()
+        tokens = re.findall(r"\w+", q.lower(), flags=re.UNICODE)
+        tokens = [t for t in dict.fromkeys(tokens) if len(t) >= 2]
+        results: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        if tokens:
+            match = " OR ".join(f'"{t}"*' for t in tokens)
+            try:
+                with self._lock:
+                    rows = self._conn.execute(
+                        "SELECT scope, ref, text, bm25(memory_fts, 0.0, 0.0, 1.0) AS score "
+                        "FROM memory_fts WHERE memory_fts MATCH ? "
+                        "ORDER BY score LIMIT ?",
+                        (match, max(1, int(limit))),
+                    ).fetchall()
+                for row in rows:
+                    key = (row["scope"], row["ref"])
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    results.append(
+                        {
+                            "scope": row["scope"],
+                            "ref": row["ref"],
+                            "text": row["text"],
+                            "score": round(-float(row["score"]), 4),
+                        }
+                    )
+            except sqlite3.Error as exc:
+                logger.debug(f"Память: FTS-запрос не удался: {exc}")
+        # добор подстрокой (падежи/опечатки, которые FTS мог не поймать)
+        if len(results) < limit:
+            needle = q.lower()
+            try:
+                with self._lock:
+                    facts = self._conn.execute(
+                        "SELECT key, value FROM facts"
+                    ).fetchall()
+                for row in facts:
+                    key = ("fact", row["key"])
+                    if key in seen:
+                        continue
+                    text = f"{row['key']} {row['value'] or ''}"
+                    if needle in text.lower() or any(t in text.lower() for t in tokens):
+                        seen.add(key)
+                        results.append(
+                            {"scope": "fact", "ref": row["key"], "text": text, "score": 0.0}
+                        )
+            except sqlite3.Error:
+                pass
+        return results[: max(1, int(limit))]
 
     def _add_column(self, sql: str) -> None:
         try:
@@ -330,6 +459,7 @@ class Memory:
         tool_call_id: str | None = None,
         name: str | None = None,
         tool_calls: Any = None,
+        content_blocks: str | None = None,
     ) -> int:
         """Сохраняет сообщение и возвращает id строки в SQLite.
 
@@ -343,8 +473,9 @@ class Memory:
         with self._lock, self._conn:
             rowid = self._conn.execute(
                 "INSERT INTO messages "
-                "(role, content, tool_calls, tool_call_id, name, session_id, ts) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "(role, content, tool_calls, tool_call_id, name, session_id, ts, "
+                "content_blocks) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     role,
                     content,
@@ -353,6 +484,7 @@ class Memory:
                     name,
                     self._current_session_id,
                     ts,
+                    content_blocks,
                 ),
             )
             self._conn.execute(
@@ -369,7 +501,8 @@ class Memory:
         ``limit <= 0`` означает «без ограничения».
         """
         sql = (
-            "SELECT id, role, content, tool_calls, tool_call_id, name FROM messages "
+            "SELECT id, role, content, tool_calls, tool_call_id, name, "
+            "content_blocks FROM messages "
             "WHERE session_id = ?"
         )
         params: list[Any] = [self._current_session_id]
@@ -457,20 +590,69 @@ class Memory:
             return int(cursor.rowcount or 0)
 
     def copy_session(self, source_id: int, target_id: int) -> int:
-        """Копирует все сообщения диалога в другой (форк) и возвращает их число."""
+        """Копирует сообщения и выжимку диалога в другой (форк)."""
         src, dst = int(source_id), int(target_id)
         with self._lock, self._conn:
+            max_before = self._conn.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM messages"
+            ).fetchone()[0]
             cursor = self._conn.execute(
                 "INSERT INTO messages "
-                "(role, content, tool_calls, tool_call_id, name, session_id, ts) "
-                "SELECT role, content, tool_calls, tool_call_id, name, ?, ts "
+                "(role, content, tool_calls, tool_call_id, name, session_id, ts, "
+                "content_blocks) "
+                "SELECT role, content, tool_calls, tool_call_id, name, ?, ts, "
+                "content_blocks "
                 "FROM messages WHERE session_id = ? ORDER BY id",
                 (dst, src),
             )
+            copied = int(cursor.rowcount or 0)
+            summary_row = self._conn.execute(
+                "SELECT summary, covered_until FROM session_summaries "
+                "WHERE session_id = ?",
+                (src,),
+            ).fetchone()
+            if summary_row is not None and copied:
+                covered = int(summary_row["covered_until"] or 0)
+                if covered > 0:
+                    count = int(
+                        self._conn.execute(
+                            "SELECT COUNT(*) FROM messages "
+                            "WHERE session_id = ? AND id <= ?",
+                            (src, covered),
+                        ).fetchone()[0]
+                    )
+                else:
+                    count = 0
+                new_covered = 0
+                if count > 0:
+                    # id скопированных строк другие — переносим границу
+                    # выжимки на соответствующее по порядку новое сообщение
+                    boundary = self._conn.execute(
+                        "SELECT id FROM messages WHERE session_id = ? AND id > ? "
+                        "ORDER BY id LIMIT 1 OFFSET ?",
+                        (dst, int(max_before), min(count, copied) - 1),
+                    ).fetchone()
+                    if boundary is not None:
+                        new_covered = int(boundary[0])
+                self._conn.execute(
+                    "INSERT INTO session_summaries "
+                    "(session_id, summary, covered_until, updated_at) "
+                    "VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(session_id) DO UPDATE SET "
+                    "summary = excluded.summary, "
+                    "covered_until = excluded.covered_until, "
+                    "updated_at = excluded.updated_at",
+                    (
+                        dst,
+                        str(summary_row["summary"] or ""),
+                        new_covered,
+                        _now(),
+                    ),
+                )
             self._conn.execute(
                 "UPDATE sessions SET updated_at = ? WHERE id = ?", (_now(), dst)
             )
-            return int(cursor.rowcount or 0)
+            return copied
 
     def clear_messages(self) -> None:
         """Очищает текущий диалог и его выжимку (остальные не трогает)."""
@@ -593,10 +775,19 @@ def load_messages_into(history: list, rows: list[dict]) -> None:
         text = str(row.get("content") or "")
         if row.get("role") == "user" and text.startswith(_OLD_INTERNAL_PREFIXES):
             continue
+        content: Any = row["content"]
+        raw_blocks = row.get("content_blocks")
+        if raw_blocks:
+            try:
+                blocks = json.loads(raw_blocks)
+            except (TypeError, ValueError):
+                blocks = None
+            if isinstance(blocks, list):
+                content = blocks
         history.append(
             Message(
                 role=row["role"],
-                content=row["content"],
+                content=content,
                 tool_calls=_load_tool_calls(row.get("tool_calls")),
                 tool_call_id=row["tool_call_id"],
                 name=row["name"],

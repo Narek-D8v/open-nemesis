@@ -26,7 +26,8 @@ _STRINGS: dict[str, dict[str, str]] = {
         "btn.settings": "⚙️ Настройки",
         "btn.restart": "🔄 Перезапустить",
         "btn.theme": "🎨 Тема",
-        "btn.theme_tip": "Переключить тему (Ctrl+Shift+T)",
+        "btn.theme_tip": "Выбрать тему (Ctrl+Shift+T — следующая)",
+        "btn.send_tip": "Отправить сообщение",
         "attach.count": "📎 Изображений: {n} · клик, чтобы убрать",
         "attach.tip": "Нажмите, чтобы очистить приложенные изображения",
         "status.title": "СТАТУС",
@@ -40,6 +41,11 @@ _STRINGS: dict[str, dict[str, str]] = {
         "status.meta": "MCP {mcp} · v{version}",
         "theme.busy": "Тема меняется после завершения задачи.",
         "theme.applied": "Тема: {name}",
+        "theme.window": "Выбор темы",
+        "theme.picker_title": "Тема оформления",
+        "theme.picker_hint": "Клик по карточке применяет тему сразу.",
+        "theme.opacity": "Прозрачность фона",
+        "theme.opacity_value": "Прозрачность фона: {value}%",
         "details.full": "Карточки инструментов раскрыты полностью.",
         "details.compact": "Карточки инструментов свернуты в строки.",
         "undo.empty": "Отменять нечего — в диалоге нет ходов.",
@@ -72,6 +78,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "palette.store": "Магазин скиллов",
         "palette.clear": "Очистить диалог",
         "palette.restart": "Перезапустить приложение",
+        "palette.commands": "Редактор команд (сценариев)",
         "palette.theme": "Тема: {name}",
         "restart.confirm": "Перезапустить Немусю? Окно закроется и откроется заново.",
         "restart.failed": "Не удалось перезапустить: {msg}",
@@ -195,6 +202,26 @@ _STRINGS: dict[str, dict[str, str]] = {
         "tab.llm": "LLM",
         "tab.voice": "Голос",
         "tab.character": "Характер",
+        "tab.avatar": "Аватар",
+        "avatar.intro": (
+            "Окно персонажа поверх других окон. Уровень 1 — готовые спрайты, "
+            "уровень 2 — встроенный 2D-скелет (дыхание, моргание, губы), "
+            "уровень 3 — 3D-персонаж в отдельном процессе."
+        ),
+        "avatar.enabled": "Показывать персонажа",
+        "avatar.mode": "Уровень",
+        "avatar.mode.sprites": "2D-спрайты (PNG/WebP/APNG)",
+        "avatar.mode.skeleton": "2D-скелет (без SDK)",
+        "avatar.mode.model3d": "3D (VRM/glTF, отдельный процесс)",
+        "avatar.size": "Размер окна, px",
+        "avatar.opacity": "Прозрачность",
+        "avatar.model": "Файл модели (VRM/GLB/GLTF)",
+        "avatar.model_hint": "По умолчанию — модель Немуси (data/avatar/models/Nemesis.vrm).",
+        "avatar.sprites": "Папка спрайтов",
+        "avatar.sprites_hint": (
+            "Файлы idle, listening, thinking, speaking, alert, locked с "
+            "расширением .png, .webp или .apng. Пусто — встроенный персонаж."
+        ),
         "tab.tts": "Озвучка (TTS)",
         "character.intro": (
             "Черты задают склонности, а базовые чувства — точка, к которой "
@@ -388,9 +415,35 @@ _STRINGS: dict[str, dict[str, str]] = {
         "skills.tools": "Инструменты:",
         "skills.path": "Путь:",
         "skills.count": "Найдено скиллов: {n}. Снятие галочки прячет скилл от модели.",
+        "skills.count_filtered": "Показано: {shown} из {total}. Снятие галочки прячет скилл от модели.",
+        "skills.search": "Поиск по названию или описанию…",
         # магазин скиллов
         "btn.store": "Магазин",
-        "store.button_tip": "Магазин: готовые скиллы и плагины с GitHub в один клик",
+        "store.button_tip": "Магазин: готовые скиллы, плагины и локальные модели в один клик",
+        # редактор команд (сценариев)
+        "btn.commands": "🧩 Команды",
+        "btn.commands_tip": "Команды: визуальные сценарии «триггер → условие → действие»",
+        "commands.window": "Редактор команд",
+        "commands.title": "Команды",
+        "commands.properties": "СВОЙСТВА УЗЛА",
+        "commands.new": "＋ Команда",
+        "commands.delete": "Удалить",
+        "commands.add_node": "＋ Узел",
+        "commands.auto_layout": "Авто-раскладка",
+        "commands.run": "▶ Запустить",
+        "commands.ungrouped": "Без группы",
+        "commands.empty": "Выберите команду слева или создайте новую.",
+        "commands.new_prompt": "Название команды:",
+        "commands.delete_confirm": "Удалить команду «{name}»?",
+        "commands.running": "Выполняю «{name}»…",
+        "commands.busy": "Команда «{name}» уже выполняется.",
+        "commands.select_node": "Кликните по узлу, чтобы настроить его. Потяните от кружка справа к другому узлу — это связь. Delete удаляет выбранное.",
+        "commands.node_delete": "Удалить узел",
+        "commands.item_tip": "Триггеров: {triggers} · действий: {actions}",
+        "commands.save_failed": "Не удалось сохранить команду: {error}",
+        "scenario.triggered": "▶ Команда: {names}",
+        "scenario.confirm_title": "Команда просит подтверждение",
+        "scenario.confirm_body": "Выполнить инструмент {tool}?\n{args}",
         "store.title": "Магазин",
         "store.command": "Установить командой",
         "store.command_tip": (
@@ -405,6 +458,68 @@ _STRINGS: dict[str, dict[str, str]] = {
         "store.command_fail": "Не удалось установить по команде: {msg}",
         "store.section.skills": "Скиллы",
         "store.section.plugins": "Плагины",
+        "store.section.models": "Модели",
+        "store.models.hardware_loading": "Определяю железо ноутбука…",
+        "store.models.hardware": (
+            "Железо: {summary}. Комфортно пойдут модели до ~{budget} GB."
+        ),
+        "store.models.hint": (
+            "Локальные GGUF-модели с Hugging Face. В поиске можно фильтровать "
+            "по размеру модели и сортировать по звёздам (лайкам) или скачиваниям."
+        ),
+        "store.models.search_placeholder": (
+            "Поиск GGUF-моделей: qwen, llama, gemma…"
+        ),
+        "store.models.sort_likes": "Сначала по звёздам",
+        "store.models.sort_downloads": "Сначала по скачиваниям",
+        "store.models.sort_name": "По названию",
+        "store.models.size.all": "Любой размер",
+        "store.models.size.le2": "до 2B",
+        "store.models.size.b3_5": "2–5B",
+        "store.models.size.b6_10": "5–10B",
+        "store.models.size.gt10": "больше 10B",
+        "store.models.loading": "Ищу модели на Hugging Face…",
+        "store.models.found": "Найдено: {n}",
+        "store.models.search_failed": "Не удалось выполнить поиск",
+        "store.models.search_hint": (
+            "Введи запрос или оставь поле пустым, чтобы увидеть популярные модели."
+        ),
+        "store.models.empty_filter": (
+            "Под этот фильтр ничего не подошло. Попробуй другой размер."
+        ),
+        "store.models.gated": "нужен доступ",
+        "store.models.files": "Файлы",
+        "store.models.files_title": "Файлы модели: {repo}",
+        "store.models.files_caption": (
+            "Выбери файл для скачивания. Разбитые на части файлы склеятся автоматически."
+        ),
+        "store.models.cancel": "Отмена",
+        "store.models.download": "Скачать",
+        "store.models.rec_desc": (
+            "Подходит под железо ноутбука. Квантование Q4_K_M — хороший баланс "
+            "качества и размера."
+        ),
+        "store.models.rec_empty": "Нет рекомендаций",
+        "store.models.fetching_files": "Загружаю список файлов {repo}…",
+        "store.models.downloading": "Скачиваю {name}: {progress}",
+        "store.models.download_done": (
+            "Модель скачана и появилась во вкладке «Скачанные»."
+        ),
+        "store.models.download_failed": "Не удалось скачать модель: {msg}",
+        "store.models.installed_failed": (
+            "Не удалось прочитать папку моделей: {msg}"
+        ),
+        "store.models.installed_empty": "Скачанных моделей пока нет.",
+        "store.models.active": "Активная",
+        "store.models.card_meta": "{size} · {path}",
+        "store.models.use": "Сделать активной",
+        "store.models.remove": "Удалить",
+        "store.models.remove_title": "Удаление модели",
+        "store.models.remove_ask": "Удалить модель {name}?",
+        "store.models.activate_failed": "Не удалось выбрать модель: {msg}",
+        "store.models.activated": "Модель {name} стала активной.",
+        "store.models.remove_failed": "Не удалось удалить модель: {msg}",
+        "store.models.removed": "Модель {name} удалена.",
         "store.plugin_hint": (
             "Плагины Claude Code целиком: скиллы, команды и агенты внутри. "
             "Скиллы работают как обычные, а команды вызываются так: «/плагин:команда»."
@@ -593,42 +708,10 @@ _STRINGS: dict[str, dict[str, str]] = {
         "llm.local_install_cancelling": "Отменяю установку…",
         "llm.local_install_retry": "Повторить",
         "llm.local_install_wait": "Дождитесь окончания установки пакета.",
-        "llm.hf_group": "Скачать модель с Hugging Face",
-        "llm.hf_search_label": "Поиск на Hugging Face",
-        "llm.hf_search": "Найти",
-        "llm.hf_search_ph": "Например: qwen2.5 7b, gemma 3, llama…",
-        "llm.hf_search_hint": (
-            "Пустой запрос покажет самые популярные GGUF-модели. "
-            "Выберите модель — файлы подтянутся автоматически."
+        "llm.local_models_hint": (
+            "Скачать другие GGUF-модели можно в магазине: «Настройки → "
+            "Магазин → Модели» — там поиск, рекомендации под железо и установка."
         ),
-        "llm.hf_manual": "Указать репозиторий вручную",
-        "llm.hf_not_found": "Ничего не найдено. Попробуйте другой запрос.",
-        "llm.hf_results": "Найденные модели",
-        "llm.hf_results_ph": "Сначала нажмите «Найти»",
-        "llm.hf_files": "Файлы модели",
-        "llm.hf_files_ph": "Выберите репозиторий",
-        "llm.hf_searching": "Ищу GGUF-модели…",
-        "llm.hf_search_failed": "Поиск не удался: {msg}",
-        "llm.hf_found": "Найдено: {n}",
-        "llm.hf_files_loading": "Загружаю список файлов…",
-        "llm.hf_files_failed": "Не удалось получить файлы: {msg}",
-        "llm.hf_files_found": "Файлов: {n}",
-        "llm.hf_repo": "Репозиторий",
-        "llm.hf_file": "GGUF-файл",
-        "llm.hf_revision": "Ревизия",
-        "llm.hf_auto": "Скачивать автоматически при первом запуске",
-        "llm.hf_download": "Скачать в data/models",
-        "llm.hf_tip": (
-            "Можно вставить owner/model или полную ссылку Hugging Face. "
-            "Файл сохраняется в data/models/<repo>/. Для приватных моделей "
-            "задайте HF_TOKEN в переменных окружения."
-        ),
-        "llm.hf_need_fields": "Укажите репозиторий и имя GGUF-файла.",
-        "llm.hf_starting": "Начинаю загрузку…",
-        "llm.hf_failed": "Не удалось скачать: {msg}",
-        "llm.hf_done": "Готово: {name}",
-        "llm.hf_cancelled": "Загрузка отменена; при следующем запуске продолжится.",
-        "llm.hf_wait": "Дождитесь окончания загрузки модели или отмените её.",
         "lang.group": "Язык",
         "lang.reply": "Язык ответов",
         "lang.ui": "Язык интерфейса",
@@ -888,8 +971,8 @@ _STRINGS: dict[str, dict[str, str]] = {
             "  или локальный офлайн-конвейер STT → LLM → TTS<br><br>"
             "Лицензия: GNU GPLv3+<br>"
             "Автор: <a href=\"https://github.com/Narek-D8v\">Narek Haroyan (Narek-D8v)</a><br>"
-            "Исходный код: <a href=\"https://github.com/Narek-D8v/Nemesis-desktop\">"
-            "github.com/Narek-D8v/Nemesis-desktop</a>"
+            "Исходный код: <a href=\"https://github.com/Narek-D8v/open-nemesis\">"
+            "github.com/Narek-D8v/open-nemesis</a>"
         ),
         # обновления и диагностика
         "llm.auto_free": "Пробовать новые бесплатные модели при лимитах",
@@ -900,10 +983,19 @@ _STRINGS: dict[str, dict[str, str]] = {
             "Платные модели не берутся никогда."
         ),
         "about.check_updates": "Проверить обновления",
+        "about.install_update": "Обновить с GitHub",
+        "about.install_update_tip": "Скачать и установить свежую версию с GitHub",
         "about.checking": "Проверяю GitHub…",
         "about.update_found": "Вышла версия {version}",
         "about.update_open": "Открыть страницу релиза",
         "about.update_later": "Позже",
+        "about.update_install_now": "Обновить сейчас",
+        "about.installing": "Скачиваю обновление…",
+        "about.installing_percent": "Скачиваю обновление… {percent}%",
+        "about.update_apply_failed": "Не удалось установить обновление: {msg}",
+        "about.update_ready": "Обновление установлено",
+        "about.update_restart_ask": "Обновление установлено. Перезапустить Немусю сейчас?",
+        "about.restart_now": "Перезапустить",
         "about.up_to_date": "Обновлений нет",
         "about.update_failed": "Не удалось проверить обновления",
         "about.diagnostics": "Диагностика",
@@ -941,7 +1033,8 @@ _STRINGS: dict[str, dict[str, str]] = {
         "btn.settings": "⚙️ Settings",
         "btn.restart": "🔄 Restart",
         "btn.theme": "🎨 Theme",
-        "btn.theme_tip": "Switch theme (Ctrl+Shift+T)",
+        "btn.theme_tip": "Pick a theme (Ctrl+Shift+T — next)",
+        "btn.send_tip": "Send message",
         "attach.count": "📎 Images: {n} · click to remove",
         "attach.tip": "Click to clear attached images",
         "status.title": "STATUS",
@@ -955,6 +1048,11 @@ _STRINGS: dict[str, dict[str, str]] = {
         "status.meta": "MCP {mcp} · v{version}",
         "theme.busy": "Theme can change after the current task finishes.",
         "theme.applied": "Theme: {name}",
+        "theme.window": "Theme picker",
+        "theme.picker_title": "Appearance theme",
+        "theme.picker_hint": "Click a card to apply the theme.",
+        "theme.opacity": "Background transparency",
+        "theme.opacity_value": "Background transparency: {value}%",
         "details.full": "Tool cards expanded.",
         "details.compact": "Tool cards collapsed to one line.",
         "undo.empty": "Nothing to undo — the session has no turns.",
@@ -987,6 +1085,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "palette.store": "Skill store",
         "palette.clear": "Clear session",
         "palette.restart": "Restart application",
+        "palette.commands": "Command editor (scenarios)",
         "palette.theme": "Theme: {name}",
         "restart.confirm": "Restart Nemusya? The window will close and open again.",
         "restart.failed": "Could not restart: {msg}",
@@ -1102,6 +1201,26 @@ _STRINGS: dict[str, dict[str, str]] = {
         "tab.llm": "LLM",
         "tab.voice": "Voice",
         "tab.character": "Character",
+        "tab.avatar": "Avatar",
+        "avatar.intro": (
+            "Character window above other windows. Level 1 — ready-made sprites, "
+            "level 2 — built-in 2D skeleton (breathing, blinking, lips), "
+            "level 3 — 3D character in a separate process."
+        ),
+        "avatar.enabled": "Show character",
+        "avatar.mode": "Level",
+        "avatar.mode.sprites": "2D sprites (PNG/WebP/APNG)",
+        "avatar.mode.skeleton": "2D skeleton (no SDK)",
+        "avatar.mode.model3d": "3D (VRM/glTF, separate process)",
+        "avatar.size": "Window size, px",
+        "avatar.opacity": "Opacity",
+        "avatar.model": "Model file (VRM/GLB/GLTF)",
+        "avatar.model_hint": "Default — Nemusya model (data/avatar/models/Nemesis.vrm).",
+        "avatar.sprites": "Sprites folder",
+        "avatar.sprites_hint": (
+            "Files idle, listening, thinking, speaking, alert, locked with "
+            ".png, .webp or .apng extension. Empty — built-in character."
+        ),
         "tab.tts": "Voice (TTS)",
         "character.intro": (
             "Traits set her tendencies; baseline feelings are where she returns. "
@@ -1293,9 +1412,35 @@ _STRINGS: dict[str, dict[str, str]] = {
         "skills.tools": "Tools:",
         "skills.path": "Path:",
         "skills.count": "Skills found: {n}. Unchecking one hides it from the model.",
+        "skills.count_filtered": "Shown: {shown} of {total}. Unchecking one hides it from the model.",
+        "skills.search": "Search by name or description…",
         # skill store
         "btn.store": "Store",
-        "store.button_tip": "Store: ready-made skills and plugins from GitHub in one click",
+        "store.button_tip": "Store: ready-made skills, plugins and local models in one click",
+        # command editor (scenarios)
+        "btn.commands": "🧩 Commands",
+        "btn.commands_tip": "Commands: visual scenarios trigger → condition → action",
+        "commands.window": "Command editor",
+        "commands.title": "Commands",
+        "commands.properties": "NODE PROPERTIES",
+        "commands.new": "＋ Command",
+        "commands.delete": "Delete",
+        "commands.add_node": "＋ Node",
+        "commands.auto_layout": "Auto layout",
+        "commands.run": "▶ Run",
+        "commands.ungrouped": "Ungrouped",
+        "commands.empty": "Pick a command on the left or create a new one.",
+        "commands.new_prompt": "Command name:",
+        "commands.delete_confirm": "Delete command “{name}”?",
+        "commands.running": "Running “{name}”…",
+        "commands.busy": "Command “{name}” is already running.",
+        "commands.select_node": "Click a node to edit it. Drag from a circle on the right to another node to connect them. Delete removes the selection.",
+        "commands.node_delete": "Delete node",
+        "commands.item_tip": "Triggers: {triggers} · actions: {actions}",
+        "commands.save_failed": "Could not save the command: {error}",
+        "scenario.triggered": "▶ Command: {names}",
+        "scenario.confirm_title": "A command asks for confirmation",
+        "scenario.confirm_body": "Run tool {tool}?\n{args}",
         "store.title": "Store",
         "store.command": "Install by command",
         "store.command_tip": (
@@ -1310,6 +1455,63 @@ _STRINGS: dict[str, dict[str, str]] = {
         "store.command_fail": "Could not install by command: {msg}",
         "store.section.skills": "Skills",
         "store.section.plugins": "Plugins",
+        "store.section.models": "Models",
+        "store.models.hardware_loading": "Detecting laptop hardware…",
+        "store.models.hardware": (
+            "Hardware: {summary}. Models up to ~{budget} GB should run comfortably."
+        ),
+        "store.models.hint": (
+            "Local GGUF models from Hugging Face. Search results can be filtered "
+            "by model size and sorted by stars (likes) or downloads."
+        ),
+        "store.models.search_placeholder": "Search GGUF models: qwen, llama, gemma…",
+        "store.models.sort_likes": "Stars first",
+        "store.models.sort_downloads": "Downloads first",
+        "store.models.sort_name": "By name",
+        "store.models.size.all": "Any size",
+        "store.models.size.le2": "up to 2B",
+        "store.models.size.b3_5": "2–5B",
+        "store.models.size.b6_10": "5–10B",
+        "store.models.size.gt10": "over 10B",
+        "store.models.loading": "Searching Hugging Face…",
+        "store.models.found": "Found: {n}",
+        "store.models.search_failed": "Could not run the search",
+        "store.models.search_hint": (
+            "Type a query or leave the field empty to see popular models."
+        ),
+        "store.models.empty_filter": (
+            "Nothing matches this filter. Try another size."
+        ),
+        "store.models.gated": "access required",
+        "store.models.files": "Files",
+        "store.models.files_title": "Model files: {repo}",
+        "store.models.files_caption": (
+            "Choose a file to download. Split files are merged automatically."
+        ),
+        "store.models.cancel": "Cancel",
+        "store.models.download": "Download",
+        "store.models.rec_desc": (
+            "Fits this laptop. Q4_K_M is a good balance of quality and size."
+        ),
+        "store.models.rec_empty": "No recommendations",
+        "store.models.fetching_files": "Loading the file list for {repo}…",
+        "store.models.downloading": "Downloading {name}: {progress}",
+        "store.models.download_done": (
+            "Model downloaded. It is now in the «Downloaded» tab."
+        ),
+        "store.models.download_failed": "Could not download the model: {msg}",
+        "store.models.installed_failed": "Could not read the models folder: {msg}",
+        "store.models.installed_empty": "No downloaded models yet.",
+        "store.models.active": "Active",
+        "store.models.card_meta": "{size} · {path}",
+        "store.models.use": "Make active",
+        "store.models.remove": "Delete",
+        "store.models.remove_title": "Delete model",
+        "store.models.remove_ask": "Delete model {name}?",
+        "store.models.activate_failed": "Could not select the model: {msg}",
+        "store.models.activated": "Model {name} is now active.",
+        "store.models.remove_failed": "Could not delete the model: {msg}",
+        "store.models.removed": "Model {name} deleted.",
         "store.plugin_hint": (
             "Whole Claude Code plugins: skills, commands and agents inside. "
             "Skills work as usual, commands are called as «/plugin:command»."
@@ -1497,42 +1699,10 @@ _STRINGS: dict[str, dict[str, str]] = {
         "llm.local_install_cancelling": "Cancelling installation…",
         "llm.local_install_retry": "Retry",
         "llm.local_install_wait": "Wait for the package installation to finish.",
-        "llm.hf_group": "Download a model from Hugging Face",
-        "llm.hf_search_label": "Search Hugging Face",
-        "llm.hf_search": "Search",
-        "llm.hf_search_ph": "For example: qwen2.5 7b, gemma 3, llama…",
-        "llm.hf_search_hint": (
-            "An empty query shows the most popular GGUF models. "
-            "Pick a model and its files load automatically."
+        "llm.local_models_hint": (
+            "Download other GGUF models in the store: Settings → Store → "
+            "Models. It has search, hardware-based picks and installation."
         ),
-        "llm.hf_manual": "Enter a repository manually",
-        "llm.hf_not_found": "Nothing found. Try another query.",
-        "llm.hf_results": "Found models",
-        "llm.hf_results_ph": "Click Search first",
-        "llm.hf_files": "Model files",
-        "llm.hf_files_ph": "Choose a repository",
-        "llm.hf_searching": "Searching GGUF models…",
-        "llm.hf_search_failed": "Search failed: {msg}",
-        "llm.hf_found": "Found: {n}",
-        "llm.hf_files_loading": "Loading file list…",
-        "llm.hf_files_failed": "Could not load files: {msg}",
-        "llm.hf_files_found": "Files: {n}",
-        "llm.hf_repo": "Repository",
-        "llm.hf_file": "GGUF file",
-        "llm.hf_revision": "Revision",
-        "llm.hf_auto": "Download automatically on first use",
-        "llm.hf_download": "Download to data/models",
-        "llm.hf_tip": (
-            "Paste owner/model or a full Hugging Face link. The file is saved "
-            "to data/models/<repo>/. For private models set HF_TOKEN in the "
-            "environment."
-        ),
-        "llm.hf_need_fields": "Enter the repository and GGUF filename.",
-        "llm.hf_starting": "Starting download…",
-        "llm.hf_failed": "Download failed: {msg}",
-        "llm.hf_done": "Saved: {name}",
-        "llm.hf_cancelled": "Download cancelled; it will resume next time.",
-        "llm.hf_wait": "Wait for the model download to finish or cancel it.",
         "lang.group": "Language",
         "lang.reply": "Reply language",
         "lang.ui": "Interface language",
@@ -1792,8 +1962,8 @@ _STRINGS: dict[str, dict[str, str]] = {
             "  or the local offline STT → LLM → TTS pipeline<br><br>"
             "License: GNU GPLv3+<br>"
             "Author: <a href=\"https://github.com/Narek-D8v\">Narek Haroyan (Narek-D8v)</a><br>"
-            "Source code: <a href=\"https://github.com/Narek-D8v/Nemesis-desktop\">"
-            "github.com/Narek-D8v/Nemesis-desktop</a>"
+            "Source code: <a href=\"https://github.com/Narek-D8v/open-nemesis\">"
+            "github.com/Narek-D8v/open-nemesis</a>"
         ),
         # updates and diagnostics
         "llm.auto_free": "Try new free models when limits hit",
@@ -1804,10 +1974,19 @@ _STRINGS: dict[str, dict[str, str]] = {
             "used automatically."
         ),
         "about.check_updates": "Check for updates",
+        "about.install_update": "Update from GitHub",
+        "about.install_update_tip": "Download and install the latest version from GitHub",
         "about.checking": "Checking GitHub…",
         "about.update_found": "Version {version} is out",
         "about.update_open": "Open release page",
         "about.update_later": "Later",
+        "about.update_install_now": "Update now",
+        "about.installing": "Downloading update…",
+        "about.installing_percent": "Downloading update… {percent}%",
+        "about.update_apply_failed": "Could not install the update: {msg}",
+        "about.update_ready": "Update installed",
+        "about.update_restart_ask": "Update installed. Restart Nemusya now?",
+        "about.restart_now": "Restart now",
         "about.up_to_date": "No updates",
         "about.update_failed": "Could not check for updates",
         "about.diagnostics": "Diagnostics",

@@ -1,64 +1,82 @@
 <!doctype html>
 <html lang="ru" data-theme="dark">
 <head>
+<script>
+/* Немуся: без браузерного меню на правый клик (Обновить, Сохранить как, Поделиться).
+   В полях ввода оставляем нативное меню — там только копировать/вставить. */
+document.addEventListener('contextmenu', function (event) {
+  var target = event.target;
+  var editable = target && target.closest && target.closest('input, textarea, [contenteditable="true"]');
+  if (editable) return;
+  event.preventDefault();
+}, true);
+</script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,maximum-scale=1">
 <meta name="color-scheme" content="dark light">
-<meta name="theme-color" content="#0c1118">
+<meta name="theme-color" content="#08090d">
 <title>Настройки Немуси</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
+/* Цвета совпадают с темами GUI (nemus/gui/theme.py: dark / light). */
 :root{
   color-scheme:dark;
-  --bg:#0a0f16;
-  --bg-soft:#0d141d;
-  --surface:#111923;
-  --surface-2:#0d151e;
-  --input:#0a1119;
-  --text:#edf4fc;
-  --muted:#94a4b7;
-  --faint:#6a7b90;
+  --bg:#08090d;
+  --bg-soft:#0e1016;
+  --surface:#0e1016;
+  --surface-2:#151821;
+  --input:#151821;
+  --text:#e9edf5;
+  --muted:#8b96aa;
+  --faint:#7b8293;
   --line:rgba(149,173,201,.13);
   --line-strong:rgba(149,173,201,.23);
-  --accent:#86c8ff;
-  --accent-strong:#4ba6ee;
-  --accent-soft:rgba(134,200,255,.12);
-  --accent-text:#06131f;
-  --ok:#5bd9a6;
-  --ok-soft:rgba(91,217,166,.12);
-  --danger:#ff8585;
-  --danger-soft:rgba(255,133,133,.11);
+  --accent:#7cb6ff;
+  --accent-strong:#4a8fe0;
+  --accent-soft:rgba(124,182,255,.12);
+  --accent-text:#0a0d14;
+  --ok:#5eeaa5;
+  --ok-soft:rgba(94,234,165,.12);
+  --danger:#ff7575;
+  --danger-soft:rgba(255,117,117,.11);
   --shadow:0 16px 36px rgba(0,0,0,.3);
+  --bg-glass:rgba(8,9,13,.86);
   --radius:16px;
 }
 :root[data-theme="light"]{
   color-scheme:light;
-  --bg:#f3f6fa;
-  --bg-soft:#eef2f7;
+  --bg:#f2f5fa;
+  --bg-soft:#f7f9fd;
   --surface:#ffffff;
-  --surface-2:#f4f7fb;
-  --input:#f8fafc;
-  --text:#15202d;
-  --muted:#637386;
-  --faint:#7e8d9f;
+  --surface-2:#f7f9fd;
+  --input:#f7f9fd;
+  --text:#18202d;
+  --muted:#47566c;
+  --faint:#647081;
   --line:rgba(38,60,86,.1);
   --line-strong:rgba(38,60,86,.18);
-  --accent:#247fc8;
-  --accent-strong:#1a6daf;
-  --accent-soft:rgba(36,127,200,.1);
+  --accent:#2f6fd0;
+  --accent-strong:#2459a8;
+  --accent-soft:rgba(47,111,208,.1);
   --accent-text:#ffffff;
-  --ok:#12805b;
-  --ok-soft:rgba(18,128,91,.1);
-  --danger:#c84545;
-  --danger-soft:rgba(200,69,69,.08);
+  --ok:#17805a;
+  --ok-soft:rgba(23,128,90,.1);
+  --danger:#c23b3b;
+  --danger-soft:rgba(194,59,59,.08);
   --shadow:0 16px 34px rgba(30,52,78,.08);
+  --bg-glass:rgba(242,245,250,.88);
 }
 *{box-sizing:border-box}
+html{scrollbar-width:thin;scrollbar-color:var(--line-strong) transparent}
+::-webkit-scrollbar{width:8px;height:8px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:var(--line-strong);border-radius:8px}
+::-webkit-scrollbar-thumb:hover{background:var(--faint)}
 [hidden]{display:none!important}
 html,body{margin:0;min-height:100%}
 body{
   background:
-    linear-gradient(180deg,rgba(134,200,255,.07),transparent 320px),
+    linear-gradient(180deg,var(--accent-soft),transparent 320px),
     var(--bg);
   color:var(--text);
   font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
@@ -70,6 +88,7 @@ button,input,select{font:inherit}
 button{color:inherit}
 ::selection{background:var(--accent-soft);color:var(--text)}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.svg-defs{position:absolute}
 .icon{width:18px;height:18px;flex:0 0 auto;display:block}
 .app{max-width:780px;margin:0 auto;padding:calc(18px + env(safe-area-inset-top)) 16px 34px}
 
@@ -78,9 +97,9 @@ button{color:inherit}
 .identity{display:flex;align-items:center;gap:12px;min-width:0}
 .logo{
   width:46px;height:46px;flex:0 0 auto;border-radius:14px;display:grid;place-items:center;
-  background:linear-gradient(150deg,#9bd4ff,var(--accent-strong));
-  color:#06131f;font-size:22px;font-weight:800;letter-spacing:-.04em;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.45),0 8px 20px rgba(75,166,238,.18);
+  background:linear-gradient(150deg,var(--accent),var(--accent-strong));
+  color:var(--accent-text);font-size:22px;font-weight:800;letter-spacing:-.04em;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.35),0 8px 20px var(--accent-soft);
 }
 .identity-text{min-width:0}
 .eyebrow{display:flex;align-items:center;gap:6px;font-size:10px;font-weight:750;letter-spacing:.13em;text-transform:uppercase;color:var(--faint)}
@@ -94,8 +113,9 @@ h1{margin:2px 0 0;font-size:22px;line-height:1.15;letter-spacing:-.025em;white-s
 .connection.offline{color:var(--danger);border-color:var(--danger-soft)}
 .connection.offline .connection-dot{background:var(--danger);box-shadow:0 0 0 3px var(--danger-soft)}
 .version{font-size:11px;font-weight:600;color:var(--faint);white-space:nowrap}
-.icon-button{width:34px;height:34px;border:1px solid var(--line);border-radius:10px;background:var(--surface);color:var(--muted);cursor:pointer;display:grid;place-items:center}
-.icon-button:hover{color:var(--text);border-color:var(--line-strong)}
+.icon-button{width:34px;height:34px;border:1px solid var(--line);border-radius:10px;background:var(--surface);color:var(--muted);cursor:pointer;display:grid;place-items:center;transition:background .15s,color .15s,border-color .15s,transform .1s}
+.icon-button:hover{color:var(--text);border-color:var(--line-strong);background:var(--surface-2)}
+.icon-button:active{transform:scale(.94)}
 .theme-sun{display:block}
 .theme-moon{display:none}
 :root[data-theme="light"] .theme-sun{display:none}
@@ -106,9 +126,11 @@ h1{margin:2px 0 0;font-size:22px;line-height:1.15;letter-spacing:-.025em;white-s
 /* Навигация */
 .tabs{
   position:sticky;top:0;z-index:20;margin:0 -16px 18px;padding:9px 16px 10px;
-  background:var(--bg);border-bottom:1px solid transparent;
+  background:var(--bg-glass);border-bottom:1px solid transparent;
+  backdrop-filter:blur(14px) saturate(1.2);-webkit-backdrop-filter:blur(14px) saturate(1.2);
+  transition:border-color .2s;
 }
-.tabs.is-stuck{border-bottom-color:var(--line)}
+.tabs.is-stuck{border-bottom-color:var(--line);box-shadow:0 6px 18px rgba(0,0,0,.08)}
 .tabs-scroll{display:flex;gap:6px;overflow-x:auto;padding:1px 1px 2px;scrollbar-width:none;-ms-overflow-style:none}
 .tabs-scroll::-webkit-scrollbar{display:none}
 .tab{
@@ -119,7 +141,8 @@ h1{margin:2px 0 0;font-size:22px;line-height:1.15;letter-spacing:-.025em;white-s
 }
 .tab:hover{color:var(--text);background:var(--surface-2)}
 .tab .icon{width:16px;height:16px;color:var(--faint)}
-.tab.active{background:var(--surface);border-color:var(--line-strong);color:var(--text)}
+.tab:active{transform:scale(.97)}
+.tab.active{background:var(--surface);border-color:var(--line-strong);color:var(--text);box-shadow:0 1px 2px rgba(0,0,0,.08)}
 .tab.active .icon{color:var(--accent)}
 .subnav-wrap{display:flex;margin:-4px 0 14px;overflow-x:auto;scrollbar-width:none}
 .subnav-wrap::-webkit-scrollbar{display:none}
@@ -140,12 +163,12 @@ h1{margin:2px 0 0;font-size:22px;line-height:1.15;letter-spacing:-.025em;white-s
 
 /* Панели и строки */
 .stack{display:flex;flex-direction:column;gap:12px}
-.panel{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;transition:border-color .15s}
 .panel+.panel{margin-top:12px}
 .panel-head{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:44px;padding:10px 15px;border-bottom:1px solid var(--line)}
 .panel-title{font-size:10.5px;font-weight:750;letter-spacing:.11em;text-transform:uppercase;color:var(--faint)}
 .panel-actions{display:flex;align-items:center;gap:7px}
-.field-row{position:relative;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:16px;align-items:center;padding:14px 15px;border-top:1px solid var(--line)}
+.field-row{position:relative;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:16px;align-items:center;padding:14px 15px;border-top:1px solid var(--line);transition:background .15s}
 .field-row:first-child,.panel-head+.field-row,.panel-head+.form,.panel-head+.empty{border-top:0}
 .field-row.wide{grid-template-columns:minmax(0,1fr)}
 .field-label{font-size:14px;font-weight:600;line-height:1.35;word-break:break-word}
@@ -180,9 +203,12 @@ input[type=number]{font-variant-numeric:tabular-nums}
   background:var(--accent);color:var(--accent-text);font-size:13px;font-weight:700;
   cursor:pointer;white-space:nowrap;transition:filter .15s,background .15s;
 }
-.btn:hover{filter:brightness(1.06)}
+.btn:hover{filter:brightness(1.06);box-shadow:0 4px 12px rgba(0,0,0,.14)}
+.btn:active{transform:scale(.98);filter:brightness(.96);box-shadow:none}
 .btn.secondary{background:var(--surface-2);border-color:var(--line);color:var(--text);font-weight:600}
+.btn.secondary:hover{background:var(--surface);border-color:var(--line-strong);box-shadow:none}
 .btn.danger{background:var(--danger-soft);border-color:var(--danger);color:var(--danger)}
+.btn.danger:hover{background:var(--danger-soft);border-color:var(--danger);filter:brightness(1.08);box-shadow:none}
 .btn.small{min-height:32px;padding:5px 10px;border-radius:8px;font-size:11.5px}
 .btn.save-btn{min-width:96px}
 .select{position:relative;min-width:170px}
@@ -237,45 +263,6 @@ input[type=number]{font-variant-numeric:tabular-nums}
 .model-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 16px;border-top:1px solid var(--line);color:var(--faint);font-size:11px}
 .model-refresh{display:inline-flex;align-items:center;gap:5px;border:0;background:transparent;color:var(--accent);font-size:11.5px;font-weight:650;cursor:pointer;padding:4px 0}
 .model-refresh .icon{width:13px;height:13px}
-
-/* Локальные GGUF */
-.local-list{display:flex;flex-direction:column;border-top:1px solid var(--line)}
-.local-row{padding:11px 15px;border-top:1px solid var(--line)}
-.local-row:first-child{border-top:0}
-.local-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
-.local-main{min-width:0}
-.local-name{font:12px/1.35 ui-monospace,SFMono-Regular,Consolas,monospace;word-break:break-all}
-.local-meta{display:flex;flex-wrap:wrap;gap:5px 10px;margin-top:4px;color:var(--faint);font-size:10.5px}
-.local-state{flex:0 0 auto;padding:2px 6px;border-radius:5px;background:var(--surface-2);color:var(--muted);font-size:9px;font-weight:800;letter-spacing:.05em}
-.local-state.partial{background:var(--accent-soft);color:var(--accent)}
-.local-state.active{background:var(--ok-soft);color:var(--ok)}
-.local-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
-
-/* Hugging Face */
-.hf-tools{padding:12px 15px;display:flex;flex-direction:column;gap:8px;border-top:1px solid var(--line)}
-.hf-search-row{display:flex;gap:7px}
-.hf-search-row .input-wrap{flex:1}
-.hf-hint{color:var(--muted);font-size:11.5px;line-height:1.45}
-.hf-results{display:flex;flex-direction:column;border-top:1px solid var(--line)}
-.hf-result{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;padding:10px 15px;border:0;border-top:1px solid var(--line);background:transparent;color:var(--text);text-align:left;cursor:pointer}
-.hf-result:first-child{border-top:0}
-.hf-result:hover{background:var(--surface-2)}
-.hf-result.active{background:var(--accent-soft)}
-.hf-result-main{min-width:0}
-.hf-repo{font:12px/1.35 ui-monospace,SFMono-Regular,Consolas,monospace;word-break:break-all}
-.hf-meta{margin-top:3px;color:var(--faint);font-size:10.5px}
-.hf-actions{flex:0 0 auto;display:flex;align-items:center;gap:6px}
-.hf-open{flex:0 0 auto;color:var(--accent);font-size:10.5px;font-weight:700;white-space:nowrap}
-.hf-files{border-top:1px solid var(--line)}
-.hf-file{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 15px;border-top:1px solid var(--line)}
-.hf-file:first-child{border-top:0}
-.hf-file-name{min-width:0;font:11.5px/1.35 ui-monospace,SFMono-Regular,Consolas,monospace;word-break:break-all}
-.hf-file-size{flex:0 0 auto;color:var(--faint);font-size:10.5px}
-.hf-progress{padding:11px 15px;border-top:1px solid var(--line);background:var(--surface-2)}
-.hf-progress-head{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11.5px;color:var(--muted)}
-.hf-bar{height:6px;margin-top:7px;overflow:hidden;border-radius:999px;background:var(--line-strong)}
-.hf-bar>span{display:block;height:100%;width:0;border-radius:inherit;background:var(--accent);transition:width .2s}
-.hf-actions{display:flex;gap:7px;flex-wrap:wrap;margin-top:9px}
 
 /* Звонок */
 .call-note{padding:13px 15px;color:var(--muted);font-size:12px;line-height:1.5;border-bottom:1px solid var(--line)}
@@ -382,8 +369,9 @@ input[type=number]{font-variant-numeric:tabular-nums}
 .toast{
   position:fixed;left:50%;bottom:calc(18px + env(safe-area-inset-bottom));z-index:60;
   display:flex;align-items:center;gap:8px;max-width:min(92vw,520px);
-  padding:10px 14px;border:1px solid var(--line-strong);border-radius:12px;
+  padding:10px 14px;border:1px solid var(--line-strong);border-radius:14px;
   background:var(--surface);color:var(--text);box-shadow:var(--shadow);
+  backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
   font-size:12.5px;line-height:1.4;text-align:left;opacity:0;pointer-events:none;
   transform:translate(-50%,10px);transition:opacity .18s,transform .18s;
 }
@@ -414,14 +402,19 @@ input[type=number]{font-variant-numeric:tabular-nums}
 }
 @media(hover:hover){
   .field-row:hover{background:rgba(255,255,255,.012)}
+  :root[data-theme="light"] .field-row:hover{background:rgba(20,40,70,.02)}
+  .panel:hover{border-color:var(--line-strong)}
+  .btn:hover{transform:translateY(-1px)}
+  .btn:active{transform:scale(.98)}
 }
+.field-row:focus-within{background:var(--surface-2)}
 @media(prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important;scroll-behavior:auto!important}
 }
 </style>
 </head>
 <body>
-<svg width="0" height="0" aria-hidden="true" style="position:absolute">
+<svg width="0" height="0" aria-hidden="true" class="svg-defs">
   <defs>
     <symbol id="i-spark" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.2l1.7 4.8 4.8 1.7-4.8 1.7L12 16.2l-1.7-4.8L5.5 9.7l4.8-1.7z"/><path d="M18.5 15.5l.7 2.1 2.1.7-2.1.7-.7 2.1-.7-2.1-2.1-.7 2.1-.7z"/></g></symbol>
     <symbol id="i-mic" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M9 21h6"/></g></symbol>
@@ -556,22 +549,6 @@ input[type=number]{font-variant-numeric:tabular-nums}
   let themeOverride = demoMode ? (localStorage.getItem("nemus.preview.theme") || "") : "";
   const modelCache = new Map();
   let modelSheet = null;
-  let localLoading = false;
-  let localBusy = false;
-  let localState = { models: [], loaded: false, status: "" };
-  let hfBusy = false;
-  let hfDownload = null;
-  let hfPollTimer = 0;
-  let hfState = {
-    query: "",
-    repo: "",
-    files: [],
-    selected: "",
-    status: "",
-    results: [],
-    searchDone: false,
-  };
-
   const $ = (id) => document.getElementById(id);
   const make = (tag, className, text) => {
     const node = document.createElement(tag);
@@ -793,8 +770,6 @@ input[type=number]{font-variant-numeric:tabular-nums}
       renderTabs();
       render();
       prefetchModels();
-      loadLocalModels();
-      pollHfDownload();
     } catch (error) {
       showError(error.message);
     }
@@ -1028,7 +1003,13 @@ input[type=number]{font-variant-numeric:tabular-nums}
     return data;
   }
 
+  let modelSheetKeyHandler = null;
+
   function closeModelSheet() {
+    if (modelSheetKeyHandler) {
+      document.removeEventListener("keydown", modelSheetKeyHandler);
+      modelSheetKeyHandler = null;
+    }
     if (!modelSheet) return;
     modelSheet.remove();
     modelSheet = null;
@@ -1127,15 +1108,7 @@ input[type=number]{font-variant-numeric:tabular-nums}
       if (!visible.length) {
         const box = make("div", "model-empty");
         if (!models.length && provider === "llama_cpp") {
-          box.append(make("div", null, "Локальных GGUF пока нет."));
-          const toHf = make("button", "btn secondary small", "Скачать модель");
-          toHf.type = "button";
-          toHf.addEventListener("click", () => {
-            closeModelSheet();
-            const target = document.getElementById("hf-panel");
-            if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
-          });
-          box.append(toHf);
+          box.append(make("div", null, "Локальных GGUF пока нет. Скачай модель в приложении: Настройки → Магазин → Модели."));
         } else {
           box.append(make("div", null, "Ничего не нашлось. Можно ввести название вручную."));
         }
@@ -1188,13 +1161,10 @@ input[type=number]{font-variant-numeric:tabular-nums}
       needle = search.value;
       draw();
     });
-    document.addEventListener(
-      "keydown",
-      (event) => {
-        if (event.key === "Escape") closeModelSheet();
-      },
-      { once: true }
-    );
+    modelSheetKeyHandler = (event) => {
+      if (event.key === "Escape") closeModelSheet();
+    };
+    document.addEventListener("keydown", modelSheetKeyHandler);
     document.body.append(overlay);
     modelSheet = overlay;
     draw();
@@ -1384,488 +1354,6 @@ input[type=number]{font-variant-numeric:tabular-nums}
     return panel;
   }
 
-  async function loadLocalModels(force) {
-    if (demoMode) {
-      localState = { models: [], loaded: true, status: "Предпросмотр." };
-      return;
-    }
-    if (localLoading) return;
-    localLoading = true;
-    try {
-      const data = await api("/api/models/local");
-      localState.models = data.models || [];
-      localState.loaded = true;
-      localState.status = "";
-    } catch (error) {
-      localState.status = error.message;
-      localState.loaded = true;
-    } finally {
-      localLoading = false;
-      if (state && current === "llm") render({ keepScroll: true });
-    }
-  }
-
-  async function localAction(action, item) {
-    if (demoMode) {
-      toast("Предпросмотр: изменения не сохраняются");
-      return;
-    }
-    if (localBusy) return;
-    if (action === "delete" && !confirm("Удалить " + item.filename + "?")) return;
-    localBusy = true;
-    try {
-      const data = await api("/api/models/" + action, {
-        method: "POST",
-        body: JSON.stringify({ model: item.model }),
-      });
-      if (data.settings) state = data.settings;
-      toast(data.message || "Готово");
-      haptic("light");
-      if (action === "resume") {
-        hfDownload = data.download || hfDownload;
-        pollHfDownload();
-      }
-      if (action === "use") modelCache.delete("llama_cpp");
-      localState.loaded = false;
-      await loadLocalModels(true);
-    } catch (error) {
-      toast(error.message, true);
-      haptic("rigid");
-    } finally {
-      localBusy = false;
-    }
-  }
-
-  function localPanel() {
-    const panel = make("div", "panel");
-    panel.id = "local-panel";
-    const head = make("div", "panel-head");
-    head.append(make("div", "panel-title", "Локальные GGUF"));
-    const completed = localState.models.filter((item) => !item.partial).length;
-    const partial = localState.models.filter((item) => item.partial).length;
-    if (localState.loaded) {
-      head.append(
-        make("span", "count-badge", completed + (partial ? " + " + partial + " част." : ""))
-      );
-    }
-    panel.append(head);
-    if (!localState.loaded || localLoading) {
-      panel.append(make("div", "empty", "Смотрю папку локальных моделей…"));
-      return panel;
-    }
-    if (localState.status) {
-      panel.append(make("div", "empty", localState.status));
-      return panel;
-    }
-    if (!localState.models.length) {
-      panel.append(make("div", "empty", "Пока нет .gguf. Скачай модель ниже — она появится здесь."));
-      return panel;
-    }
-    const list = make("div", "local-list");
-    for (const item of localState.models) {
-      const row = make("div", "local-row");
-      const top = make("div", "local-head");
-      const main = make("div", "local-main");
-      main.append(make("div", "local-name", item.filename));
-      const meta = make("div", "local-meta");
-      meta.append(make("span", null, fmtBytes(item.size)));
-      if (item.source) meta.append(make("span", null, item.source));
-      if (item.partial && !item.can_resume) meta.append(make("span", null, "источник неизвестен"));
-      main.append(meta);
-      top.append(main);
-      top.append(
-        make(
-          "span",
-          "local-state" + (item.partial ? " partial" : (item.is_active ? " active" : "")),
-          item.partial ? "ЧАСТИЧНО" : (item.is_active ? "АКТИВНА" : "ГОТОВА")
-        )
-      );
-      row.append(top);
-      const actions = make("div", "local-actions");
-      if (!item.partial && !item.is_active) {
-        const use = make("button", "btn small", "Использовать");
-        use.type = "button";
-        use.disabled = localBusy;
-        use.addEventListener("click", () => localAction("use", item));
-        actions.append(use);
-      }
-      if (item.partial) {
-        const resume = make("button", "btn small", "Докачать");
-        resume.type = "button";
-        resume.disabled = localBusy || !item.can_resume;
-        if (!item.can_resume) resume.title = "Не знаю репозиторий: выбери файл в Hugging Face и запусти скачивание";
-        resume.addEventListener("click", () => localAction("resume", item));
-        actions.append(resume);
-      }
-      const remove = make("button", "btn danger small", "Удалить");
-      remove.type = "button";
-      remove.disabled = localBusy || item.external || (item.is_active && !item.partial);
-      if (item.external) remove.title = "Файл вне папки моделей — удалять его отсюда нельзя";
-      else if (item.is_active && !item.partial) remove.title = "Сначала выбери другую модель";
-      remove.addEventListener("click", () => localAction("delete", item));
-      actions.append(remove);
-      row.append(actions);
-      list.append(row);
-    }
-    panel.append(list);
-    return panel;
-  }
-
-  function hfProgressPanel() {
-    const status = hfDownload;
-    if (!status || !status.state || status.state === "idle") return null;
-    const box = make("div", "hf-progress");
-    box.id = "hf-progress";
-    box.dataset.state = status.state;
-    const head = make("div", "hf-progress-head");
-    const phase = status.message || "";
-    const title = make("span", "hf-progress-title", status.state === "done"
-      ? "Готово"
-      : (phase && (status.state === "running" || status.state === "starting")
-        ? phase + (status.percent !== null && status.percent !== undefined
-          ? " · " + status.percent + "%" : "")
-        : (status.percent !== null && status.percent !== undefined
-          ? "Скачиваю · " + status.percent + "%"
-          : (status.state === "starting" ? "Подготовка…" : "Скачиваю…"))));
-    const meta = make("span", "hf-progress-meta", status.total > 0
-      ? fmtBytes(status.done) + " / " + fmtBytes(status.total)
-      : (status.done ? fmtBytes(status.done) : ""));
-    head.append(title, meta);
-    box.append(head);
-    if (status.state === "running" || status.state === "starting") {
-      const bar = make("div", "hf-bar");
-      const fill = make("span");
-      fill.style.width = (status.percent || 0) + "%";
-      bar.append(fill);
-      box.append(bar);
-      const actions = make("div", "hf-actions");
-      const cancel = make("button", "btn secondary small", "Отменить");
-      cancel.type = "button";
-      cancel.addEventListener("click", cancelHfDownload);
-      actions.append(cancel);
-      box.append(actions);
-    } else if (status.state === "done") {
-      box.append(make("div", "hf-hint", status.message || "Модель скачана."));
-      const actions = make("div", "hf-actions");
-      const use = make("button", "btn small", "Сделать активной");
-      use.type = "button";
-      use.disabled = !status.model;
-      use.addEventListener("click", () => useHfModel(status.model));
-      actions.append(use);
-      box.append(actions);
-    } else {
-      box.append(make("div", "hf-hint", status.message || "Загрузка не удалась."));
-    }
-    return box;
-  }
-
-  function hfPanel() {
-    const panel = make("div", "panel");
-    panel.id = "hf-panel";
-    const head = make("div", "panel-head");
-    head.append(make("div", "panel-title", "Модели Hugging Face"));
-    head.append(make("span", "badge", "GGUF"));
-    panel.append(head);
-
-    const tools = make("div", "hf-tools");
-    tools.append(
-      make("div", "hf-hint", "Скачай GGUF в папку локальных моделей, затем сделай его активным. Поиск без запроса покажет популярные модели.")
-    );
-    const row = make("div", "hf-search-row");
-    const input = document.createElement("input");
-    input.type = "search";
-    input.placeholder = "Например, qwen3 gguf";
-    input.value = hfState.query;
-    input.autocomplete = "off";
-    input.setAttribute("aria-label", "Поиск моделей на Hugging Face");
-    input.addEventListener("input", () => { hfState.query = input.value; });
-    input.addEventListener("keydown", (event) => {
-      if (event.key !== "Enter") return;
-      event.preventDefault();
-      searchHf();
-    });
-    const button = make("button", "btn", hfBusy ? "Ищу…" : "Искать");
-    button.type = "button";
-    button.disabled = hfBusy;
-    button.addEventListener("click", searchHf);
-    row.append(input, button);
-    tools.append(row);
-    if (hfState.status) tools.append(make("div", "hf-hint", hfState.status));
-    panel.append(tools);
-
-    if (hfState.results.length) {
-      const results = make("div", "hf-results");
-      for (const item of hfState.results) {
-        const option = make("div", "hf-result" + (item.repo_id === hfState.repo ? " active" : ""));
-        option.tabIndex = 0;
-        option.setAttribute("role", "button");
-        const main = make("div", "hf-result-main");
-        main.append(make("div", "hf-repo", item.repo_id));
-        const meta = make("div", "hf-meta", "⬇ " + num(item.downloads) + " · ♥ " + num(item.likes));
-        if (item.gated) meta.append(document.createTextNode(" · 🔒"));
-        main.append(meta);
-        option.append(main);
-        const actions = make("div", "hf-actions");
-        const download = make("button", "btn secondary small", "Скачать");
-        download.type = "button";
-        download.disabled = hfBusy || Boolean(hfDownload && ["starting", "running"].includes(hfDownload.state));
-        download.title = "Скачать рекомендуемый GGUF и склеить шарды";
-        download.addEventListener("click", (event) => {
-          event.stopPropagation();
-          startHfRepoDownload(item.repo_id);
-        });
-        actions.append(download);
-        option.append(actions);
-        const pick = () => chooseHfRepo(item.repo_id);
-        option.addEventListener("click", pick);
-        option.addEventListener("keydown", (event) => {
-          if (event.key === "Enter" || event.key === " ") {
-            event.preventDefault();
-            pick();
-          }
-        });
-        results.append(option);
-      }
-      panel.append(results);
-    } else if (hfState.searchDone) {
-      panel.append(make("div", "empty", "Ничего не нашлось. Попробуй другой запрос."));
-    }
-
-    if (hfState.repo && hfState.files.length) {
-      const files = make("div", "hf-files");
-      for (const file of hfState.files) {
-        const entry = make("div", "hf-file");
-        const main = make("div");
-        main.append(make("div", "hf-file-name", file.filename));
-        const sizeText = file.size ? fmtBytes(file.size) : "размер неизвестен";
-        main.append(make(
-          "div",
-          "hf-file-size",
-          sizeText + (file.parts > 1 ? " · " + file.parts + " части, склеятся" : "")
-        ));
-        entry.append(main);
-        const download = make("button", "btn secondary small", "Скачать");
-        download.type = "button";
-        download.disabled = hfBusy || Boolean(hfDownload && ["starting", "running"].includes(hfDownload.state));
-        download.addEventListener("click", () => startHfDownload(file.filename));
-        entry.append(download);
-        files.append(entry);
-      }
-      panel.append(files);
-    } else if (hfState.repo && !hfBusy) {
-      panel.append(make("div", "empty", "В репозитории нет подходящих .gguf-файлов."));
-    }
-
-    const progress = hfProgressPanel();
-    if (progress) panel.append(progress);
-    return panel;
-  }
-
-  async function searchHf() {
-    if (demoMode) {
-      toast("Предпросмотр: поиск моделей недоступен");
-      return;
-    }
-    if (hfBusy) return;
-    hfBusy = true;
-    hfState.status = "Ищу GGUF-модели…";
-    hfState.results = [];
-    hfState.repo = "";
-    hfState.files = [];
-    hfState.searchDone = false;
-    render({ keepScroll: true });
-    try {
-      const data = await api(
-        "/api/hf/search?q=" + encodeURIComponent(hfState.query.trim()), null, 30000
-      );
-      hfState.results = data.models || [];
-      hfState.searchDone = true;
-      hfState.status = hfState.results.length
-        ? "Найдено: " + hfState.results.length
-        : "Ничего не найдено.";
-      haptic("light");
-    } catch (error) {
-      hfState.status = error.message;
-      toast(error.message, true);
-    } finally {
-      hfBusy = false;
-      render({ keepScroll: true });
-    }
-    // Как в GUI: сразу открываем файлы первого результата, чтобы кнопки
-    // «Скачать» были видны без лишнего клика.
-    if (hfState.results.length) chooseHfRepo(hfState.results[0].repo_id);
-  }
-
-  async function chooseHfRepo(repo) {
-    if (demoMode) {
-      toast("Предпросмотр: список файлов недоступен");
-      return;
-    }
-    if (hfBusy) return;
-    hfState.repo = repo;
-    hfState.files = [];
-    hfBusy = true;
-    hfState.status = "Загружаю файлы " + repo + "…";
-    render({ keepScroll: true });
-    try {
-      const data = await api(
-        "/api/hf/files?repo=" + encodeURIComponent(repo), null, 30000
-      );
-      hfState.files = data.files || [];
-      const splitCount = hfState.files.filter((file) => file.split).length;
-      hfState.status = "Файлов: " + hfState.files.length
-        + (splitCount ? " (разбитых: " + splitCount + ")" : "");
-      haptic("light");
-    } catch (error) {
-      hfState.status = error.message;
-      toast(error.message, true);
-    } finally {
-      hfBusy = false;
-      render({ keepScroll: true });
-    }
-  }
-
-  async function startHfRepoDownload(repo) {
-    if (demoMode) {
-      toast("Предпросмотр: загрузка недоступна");
-      return;
-    }
-    if (hfBusy || (hfDownload && ["starting", "running"].includes(hfDownload.state))) return;
-    hfBusy = true;
-    hfState.status = "Выбираю файл " + repo + "…";
-    render({ keepScroll: true });
-    try {
-      const data = await api("/api/hf/download", {
-        method: "POST",
-        body: JSON.stringify({
-          repo: repo,
-          file: "",
-          revision: "main",
-          prefer: hfState.query,
-        }),
-      });
-      hfDownload = data.download || hfDownload;
-      hfState.status = data.message || "Загрузка началась.";
-      toast(data.message || "Загрузка началась");
-      haptic("light");
-      pollHfDownload();
-    } catch (error) {
-      hfState.status = error.message;
-      toast(error.message, true);
-      haptic("rigid");
-    } finally {
-      hfBusy = false;
-      render({ keepScroll: true });
-    }
-  }
-
-  async function startHfDownload(filename) {
-    if (demoMode) {
-      toast("Предпросмотр: загрузка недоступна");
-      return;
-    }
-    if (!hfState.repo || hfBusy) return;
-    hfBusy = true;
-    render({ keepScroll: true });
-    try {
-      const data = await api("/api/hf/download", {
-        method: "POST",
-        body: JSON.stringify({ repo: hfState.repo, file: filename, revision: "main" }),
-      });
-      hfDownload = data.download || hfDownload;
-      hfState.status = "Загрузка началась.";
-      toast(data.message || "Загрузка началась");
-      haptic("light");
-      pollHfDownload();
-    } catch (error) {
-      toast(error.message, true);
-      haptic("rigid");
-    } finally {
-      hfBusy = false;
-      render({ keepScroll: true });
-    }
-  }
-
-  async function cancelHfDownload() {
-    try {
-      const data = await api("/api/hf/cancel", { method: "POST", body: "{}" });
-      hfDownload = data.download || hfDownload;
-      toast(data.message || "Останавливаю…");
-      render({ keepScroll: true });
-      pollHfDownload();
-    } catch (error) {
-      toast(error.message, true);
-    }
-  }
-
-  async function useHfModel(model) {
-    if (demoMode) {
-      toast("Предпросмотр: модель не переключается");
-      return;
-    }
-    if (!model) return;
-    try {
-      const data = await api("/api/models/use", {
-        method: "POST",
-        body: JSON.stringify({ model }),
-      });
-      state = data.settings || state;
-      modelCache.clear();
-      toast(data.message || "Модель выбрана");
-      haptic("light");
-      render({ keepScroll: true });
-    } catch (error) {
-      toast(error.message, true);
-    }
-  }
-
-  async function pollHfDownload() {
-    if (demoMode) return;
-    clearTimeout(hfPollTimer);
-    try {
-      const data = await api("/api/hf/download");
-      const next = data.download || null;
-      const previous = hfDownload;
-      hfDownload = next;
-      if (!next || next.state === "idle") return;
-      if ([ "starting", "running" ].includes(next.state)) {
-        if (!document.getElementById("hf-progress")) {
-          render({ keepScroll: true });
-        } else {
-          updateHfProgress();
-        }
-        hfPollTimer = setTimeout(pollHfDownload, 1000);
-      } else if (!previous || previous.state !== next.state) {
-        if (next.state === "done") {
-          modelCache.delete("llama_cpp");
-          localState.loaded = false;
-          loadLocalModels(true);
-        }
-        render({ keepScroll: true });
-      }
-    } catch (_) {
-      hfPollTimer = setTimeout(pollHfDownload, 3000);
-    }
-  }
-
-  function updateHfProgress() {
-    const status = hfDownload;
-    const box = document.getElementById("hf-progress");
-    if (!box || !status) return;
-    const title = box.querySelector(".hf-progress-title");
-    const meta = box.querySelector(".hf-progress-meta");
-    const fill = box.querySelector(".hf-bar > span");
-    const phase = status.message || "";
-    if (title) title.textContent = phase
-      ? phase + (status.percent !== null && status.percent !== undefined
-        ? " · " + status.percent + "%" : "")
-      : (status.percent !== null && status.percent !== undefined
-        ? "Скачиваю · " + status.percent + "%" : "Скачиваю…");
-    if (meta) meta.textContent = status.total > 0
-      ? fmtBytes(status.done) + " / " + fmtBytes(status.total) : (status.done ? fmtBytes(status.done) : "");
-    if (fill) fill.style.width = (status.percent || 0) + "%";
-  }
-
   function syncRow(row, sectionId, field) {
     const button = row.querySelector(".switch");
     if (button) {
@@ -1905,7 +1393,11 @@ input[type=number]{font-variant-numeric:tabular-nums}
       haptic("light");
       return;
     }
-    if (busy) return;
+    if (busy) {
+      syncRow(row, current, field);
+      toast("Сначала дождись сохранения", true);
+      return;
+    }
     busy = true;
     const sectionId = current;
     row.classList.add("is-saving");
@@ -2584,7 +2076,7 @@ input[type=number]{font-variant-numeric:tabular-nums}
     return fragment;
   }
 
-  const callState = { recorder: null, chunks: [], stream: null, busy: false, player: null };
+  const callState = { recorder: null, chunks: [], stream: null, busy: false, player: null, discard: false };
 
   function blobToBase64(blob) {
     return new Promise((resolve, reject) => {
@@ -2602,6 +2094,21 @@ input[type=number]{font-variant-numeric:tabular-nums}
     if (callState.player) {
       try { callState.player.pause(); } catch (_) { /* уже остановлен */ }
       callState.player = null;
+    }
+  }
+
+  function stopCallActivity() {
+    stopCallPlayback();
+    const recorder = callState.recorder;
+    if (recorder) {
+      callState.recorder = null;
+      callState.discard = true;
+      try { recorder.stop(); } catch (_) { callState.discard = false; }
+    }
+    const stream = callState.stream;
+    if (stream) {
+      try { stream.getTracks().forEach((track) => track.stop()); } catch (_) { /* уже остановлен */ }
+      callState.stream = null;
     }
   }
 
@@ -2699,6 +2206,10 @@ input[type=number]{font-variant-numeric:tabular-nums}
         recorder.onstop = () => {
           stream.getTracks().forEach((track) => track.stop());
           callState.stream = null;
+          if (callState.discard) {
+            callState.discard = false;
+            return;
+          }
           const type = recorder.mimeType || mime || "audio/webm";
           const blob = new Blob(callState.chunks, { type: type.split(";")[0] });
           if (blob.size < 800) {
@@ -2737,6 +2248,7 @@ input[type=number]{font-variant-numeric:tabular-nums}
     const settings = options || {};
     const section = state.sections.find((item) => item.id === current) || state.sections[0];
     if (!section) return;
+    if (section.id !== "call") stopCallActivity();
     const scroll = settings.scroll !== undefined ? settings.scroll : window.scrollY;
     const fragment = document.createDocumentFragment();
     fragment.append(sectionHead(section));
@@ -2754,10 +2266,6 @@ input[type=number]{font-variant-numeric:tabular-nums}
       fragment.append(renderMcpPanel());
     } else {
       fragment.append(renderFields(section));
-      if (section.id === "llm") {
-        fragment.append(localPanel());
-        fragment.append(hfPanel());
-      }
       if (section.id === "telegram") {
         const access = whitelistPanel();
         if (access) fragment.append(access);
@@ -2948,8 +2456,6 @@ input[type=number]{font-variant-numeric:tabular-nums}
     themeButton.hidden = false;
     demoBanner.hidden = false;
     state = demoState();
-    localState.loaded = true;
-    localState.status = "";
     titleEl.textContent = state.assistant;
     subtitleEl.textContent = "Настройки ассистента";
     versionEl.textContent = "v" + state.version;

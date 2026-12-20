@@ -929,10 +929,11 @@ class ChatView(QTextBrowser):
             label = "bm.send" if selected else "bm.send_default"
             footer = (
                 '<div style="margin-top: 12px;">'
-                f'<a href="bm:{bm_id}:send" style="color: #0a0d14; '
+                f'<a href="bm:{bm_id}:send" style="color: {ON_ACCENT}; '
                 f'background: {ACCENT_PRIMARY}; font-size: 12px; font-weight: 700; '
-                'text-decoration: none;">&nbsp;&nbsp;'
-                f'➤ {i18n.tr(label)}&nbsp;&nbsp;</a>'
+                'text-decoration: none; padding: 5px 12px; border-radius: 8px; '
+                'display: inline-block;">'
+                f'➤ {i18n.tr(label)}</a>'
                 f'<span style="color: {TEXT_DIM}; font-size: 11px;">&nbsp;&nbsp;'
                 f'{i18n.tr("bm.hint")}</span></div>'
             )

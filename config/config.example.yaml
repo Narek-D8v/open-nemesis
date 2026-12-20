@@ -30,6 +30,9 @@ assistant:
   simple_tools: []      # пусто — встроенный список простых инструментов
   simple_tool_limit: 6
   simple_history_chars: 12000
+  # Маленькая модель после ответа на задачу-создание один раз проверяет
+  # себя по задаче и исправляет ошибки (качество ближе к большим моделям).
+  simple_self_check: true
   # Файл с дополнительным системным промптом. Правки файла подхватываются
   # на следующем сообщении, перезапуск не нужен.
   prompt_file: ""
@@ -625,6 +628,18 @@ gui:
   # тема, Ctrl+Alt+Z / Ctrl+Alt+Shift+Z — откат/повтор, Ctrl+Shift+F — форк,
   # Ctrl+Shift+H — таймлайн). Пустая строка отключает действие.
   keybinds: {}
+
+# --- Персонаж (аватар) поверх окон ---
+# enabled: показывать окно персонажа
+# mode: 3d (VRM/GLB/GLTF в отдельном процессе; по умолчанию модель Немуси)
+#       | skeleton (2D-скелет без SDK) | sprites (PNG/WebP/APNG из sprites_dir)
+avatar:
+  enabled: false
+  mode: "3d"
+  size: 280
+  opacity: 1.0
+  model_path: "data/avatar/models/Nemesis.vrm"
+  sprites_dir: "data/avatar/sprites"
 
 # --- Модули ---
 # Тяжёлые опциональные подсистемы: modules/<id>/module.yaml. Отличаются от

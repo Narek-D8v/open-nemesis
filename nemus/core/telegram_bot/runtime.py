@@ -574,6 +574,7 @@ class RuntimeMixin:
         self._app.add_handler(CommandHandler("btw", self._cmd_btw))
         self._app.add_handler(CommandHandler("id", self._cmd_id))
         self._app.add_handler(CommandHandler("stop", self._cmd_stop))
+        self._app.add_handler(CommandHandler("restart", self._cmd_restart))
         self._app.add_handler(CommandHandler("panel", self._cmd_panel))
         self._app.add_handler(CommandHandler("pc", self._cmd_pc))
         self._app.add_handler(CommandHandler("doctor", self._cmd_doctor))
@@ -827,10 +828,13 @@ class RuntimeMixin:
                     BotCommand("jobs", "Фоновые команды"),
                     BotCommand("auto", "Автопилот"),
                     BotCommand("heal", "Инциденты и самовосстановление"),
+                    BotCommand("modules", "Список модулей"),
+                    BotCommand("module", "Управление модулем"),
                     BotCommand("macros", "Сохранённые макросы ввода"),
                     BotCommand("panel", "Настройки (Mini App)"),
                     BotCommand("id", "Мой ID"),
                     BotCommand("help", "Все команды с примерами"),
+                    BotCommand("restart", "Перезапустить бота"),
                     BotCommand("stop", "Остановить бота"),
                 ]
             )

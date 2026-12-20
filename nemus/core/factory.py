@@ -16,6 +16,7 @@ from nemus.core.modules import ModuleManager, ModuleToolAdapter
 from nemus.core.notes import NoteBook
 from nemus.core.permissions import PermissionManager
 from nemus.core.reminder import ReminderScheduler
+from nemus.core.scenarios import ScenarioEngine
 from nemus.core.tools.all import all_builtin_tools
 from nemus.core.tools.base import Tool
 from nemus.core.tools.diary_tools import diary_tools
@@ -69,6 +70,8 @@ class Core:
     tools: list[Tool] = field(default_factory=list)
     mcp_manager: MCPManager | None = None
     reminder: ReminderScheduler | None = None
+    #: сценарии-команды: триггер → условие → действие
+    scenarios: ScenarioEngine | None = None
     #: тяжёлые опциональные подсистемы (``modules/<id>``)
     modules: ModuleManager | None = None
 
@@ -302,6 +305,7 @@ def _apply_memory_tools(registry: ToolRegistry, config: Config) -> None:
     else:
         registry.unregister("remember_fact")
         registry.unregister("recall_fact")
+        registry.unregister("search_memory")
 
 
 def _inject_reminder(
@@ -314,7 +318,7 @@ def _inject_reminder(
 
 
 def _inject_memory(registry: ToolRegistry, memory: Memory | None) -> None:
-    for tool_name in ("remember_fact", "recall_fact"):
+    for tool_name in ("remember_fact", "recall_fact", "search_memory"):
         tool = registry.get(tool_name)
         if tool is not None:
             tool.memory = memory
@@ -481,6 +485,7 @@ def build_core(
 
     # --- память ---
     memory = Memory(config.memory.database)
+    memory.notes_path = Path(config.memory.notes_file)
 
     # --- инъекция контекста в инструменты, которым нужен реестр/память/пути ---
     _inject_settings(registry, config)
@@ -526,6 +531,8 @@ def build_core(
     )
     logger.info(f"Всего инструментов зарегистрировано: {len(registry)}")
 
+    scenario_engine = ScenarioEngine(config)
+
     return Core(
         config=config,
         llm=llm,
@@ -538,5 +545,6 @@ def build_core(
         tools=list(registry),
         mcp_manager=mcp_manager,
         reminder=reminder,
+        scenarios=scenario_engine,
         modules=modules,
     )

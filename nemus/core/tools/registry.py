@@ -74,7 +74,18 @@ class ToolRegistry:
         try:
             return tool.execute(**arguments)
         except TypeError as exc:
-            return ToolResult.failure(f"Неверные аргументы для {name}: {exc}")
+            # TypeError внутри инструмента — не вина аргументов: иначе
+            # модель получает ложное «Неверные аргументы» и чинит не то
+            text = str(exc)
+            if (
+                "unexpected keyword" in text
+                or "positional argument" in text
+                or "missing" in text
+                or "got multiple values" in text
+            ):
+                return ToolResult.failure(f"Неверные аргументы для {name}: {exc}")
+            logger.exception(f"Ошибка выполнения инструмента {name}")
+            return ToolResult.failure(f"{name} упал с ошибкой: {exc}")
         except (Exception, SystemExit) as exc:  # noqa: BLE001
             # SystemExit (exit()/sys.exit() из плагина) не должен валить приложение.
             logger.exception(f"Ошибка выполнения инструмента {name}")

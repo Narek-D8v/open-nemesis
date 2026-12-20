@@ -181,7 +181,8 @@ def test_http() -> None:
         assert "id=\"content\"" in str(html)
         assert "/api/settings" in str(html)
         assert "/api/models" in str(html)
-        assert "hf-panel" in str(html)
+        # магазин локальных моделей перенесён в приложение (Магазин → Модели)
+        assert "hf-panel" not in str(html) and "local-panel" not in str(html)
 
         status, _ = _request(base + "/api/settings")
         assert status == 401

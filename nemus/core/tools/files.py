@@ -78,8 +78,9 @@ class ListDirectoryTool(Tool):
 class ReadFileTool(Tool):
     name = "read_file"
     description = (
-        "Читает текстовый файл (до 200 КБ). Относительный путь — от корня "
-        "приложения."
+        "Читает текстовый файл (до 200 КБ). Для больших файлов используй "
+        "offset (номер строки с 1) и limit (сколько строк), чтобы читать "
+        "частями. Относительный путь — от корня приложения."
     )
     parameters = {
         "type": "object",
@@ -88,6 +89,14 @@ class ReadFileTool(Tool):
             "encoding": {
                 "type": "string",
                 "description": "Кодировка, по умолчанию utf-8.",
+            },
+            "offset": {
+                "type": "integer",
+                "description": "Номер первой строки (с 1), по умолчанию 1.",
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Сколько строк прочитать; 0 — все.",
             },
         },
         "required": ["path"],
@@ -98,7 +107,14 @@ class ReadFileTool(Tool):
     protected_path: Path | None = None
     protected_access: Any = None
 
-    def execute(self, path: str = "", encoding: str = "utf-8", **_: object) -> ToolResult:
+    def execute(
+        self,
+        path: str = "",
+        encoding: str = "utf-8",
+        offset: int = 0,
+        limit: int = 0,
+        **_: object,
+    ) -> ToolResult:
         target = _expand(path)
         if not target.is_file():
             return ToolResult.failure(f"Файл не найден: {target}")
@@ -117,6 +133,28 @@ class ReadFileTool(Tool):
             text = data.decode(encoding, errors="replace")
         except Exception as exc:  # noqa: BLE001
             return ToolResult.failure(f"Не удалось прочитать: {exc}")
+        lines = text.splitlines()
+        try:
+            start = max(0, int(offset or 1) - 1)
+        except (TypeError, ValueError):
+            start = 0
+        try:
+            count = max(0, int(limit or 0))
+        except (TypeError, ValueError):
+            count = 0
+        if start or count:
+            if start >= max(len(lines), 1):
+                return ToolResult.failure(
+                    f"offset {start + 1} больше числа строк в файле ({len(lines)})."
+                )
+            end = start + count if count else len(lines)
+            chunk = lines[start:end]
+            body = "\n".join(chunk)
+            header = (
+                f"Файл {target} (строки {start + 1}–{start + len(chunk)} "
+                f"из {len(lines)}):\n"
+            )
+            return ToolResult.success(header + body)
         return ToolResult.success(f"Файл {target}:\n{text}")
 
 

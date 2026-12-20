@@ -76,5 +76,44 @@ class RecallFactTool(Tool):
         return ToolResult.success("Сохранённые факты:\n" + body)
 
 
+class SearchMemoryTool(Tool):
+    """Ищет по сохранённым фактам и заметкам (SQLite FTS5 + BM25)."""
+
+    name = "search_memory"
+    description = (
+        "Ищет по старым фактам и заметкам. Лёгкий локальный полнотекстовый поиск "
+        "(FTS5 + BM25), без внешних сервисов. Используй, когда пользователь "
+        "спрашивает «что я говорил / что мы решили / напомни»."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "Слова для поиска."},
+            "limit": {"type": "integer", "description": "Сколько результатов (по умолчанию 5)."},
+        },
+        "required": ["query"],
+    }
+    risk = RiskLevel.SAFE
+
+    memory: Any = None
+
+    def execute(self, query: str = "", limit: int = 5, **_: object) -> ToolResult:
+        if self.memory is None:
+            return ToolResult.failure("Память не подключена.")
+        if not str(query).strip():
+            return ToolResult.failure("Пустой поисковый запрос.")
+        try:
+            found = self.memory.search(str(query), limit=max(1, min(int(limit or 5), 20)))
+        except Exception as exc:  # noqa: BLE001
+            return ToolResult.failure(f"Поиск по памяти не удался: {exc}")
+        if not found:
+            return ToolResult.success(f"По запросу «{query}» ничего не найдено.")
+        lines = []
+        for item in found:
+            label = "факт" if item["scope"] == "fact" else "заметка"
+            lines.append(f"- [{label}] {item['text']}")
+        return ToolResult.success("Найдено в памяти:\n" + "\n".join(lines))
+
+
 def memory_tools() -> list[Tool]:
-    return [RememberFactTool(), RecallFactTool()]
+    return [RememberFactTool(), RecallFactTool(), SearchMemoryTool()]

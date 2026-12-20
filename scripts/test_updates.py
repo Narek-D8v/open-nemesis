@@ -44,7 +44,7 @@ def test_version_compare() -> None:
 def test_release_parsing() -> None:
     payload = {
         "tag_name": "v0.3.0",
-        "html_url": "https://github.com/Narek-D8v/Nemesis-desktop/releases/tag/v0.3.0",
+        "html_url": "https://github.com/Narek-D8v/open-nemesis/releases/tag/v0.3.0",
         "body": "Что нового: обновления",
         "published_at": "2026-12-01T10:00:00Z",
         "assets": [
@@ -146,6 +146,85 @@ def test_diagnostics_report() -> None:
     print("ok  отчёт диагностики собирается без сети и модулей")
 
 
+def test_update_source_and_script() -> None:
+    root = Path(tempfile.mkdtemp(prefix="nemus_git_"))
+    (root / ".git").mkdir()
+    (root / "requirements.txt").write_text("", encoding="utf-8")
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, cwd, timeout=600.0):
+        calls.append(cmd)
+        if "rev-parse" in cmd:
+            return 0, "true"
+        if "pull" in cmd:
+            return 0, "Updating\nAlready up to date."
+        return 0, ""
+
+    with patch.object(updates, "source_checkout", return_value=True), patch.object(
+        updates.shutil, "which", return_value="git"
+    ), patch.object(updates, "_run", side_effect=fake_run):
+        up_to_date = updates.update_source(root)
+    assert up_to_date.ok and not up_to_date.restart_needed, up_to_date
+
+    def fake_pull(cmd, cwd, timeout=600.0):
+        if "rev-parse" in cmd:
+            return 0, "true"
+        if "pull" in cmd:
+            return 0, "Fast-forward\n файл | 1 +"
+        return 0, ""
+
+    with patch.object(updates.shutil, "which", return_value="git"), patch.object(
+        updates, "_run", side_effect=fake_pull
+    ):
+        updated = updates.update_source(root)
+    assert updated.ok and updated.restart_needed, updated
+
+    staging = root / "staging"
+    staging.mkdir()
+    app_dir = root / "app"
+    app_dir.mkdir()
+    script = updates._write_update_script(
+        staging, app_dir, app_dir / "Nemesis.exe"
+    )
+    text = script.read_text(encoding="utf-8")
+    assert "robocopy" in text and str(staging) in text and str(app_dir) in text
+    assert "Nemesis.exe" in text
+    print("ok  обновление исходников и скрипт замены exe готовятся")
+
+
+def test_model_recommendations() -> None:
+    from nemus.core.providers.hf_catalog import HFModel
+    from nemus.core.providers.hf_recommend import (
+        HardwareProfile,
+        estimate_params_b,
+        filter_by_params,
+        recommend_models,
+        sort_models,
+    )
+
+    assert estimate_params_b("Qwen/Qwen2.5-7B-Instruct-GGUF") == 7.0
+    assert estimate_params_b("bartowski/Llama-3.2-1B-Instruct-GGUF") == 1.0
+    assert estimate_params_b("some/unknown") == 0.0
+
+    models = [
+        HFModel("a/1B-GGUF", downloads=10, likes=2),
+        HFModel("b/7B-GGUF", downloads=50, likes=100),
+        HFModel("c/14B-GGUF", downloads=5, likes=9),
+    ]
+    assert [m.repo_id for m in filter_by_params(models, "le2")] == ["a/1B-GGUF"]
+    assert [m.repo_id for m in filter_by_params(models, "b6_10")] == ["b/7B-GGUF"]
+    assert [m.repo_id for m in filter_by_params(models, "gt10")] == ["c/14B-GGUF"]
+    assert sort_models(models, "likes")[0].repo_id == "b/7B-GGUF"
+    assert sort_models(models, "downloads")[0].repo_id == "b/7B-GGUF"
+
+    weak = recommend_models(HardwareProfile(ram_gb=8, vram_gb=0), limit=3)
+    assert weak and all(item.approx_gb <= 4.0 for item in weak), weak
+    strong = recommend_models(HardwareProfile(ram_gb=32, vram_gb=12), limit=2)
+    assert strong and max(item.params_b for item in strong) >= 7.0, strong
+    print("ok  рекомендации моделей подбираются под железо и фильтры работают")
+
+
 def main() -> int:
     test_version_compare()
     test_release_parsing()
@@ -153,6 +232,8 @@ def main() -> int:
     test_layout_first_run_and_update()
     test_layout_skips_dev()
     test_diagnostics_report()
+    test_update_source_and_script()
+    test_model_recommendations()
     print("\nUPDATE/DIAGNOSTICS TESTS PASSED")
     return 0
 

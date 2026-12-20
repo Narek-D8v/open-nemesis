@@ -1,14 +1,16 @@
-"""Магазин скиллов и плагинов: отдельное окно с карточками и установкой.
+"""Магазин скиллов, плагинов и локальных моделей.
 
-Две части: «Скиллы» (витрина, поиск и скачанное — как раньше; скиллы из
-скилл-паков с плагинами тоже здесь) и «Плагины» (плагины Claude Code
-целиком: скиллы, команды и агенты внутри). Установка — один клик по «+»:
-пакет скачивается в фоне и сразу работает со следующего запроса.
+Три части: «Скиллы» (витрина, поиск и скачанное — как раньше; скиллы из
+скилл-паков с плагинами тоже здесь), «Плагины» (плагины Claude Code
+целиком: скиллы, команды и агенты внутри) и «Модели» (локальные GGUF
+с Hugging Face: рекомендации под железо ноутбука, поиск и фильтры по
+звёздам и размеру, скачивание и управление установленными).
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
@@ -20,6 +22,8 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -28,6 +32,35 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from shiboken6 import isValid
+
+from nemus.config import (
+    PROJECT_ROOT,
+    get_config,
+    load_config,
+    save_config,
+)
+from nemus.core.providers.hf_catalog import (
+    HFCatalogError,
+    HFModel,
+    choose_hf_file,
+    group_hf_files,
+    list_hf_gguf_files,
+    search_hf_models,
+)
+from nemus.core.providers.hf_download import (
+    download_hf_model,
+    format_bytes,
+)
+from nemus.core.providers.hf_recommend import (
+    PARAM_BUCKETS,
+    HardwareProfile,
+    RecommendedModel,
+    detect_hardware,
+    estimate_params_b,
+    filter_by_params,
+    recommend_models,
+    sort_models,
+)
 
 from nemus.core.skill_install import format_install_result, install_from_command
 from nemus.core.skill_store import (
@@ -324,8 +357,92 @@ class _PluginUpdateWorker(QThread):
             self.done.emit(self._folder, False, str(exc))
 
 
+class _HardwareWorker(QThread):
+    """Определяет железо ноутбука в фоне (nvidia-smi/PowerShell бывают медленными)."""
+
+    done = Signal(object)  # HardwareProfile
+
+    def run(self) -> None:  # noqa: D102
+        try:
+            self.done.emit(detect_hardware())
+        except Exception:  # noqa: BLE001
+            self.done.emit(HardwareProfile())
+
+
+class _ModelsSearchWorker(QThread):
+    """Ищет GGUF-модели на Hugging Face."""
+
+    done = Signal(object, str)  # list[HFModel], error
+
+    def __init__(self, query: str, endpoint: str, sort: str = "downloads") -> None:
+        super().__init__()
+        self._query = query
+        self._endpoint = endpoint
+        self._sort = sort
+
+    def run(self) -> None:  # noqa: D102
+        try:
+            found = search_hf_models(
+                self._query, endpoint=self._endpoint, sort=self._sort
+            )
+            self.done.emit(found, "")
+        except HFCatalogError as exc:
+            self.done.emit([], str(exc))
+        except Exception as exc:  # noqa: BLE001
+            self.done.emit([], str(exc))
+
+
+class _ModelFilesWorker(QThread):
+    """Загружает список GGUF-файлов выбранного репозитория."""
+
+    done = Signal(object, str, str)  # files, error, repo
+
+    def __init__(self, repo: str, endpoint: str) -> None:
+        super().__init__()
+        self._repo = repo
+        self._endpoint = endpoint
+
+    def run(self) -> None:  # noqa: D102
+        try:
+            files = list_hf_gguf_files(self._repo, endpoint=self._endpoint)
+            self.done.emit(files, "", self._repo)
+        except HFCatalogError as exc:
+            self.done.emit([], str(exc), self._repo)
+        except Exception as exc:  # noqa: BLE001
+            self.done.emit([], str(exc), self._repo)
+
+
+class _ModelDownloadWorker(QThread):
+    """Качает GGUF в папку локальных моделей в фоне."""
+
+    progress = Signal(int, int)
+    done = Signal(bool, str, str)  # ok, error, path
+
+    def __init__(
+        self, cfg: Any, repo: str, filename: str, revision: str = "main"
+    ) -> None:
+        super().__init__()
+        self._cfg = cfg
+        self._repo = repo
+        self._filename = filename
+        self._revision = revision
+
+    def run(self) -> None:  # noqa: D102
+        try:
+            path = download_hf_model(
+                self._cfg,
+                repo=self._repo,
+                filename=self._filename,
+                revision=self._revision,
+                progress=lambda done, total: self.progress.emit(done, total),
+            )
+            self.done.emit(True, "", str(path))
+        except Exception as exc:  # noqa: BLE001
+            self.done.emit(False, str(exc), "")
+
+
 class SkillStoreDialog(QDialog):
-    """Окно магазина скиллов: витрина, поиск, уже скачанное."""
+    """Окно магазина: скиллы, плагины и локальные модели."""
 
     #: имя установленного скилла — чтобы главное окно обновило подсказки
     installed = Signal(str)
@@ -400,6 +517,20 @@ class SkillStoreDialog(QDialog):
         self._command_worker: _CommandWorker | None = None
         self._last_command = ""
 
+        #: локальные модели: железо, поиск, скачивание и установленные
+        self._hw_worker: _HardwareWorker | None = None
+        self._models_hw: HardwareProfile | None = None
+        self._models_search_worker: _ModelsSearchWorker | None = None
+        self._model_files_worker: _ModelFilesWorker | None = None
+        self._model_download_worker: _ModelDownloadWorker | None = None
+        self._models_results: list[HFModel] = []
+        self._models_loading = False
+        self._model_downloading = False
+        self._model_rec_buttons: dict[str, QPushButton] = {}
+        self._model_search_buttons: dict[str, QPushButton] = {}
+        self._models_started = False
+        self._model_installed_loaded = False
+
         self._build()
         self._reload_installed()
         self._reload_plugin_installed()
@@ -410,6 +541,19 @@ class SkillStoreDialog(QDialog):
         self._auto.setInterval(60_000)
         self._auto.timeout.connect(self._auto_refresh)
         self._auto.start()
+
+    def keyPressEvent(self, event: Any) -> None:  # noqa: N802, ANN401
+        """Enter в поле поиска не нажимает кнопку диалога по умолчанию."""
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            # в магазине нет кнопки «по умолчанию»: Enter ищет, а не ставит
+            for button in self.findChildren(QPushButton):
+                if button.autoDefault() or button.isDefault():
+                    button.setAutoDefault(False)
+                    button.setDefault(False)
+            if isinstance(self.focusWidget(), QLineEdit):
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     # ------------------------------------------------------------------ сборка
     def _build(self) -> None:
@@ -424,12 +568,12 @@ class SkillStoreDialog(QDialog):
         header.addWidget(title)
         header.addStretch(1)
         self.btn_command = QPushButton(i18n.tr("store.command"))
-        self.btn_command.setObjectName("Ghost")
+        self.btn_command.setProperty("variant", "ghost")
         self.btn_command.setToolTip(i18n.tr("store.command_tip"))
         self.btn_command.clicked.connect(self._install_by_command)
         header.addWidget(self.btn_command)
         self.btn_refresh = QPushButton(i18n.tr("store.refresh"))
-        self.btn_refresh.setObjectName("Ghost")
+        self.btn_refresh.setProperty("variant", "ghost")
         self.btn_refresh.setToolTip(i18n.tr("store.refresh_tip"))
         self.btn_refresh.clicked.connect(self._refresh_recommended)
         header.addWidget(self.btn_refresh)
@@ -443,6 +587,9 @@ class SkillStoreDialog(QDialog):
         )
         self.section_plugins = self.sections.addTab(
             self._plugins_page(), i18n.tr("store.section.plugins")
+        )
+        self.section_models = self.sections.addTab(
+            self._models_page(), i18n.tr("store.section.models")
         )
         self.sections.currentChanged.connect(self._on_section_changed)
         box.addWidget(self.sections, 1)
@@ -466,12 +613,12 @@ class SkillStoreDialog(QDialog):
         hint.setWordWrap(True)
         top.addWidget(hint, 1)
         self.btn_skill_zip = QPushButton(i18n.tr("store.plugin_local_zip"))
-        self.btn_skill_zip.setObjectName("Ghost")
+        self.btn_skill_zip.setProperty("variant", "ghost")
         self.btn_skill_zip.setToolTip(i18n.tr("store.skill_local_zip_tip"))
         self.btn_skill_zip.clicked.connect(self._pick_skill_zip)
         top.addWidget(self.btn_skill_zip, 0, Qt.AlignmentFlag.AlignTop)
         self.btn_skill_folder = QPushButton(i18n.tr("store.plugin_local_folder"))
-        self.btn_skill_folder.setObjectName("Ghost")
+        self.btn_skill_folder.setProperty("variant", "ghost")
         self.btn_skill_folder.setToolTip(i18n.tr("store.skill_local_folder_tip"))
         self.btn_skill_folder.clicked.connect(self._pick_skill_folder)
         top.addWidget(self.btn_skill_folder, 0, Qt.AlignmentFlag.AlignTop)
@@ -484,7 +631,7 @@ class SkillStoreDialog(QDialog):
         self.search_input.returnPressed.connect(self._run_search)
         row.addWidget(self.search_input, 1)
         self.btn_search = QPushButton(i18n.tr("store.find"))
-        self.btn_search.setObjectName("Ghost")
+        self.btn_search.setProperty("variant", "ghost")
         self.btn_search.clicked.connect(self._run_search)
         row.addWidget(self.btn_search)
         box.addLayout(row)
@@ -540,12 +687,12 @@ class SkillStoreDialog(QDialog):
         hint.setWordWrap(True)
         top.addWidget(hint, 1)
         self.btn_plugin_zip = QPushButton(i18n.tr("store.plugin_local_zip"))
-        self.btn_plugin_zip.setObjectName("Ghost")
+        self.btn_plugin_zip.setProperty("variant", "ghost")
         self.btn_plugin_zip.setToolTip(i18n.tr("store.plugin_local_zip_tip"))
         self.btn_plugin_zip.clicked.connect(self._pick_plugin_zip)
         top.addWidget(self.btn_plugin_zip, 0, Qt.AlignmentFlag.AlignTop)
         self.btn_plugin_folder = QPushButton(i18n.tr("store.plugin_local_folder"))
-        self.btn_plugin_folder.setObjectName("Ghost")
+        self.btn_plugin_folder.setProperty("variant", "ghost")
         self.btn_plugin_folder.setToolTip(i18n.tr("store.plugin_local_folder_tip"))
         self.btn_plugin_folder.clicked.connect(self._pick_plugin_folder)
         top.addWidget(self.btn_plugin_folder, 0, Qt.AlignmentFlag.AlignTop)
@@ -560,7 +707,7 @@ class SkillStoreDialog(QDialog):
         self.plugin_search_input.returnPressed.connect(self._run_plugin_search)
         row.addWidget(self.plugin_search_input, 1)
         self.btn_plugin_search = QPushButton(i18n.tr("store.find"))
-        self.btn_plugin_search.setObjectName("Ghost")
+        self.btn_plugin_search.setProperty("variant", "ghost")
         self.btn_plugin_search.clicked.connect(self._run_plugin_search)
         row.addWidget(self.btn_plugin_search)
         box.addLayout(row)
@@ -597,6 +744,175 @@ class SkillStoreDialog(QDialog):
         area.setWidget(inner)
         setattr(self, attr, layout)
         return area
+
+    def _models_page(self) -> QWidget:
+        """Вкладка «Модели»: советы под железо, поиск по HF и скачанное."""
+        page = QWidget()
+        box = QVBoxLayout(page)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(10)
+
+        self.lbl_models_hw = QLabel(i18n.tr("store.models.hardware_loading"))
+        self.lbl_models_hw.setObjectName("StoreHint")
+        self.lbl_models_hw.setWordWrap(True)
+        box.addWidget(self.lbl_models_hw)
+
+        hint = QLabel(i18n.tr("store.models.hint"))
+        hint.setObjectName("StoreHint")
+        hint.setWordWrap(True)
+        box.addWidget(hint)
+
+        self.model_tabs = QTabWidget()
+        self.model_tabs.setObjectName("StoreTabs")
+
+        self._model_rec_area = self._scroll_page("_model_rec_box")
+        self.model_rec_tab = self.model_tabs.addTab(
+            self._model_rec_area, i18n.tr("store.tab.recommended")
+        )
+
+        search_page = QWidget()
+        sbox = QVBoxLayout(search_page)
+        sbox.setContentsMargins(0, 6, 0, 0)
+        sbox.setSpacing(8)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.model_search_input = QLineEdit()
+        self.model_search_input.setPlaceholderText(
+            i18n.tr("store.models.search_placeholder")
+        )
+        self.model_search_input.setClearButtonEnabled(True)
+        self.model_search_input.returnPressed.connect(self._run_model_search)
+        row.addWidget(self.model_search_input, 1)
+        self.btn_model_search = QPushButton(i18n.tr("store.find"))
+        self.btn_model_search.setProperty("variant", "ghost")
+        self.btn_model_search.clicked.connect(self._run_model_search)
+        row.addWidget(self.btn_model_search)
+        sbox.addLayout(row)
+
+        filters = QHBoxLayout()
+        filters.setSpacing(8)
+        self.cb_model_sort = QComboBox()
+        for key, label_key in (
+            ("likes", "store.models.sort_likes"),
+            ("downloads", "store.models.sort_downloads"),
+            ("name", "store.models.sort_name"),
+        ):
+            self.cb_model_sort.addItem(i18n.tr(label_key), key)
+        self.cb_model_sort.currentIndexChanged.connect(self._refilter_models)
+        filters.addWidget(self.cb_model_sort)
+
+        self.cb_model_size = QComboBox()
+        for key, _low, _high in PARAM_BUCKETS:
+            self.cb_model_size.addItem(i18n.tr(f"store.models.size.{key}"), key)
+        self.cb_model_size.currentIndexChanged.connect(self._refilter_models)
+        filters.addWidget(self.cb_model_size)
+        filters.addStretch(1)
+        self.lbl_models_status = QLabel("")
+        self.lbl_models_status.setObjectName("StoreHint")
+        filters.addWidget(self.lbl_models_status)
+        sbox.addLayout(filters)
+
+        self._model_search_area = self._scroll_page("_model_search_box")
+        sbox.addWidget(self._model_search_area, 1)
+        self.model_search_tab = self.model_tabs.addTab(
+            search_page, i18n.tr("store.tab.search")
+        )
+
+        self._model_installed_area = self._scroll_page("_model_installed_box")
+        self.model_installed_tab = self.model_tabs.addTab(
+            self._model_installed_area, i18n.tr("store.tab.installed")
+        )
+        self.model_tabs.currentChanged.connect(self._on_model_tab_changed)
+        box.addWidget(self.model_tabs, 1)
+        return page
+
+    def _hf_endpoint(self) -> str:
+        try:
+            cfg = load_config()
+            return cfg.llm.llama_cpp.hf_endpoint or "https://huggingface.co"
+        except Exception:  # noqa: BLE001
+            return "https://huggingface.co"
+
+    def _on_model_tab_changed(self, index: int) -> None:
+        if index == self.model_installed_tab:
+            self._reload_model_installed()
+
+    def _start_models_section(self) -> None:
+        """Первый заход во вкладку «Модели»: железо, рекомендации и скачанное."""
+        if self._models_started:
+            return
+        self._models_started = True
+        self._reload_model_installed()
+        writer = _HardwareWorker()
+        self._hw_worker = writer
+        writer.done.connect(self._on_hardware)
+        writer.finished.connect(lambda w=writer: self._forget(w))
+        self._workers.append(writer)
+        writer.start()
+
+    def _on_hardware(self, profile: object) -> None:
+        hardware = profile if isinstance(profile, HardwareProfile) else HardwareProfile()
+        self._models_hw = hardware
+        self.lbl_models_hw.setText(
+            i18n.tr(
+                "store.models.hardware",
+                summary=hardware.summary(),
+                budget=f"{hardware.budget_gb:g}",
+            )
+        )
+        self._render_recommendations()
+
+    def _render_recommendations(self) -> None:
+        self._clear(self._model_rec_box)
+        self._model_rec_buttons.clear()
+        hardware = self._models_hw or HardwareProfile()
+        items = recommend_models(hardware)
+        if not items:
+            self._notice(
+                self._model_rec_box, i18n.tr("store.models.rec_empty")
+            )
+            return
+        for item in items:
+            self._model_rec_box.addWidget(self._rec_model_card(item))
+        self._model_rec_box.addStretch(1)
+
+    def _rec_model_card(self, item: RecommendedModel) -> QFrame:
+        card = QFrame()
+        card.setObjectName("StoreCard")
+        row = QHBoxLayout(card)
+        row.setContentsMargins(14, 12, 12, 12)
+        row.setSpacing(12)
+        texts = QVBoxLayout()
+        texts.setSpacing(4)
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        name = QLabel(item.repo_id)
+        name.setObjectName("StoreCardTitle")
+        top.addWidget(name)
+        meta = QLabel(
+            f"{item.params_b:g}B · ≈ {item.approx_gb:g} GB · Q4_K_M"
+        )
+        meta.setObjectName("StoreCardMeta")
+        top.addWidget(meta)
+        top.addStretch(1)
+        texts.addLayout(top)
+        desc = QLabel(i18n.tr("store.models.rec_desc"))
+        desc.setObjectName("StoreCardDesc")
+        desc.setWordWrap(True)
+        texts.addWidget(desc)
+        row.addLayout(texts, 1)
+        button = QPushButton(i18n.tr("store.models.download"))
+        button.setProperty("variant", "primary")
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.clicked.connect(
+            lambda _=False, repo=item.repo_id, btn=button: self._download_model_auto(
+                repo, btn
+            )
+        )
+        row.addWidget(button, 0, Qt.AlignmentFlag.AlignTop)
+        self._model_rec_buttons[item.repo_id] = button
+        return card
 
     def _install_by_command(self) -> None:
         """Вставляет команду Claude/npx и ставит скилл или плагин."""
@@ -645,7 +961,10 @@ class SkillStoreDialog(QDialog):
             )
 
     def _on_section_changed(self, index: int) -> None:
-        """Переключили «Скиллы»/«Плагины»: плагины грузим при первом заходе."""
+        """Переключили раздел: плагины и модели грузим при первом заходе."""
+        if index == self.section_models:
+            self._start_models_section()
+            return
         if index != self.section_plugins:
             return
         if not self._plugin_loaded and not self._plugin_loading:
@@ -655,6 +974,457 @@ class SkillStoreDialog(QDialog):
         """Возврат на витрину плагинов — перечитываем установленное."""
         if index == self.plugin_installed_tab:
             self._reload_plugin_installed()
+
+    # ------------------------------------------------------------ модели: поиск
+    def _run_model_search(self) -> None:
+        """Ищет GGUF-модели на Hugging Face в фоне."""
+        if self._models_loading:
+            return
+        query = self.model_search_input.text().strip()
+        sort_key = str(self.cb_model_sort.currentData() or "downloads")
+        self._models_loading = True
+        self.btn_model_search.setEnabled(False)
+        self.model_search_input.setEnabled(False)
+        self.lbl_models_status.setText(i18n.tr("store.models.loading"))
+        self._clear(self._model_search_box)
+        self._notice(self._model_search_box, i18n.tr("store.models.loading"))
+        worker = _ModelsSearchWorker(query, self._hf_endpoint(), sort_key)
+        self._models_search_worker = worker
+        worker.done.connect(self._on_models_found)
+        worker.finished.connect(lambda w=worker: self._forget(w))
+        self._workers.append(worker)
+        worker.start()
+
+    def _on_models_found(self, models: object, error: str) -> None:
+        self._models_loading = False
+        self.btn_model_search.setEnabled(True)
+        self.model_search_input.setEnabled(True)
+        if error:
+            self._models_results = []
+            self.lbl_models_status.setText(i18n.tr("store.models.search_failed"))
+            self._clear(self._model_search_box)
+            self._notice(self._model_search_box, error)
+            return
+        self._models_results = list(models) if isinstance(models, list) else []
+        self._refilter_models()
+
+    def _refilter_models(self, *_args: object) -> None:
+        """Применяет фильтр по размеру и сортировку к найденным моделям."""
+        if not hasattr(self, "_model_search_box"):
+            return
+        bucket = str(self.cb_model_size.currentData() or "all")
+        sort_key = str(self.cb_model_sort.currentData() or "downloads")
+        filtered = sort_models(filter_by_params(self._models_results, bucket), sort_key)
+        self._clear(self._model_search_box)
+        self._model_search_buttons.clear()
+        query = self.model_search_input.text().strip()
+        if not filtered:
+            if query or self._models_results:
+                text = i18n.tr("store.models.empty_filter")
+            else:
+                text = i18n.tr("store.models.search_hint")
+            self.lbl_models_status.setText("")
+            self._notice(self._model_search_box, text)
+            return
+        self.lbl_models_status.setText(
+            i18n.tr("store.models.found", n=len(filtered))
+        )
+        for model in filtered:
+            self._model_search_box.addWidget(self._search_model_card(model))
+        self._model_search_box.addStretch(1)
+
+    def _search_model_card(self, model: HFModel) -> QFrame:
+        card = QFrame()
+        card.setObjectName("StoreCard")
+        row = QHBoxLayout(card)
+        row.setContentsMargins(14, 12, 12, 12)
+        row.setSpacing(12)
+        texts = QVBoxLayout()
+        texts.setSpacing(4)
+        name = QLabel(model.repo_id)
+        name.setObjectName("StoreCardTitle")
+        name.setTextFormat(Qt.TextFormat.PlainText)
+        texts.addWidget(name)
+        params = estimate_params_b(model.repo_id)
+        bits = []
+        if params > 0:
+            bits.append(f"{params:g}B")
+        bits.append(f"★ {model.likes}")
+        bits.append(f"⬇ {model.downloads}")
+        if model.gated:
+            bits.append(i18n.tr("store.models.gated"))
+        meta = QLabel(" · ".join(bits))
+        meta.setObjectName("StoreCardMeta")
+        texts.addWidget(meta)
+        row.addLayout(texts, 1)
+
+        files_btn = QPushButton(i18n.tr("store.models.files"))
+        files_btn.setProperty("variant", "ghost")
+        files_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        files_btn.clicked.connect(
+            lambda _=False, repo=model.repo_id: self._pick_model_file(repo)
+        )
+        row.addWidget(files_btn, 0, Qt.AlignmentFlag.AlignTop)
+
+        button = QPushButton(i18n.tr("store.models.download"))
+        button.setProperty("variant", "primary")
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.clicked.connect(
+            lambda _=False, repo=model.repo_id, btn=button: self._download_model_auto(
+                repo, btn
+            )
+        )
+        row.addWidget(button, 0, Qt.AlignmentFlag.AlignTop)
+        self._model_search_buttons[model.repo_id] = button
+        return card
+
+    # -------------------------------------------------------- модели: скачивание
+    def _download_model_auto(
+        self, repo: str, button: QPushButton | None = None
+    ) -> None:
+        """Берёт лучший GGUF (обычно Q4_K_M) и запускает скачивание."""
+        if self._model_downloading or (
+            self._model_files_worker is not None and self._model_files_worker.isRunning()
+        ):
+            return
+        self._model_downloading = True
+        if button is not None:
+            button.setEnabled(False)
+            button.setText("…")
+        self.status.setText(i18n.tr("store.models.fetching_files", repo=repo))
+        worker = _ModelFilesWorker(repo, self._hf_endpoint())
+        self._model_files_worker = worker
+        worker.done.connect(
+            lambda files, err, r=repo, btn=button: self._on_auto_files(
+                files, err, r, btn
+            )
+        )
+        worker.finished.connect(lambda w=worker: self._forget(w))
+        self._workers.append(worker)
+        worker.start()
+
+    def _on_auto_files(
+        self,
+        files: object,
+        error: str,
+        repo: str,
+        button: QPushButton | None,
+    ) -> None:
+        if error:
+            self._model_downloading = False
+            self._restore_model_button(button)
+            self.status.setText(i18n.tr("store.models.download_failed", msg=error))
+            return
+        selected = choose_hf_file(list(files) if isinstance(files, list) else [])
+        if selected is None:
+            self._model_downloading = False
+            self._restore_model_button(button)
+            self.status.setText(
+                i18n.tr("store.models.download_failed", msg=repo)
+            )
+            return
+        self._start_model_download(repo, selected.filename, button)
+
+    @staticmethod
+    def _restore_model_button(button: QPushButton | None) -> None:
+        if button is None:
+            return
+        if isValid(button):
+            button.setEnabled(True)
+            button.setText(i18n.tr("store.models.download"))
+
+    def _start_model_download(
+        self, repo: str, filename: str, button: QPushButton | None = None
+    ) -> None:
+        """Запускает скачивание выбранного файла в фоне."""
+        if self._model_download_worker is not None and self._model_download_worker.isRunning():
+            self._restore_model_button(button)
+            return
+        self._model_downloading = True
+        if button is not None:
+            button.setEnabled(False)
+            button.setText("…")
+        self.status.setText(
+            i18n.tr("store.models.downloading", name=filename, progress="0%")
+        )
+        try:
+            cfg = load_config()
+        except Exception as exc:  # noqa: BLE001
+            self._model_downloading = False
+            self._restore_model_button(button)
+            self.status.setText(
+                i18n.tr("store.models.download_failed", msg=str(exc))
+            )
+            return
+        worker = _ModelDownloadWorker(cfg, repo, filename, "main")
+        self._model_download_worker = worker
+        worker.progress.connect(
+            lambda done, total, name=filename: self._on_model_progress(
+                name, done, total
+            )
+        )
+        worker.done.connect(
+            lambda ok, err, path, btn=button: self._on_model_downloaded(
+                ok, err, btn
+            )
+        )
+        worker.finished.connect(lambda w=worker: self._forget(w))
+        self._workers.append(worker)
+        worker.start()
+
+    def _on_model_progress(self, name: str, done: int, total: int) -> None:
+        if total > 0:
+            percent = min(100, int(done * 100 / total))
+            text = (
+                f"{percent}% · {format_bytes(done)} / {format_bytes(total)}"
+            )
+        else:
+            text = format_bytes(done)
+        if isValid(self.status):
+            self.status.setText(
+                i18n.tr("store.models.downloading", name=name, progress=text)
+            )
+
+    def _on_model_downloaded(
+        self, ok: bool, error: str, button: QPushButton | None
+    ) -> None:
+        self._model_downloading = False
+        self._restore_model_button(button)
+        if not ok:
+            self.status.setText(
+                i18n.tr("store.models.download_failed", msg=error or "?")
+            )
+            return
+        self.status.setText(i18n.tr("store.models.download_done"))
+        self._model_installed_loaded = False
+        self._reload_model_installed()
+
+    # --------------------------------------------------- модели: выбор файла
+    def _pick_model_file(self, repo: str) -> None:
+        """Показывает GGUF-файлы репозитория и даёт выбрать конкретный."""
+        if self._model_files_worker is not None and self._model_files_worker.isRunning():
+            return
+        self.status.setText(i18n.tr("store.models.fetching_files", repo=repo))
+        worker = _ModelFilesWorker(repo, self._hf_endpoint())
+        self._model_files_worker = worker
+        worker.done.connect(self._on_files_for_picker)
+        worker.finished.connect(lambda w=worker: self._forget(w))
+        self._workers.append(worker)
+        worker.start()
+
+    def _on_files_for_picker(
+        self, files: object, error: str, repo: str
+    ) -> None:
+        if error:
+            self.status.setText(i18n.tr("store.models.download_failed", msg=error))
+            return
+        grouped = group_hf_files(list(files) if isinstance(files, list) else [])
+        if not grouped:
+            self.status.setText(
+                i18n.tr("store.models.download_failed", msg=repo)
+            )
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(i18n.tr("store.models.files_title", repo=repo))
+        dialog.resize(620, 420)
+        layout = QVBoxLayout(dialog)
+        caption = QLabel(i18n.tr("store.models.files_caption"))
+        caption.setObjectName("StoreHint")
+        caption.setWordWrap(True)
+        layout.addWidget(caption)
+        listing = QListWidget()
+        listing.setObjectName("HFList")
+        for item in grouped:
+            size = format_bytes(item.size) if item.size else "?"
+            suffix = (
+                f" · {item.parts} parts" if item.split else ""
+            )
+            entry = QListWidgetItem(f"{item.filename}\n{size}{suffix}")
+            entry.setData(Qt.ItemDataRole.UserRole, item.filename)
+            entry.setToolTip(item.filename)
+            listing.addItem(entry)
+        if listing.count():
+            listing.setCurrentRow(0)
+        layout.addWidget(listing, 1)
+        buttons = QHBoxLayout()
+        cancel = QPushButton(i18n.tr("store.models.cancel"))
+        cancel.setProperty("variant", "ghost")
+        cancel.clicked.connect(dialog.reject)
+        buttons.addStretch(1)
+        buttons.addWidget(cancel)
+        take = QPushButton(i18n.tr("store.models.download"))
+        take.setProperty("variant", "primary")
+        take.clicked.connect(dialog.accept)
+        buttons.addWidget(take)
+        layout.addLayout(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        current = listing.currentItem()
+        if current is None:
+            return
+        filename = str(current.data(Qt.ItemDataRole.UserRole) or "").strip()
+        if filename:
+            self._start_model_download(repo, filename, None)
+
+    # ----------------------------------------------------- модели: установленные
+    def _models_dir(self) -> Path:
+        try:
+            cfg = load_config()
+            raw = cfg.llm.llama_cpp.models_dir or "data/models"
+        except Exception:  # noqa: BLE001
+            raw = "data/models"
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            path = PROJECT_ROOT / path
+        return path
+
+    def _reload_model_installed(self) -> None:
+        """Показывает скачанные GGUF из папки локальных моделей."""
+        if not hasattr(self, "_model_installed_box"):
+            return
+        self._clear(self._model_installed_box)
+        self._model_installed_loaded = True
+        directory = self._models_dir()
+        try:
+            files = sorted(
+                (
+                    path
+                    for path in directory.rglob("*.gguf")
+                    if path.is_file() and not path.name.endswith(".part")
+                ),
+                key=lambda p: p.name.lower(),
+            )
+        except OSError as exc:
+            self._notice(
+                self._model_installed_box,
+                i18n.tr("store.models.installed_failed", msg=str(exc)),
+            )
+            return
+        try:
+            active = ""
+            cfg = load_config()
+            if cfg.llm.llama_cpp.model_path:
+                active = str(Path(cfg.llm.llama_cpp.model_path).expanduser().resolve())
+        except Exception:  # noqa: BLE001
+            active = ""
+        self.model_tabs.setTabText(
+            self.model_installed_tab,
+            i18n.tr("store.tab.installed_count", n=len(files)),
+        )
+        if not files:
+            self._notice(
+                self._model_installed_box, i18n.tr("store.models.installed_empty")
+            )
+            return
+        for path in files:
+            try:
+                is_active = str(path.resolve()) == active
+            except OSError:
+                is_active = False
+            self._model_installed_box.addWidget(
+                self._installed_model_card(path, is_active=is_active)
+            )
+        self._model_installed_box.addStretch(1)
+
+    def _installed_model_card(self, path: Path, *, is_active: bool) -> QFrame:
+        card = QFrame()
+        card.setObjectName("StoreCard")
+        row = QHBoxLayout(card)
+        row.setContentsMargins(14, 12, 12, 12)
+        row.setSpacing(12)
+        texts = QVBoxLayout()
+        texts.setSpacing(4)
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        name = QLabel(path.name)
+        name.setObjectName("StoreCardTitle")
+        name.setTextFormat(Qt.TextFormat.PlainText)
+        top.addWidget(name)
+        if is_active:
+            badge = QLabel(i18n.tr("store.models.active"))
+            badge.setObjectName("StoreCardBadge")
+            top.addWidget(badge)
+        top.addStretch(1)
+        texts.addLayout(top)
+        try:
+            size = format_bytes(path.stat().st_size)
+        except OSError:
+            size = "?"
+        meta = QLabel(
+            i18n.tr("store.models.card_meta", size=size, path=path.as_posix())
+        )
+        meta.setObjectName("StoreCardMeta")
+        meta.setWordWrap(True)
+        meta.setTextFormat(Qt.TextFormat.PlainText)
+        texts.addWidget(meta)
+        row.addLayout(texts, 1)
+        if not is_active:
+            use = QPushButton(i18n.tr("store.models.use"))
+            use.setProperty("variant", "primary")
+            use.setCursor(Qt.CursorShape.PointingHandCursor)
+            use.clicked.connect(lambda _=False, p=path: self._activate_model(p))
+            row.addWidget(use, 0, Qt.AlignmentFlag.AlignTop)
+        remove = QPushButton(i18n.tr("store.models.remove"))
+        remove.setProperty("variant", "ghost")
+        remove.setCursor(Qt.CursorShape.PointingHandCursor)
+        remove.clicked.connect(lambda _=False, p=path: self._remove_model(p))
+        row.addWidget(remove, 0, Qt.AlignmentFlag.AlignTop)
+        return card
+
+    def _activate_model(self, path: Path) -> None:
+        """Делает скачанный GGUF активной моделью llama.cpp."""
+        try:
+            resolved = path.resolve()
+            if not resolved.is_file():
+                raise OSError("file not found")
+            cfg = load_config()
+            try:
+                shown = resolved.relative_to(PROJECT_ROOT).as_posix()
+            except ValueError:
+                shown = resolved.as_posix()
+            cfg.llm.default_provider = "llama_cpp"
+            cfg.llm.default_model = f"llama_cpp/{shown}"
+            cfg.llm.llama_cpp.model_path = str(resolved)
+            save_config(cfg)
+            get_config(reload=True)
+        except Exception as exc:  # noqa: BLE001
+            self.status.setText(
+                i18n.tr("store.models.activate_failed", msg=str(exc))
+            )
+            return
+        self.status.setText(i18n.tr("store.models.activated", name=path.name))
+        self._reload_model_installed()
+
+    def _remove_model(self, path: Path) -> None:
+        answer = QMessageBox.question(
+            self,
+            i18n.tr("store.models.remove_title"),
+            i18n.tr("store.models.remove_ask", name=path.name),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            cfg = load_config()
+            active = ""
+            if cfg.llm.llama_cpp.model_path:
+                active = str(Path(cfg.llm.llama_cpp.model_path).expanduser().resolve())
+            resolved = path.resolve()
+            path.unlink()
+            if active and str(resolved) == active:
+                cfg.llm.llama_cpp.model_path = ""
+                if cfg.llm.default_model.startswith("llama_cpp/"):
+                    cfg.llm.default_model = ""
+                save_config(cfg)
+                get_config(reload=True)
+        except OSError as exc:
+            self.status.setText(
+                i18n.tr("store.models.remove_failed", msg=str(exc))
+            )
+            return
+        self.status.setText(i18n.tr("store.models.removed", name=path.name))
+        self._reload_model_installed()
 
     # ------------------------------------------------------------------ карточки
     def _card(self, skill: StoreSkill) -> QFrame:
@@ -701,10 +1471,11 @@ class SkillStoreDialog(QDialog):
         row.addLayout(texts, 1)
 
         btn = QPushButton("+")
-        btn.setObjectName("StoreInstall")
+        btn.setProperty("variant", "install")
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setFixedSize(34, 34)
         btn.setToolTip(i18n.tr("store.install", name=skill.name))
+        btn.setAccessibleName(btn.toolTip())
         btn.clicked.connect(lambda _=False, s=skill: self._install(s))
         row.addWidget(btn, 0, Qt.AlignmentFlag.AlignTop)
         alive = [b for b in self._buttons.get(skill.key, []) if isValid(b)]
@@ -1089,10 +1860,11 @@ class SkillStoreDialog(QDialog):
         row.addLayout(texts, 1)
 
         btn = QPushButton("+")
-        btn.setObjectName("StoreInstall")
+        btn.setProperty("variant", "install")
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setFixedSize(34, 34)
         btn.setToolTip(i18n.tr("store.plugin_install", name=plugin.name))
+        btn.setAccessibleName(btn.toolTip())
         btn.clicked.connect(lambda _=False, p=plugin: self._install_plugin(p))
         row.addWidget(btn, 0, Qt.AlignmentFlag.AlignTop)
         alive = [b for b in self._p_buttons.get(plugin.key, []) if isValid(b)]
@@ -1346,10 +2118,11 @@ class SkillStoreDialog(QDialog):
 
         if plugin.tracked or plugin.local:
             refresh = QPushButton("⟳")
-            refresh.setObjectName("StoreUpdate")
+            refresh.setProperty("variant", "update")
             refresh.setCursor(Qt.CursorShape.PointingHandCursor)
             refresh.setFixedSize(34, 34)
             refresh.setToolTip(i18n.tr("store.plugin_update_tip", name=plugin.name))
+            refresh.setAccessibleName(refresh.toolTip())
             refresh.clicked.connect(
                 lambda _=False, f=plugin.folder: self._update_plugin(f)
             )
@@ -1357,10 +2130,11 @@ class SkillStoreDialog(QDialog):
             self._p_update_buttons[plugin.folder.lower()] = refresh
 
         remove = QPushButton("×")
-        remove.setObjectName("StoreRemove")
+        remove.setProperty("variant", "remove")
         remove.setCursor(Qt.CursorShape.PointingHandCursor)
         remove.setFixedSize(34, 34)
         remove.setToolTip(i18n.tr("store.plugin_remove_tip", name=plugin.name))
+        remove.setAccessibleName(remove.toolTip())
         remove.clicked.connect(
             lambda _=False, f=plugin.folder, n=plugin.name: self._remove_plugin(f, n)
         )
@@ -1698,19 +2472,21 @@ class SkillStoreDialog(QDialog):
 
         name = str(getattr(skill, "name", ""))
         refresh = QPushButton("⟳")
-        refresh.setObjectName("StoreUpdate")
+        refresh.setProperty("variant", "update")
         refresh.setCursor(Qt.CursorShape.PointingHandCursor)
         refresh.setFixedSize(34, 34)
         refresh.setToolTip(i18n.tr("store.update_tip", name=name))
+        refresh.setAccessibleName(refresh.toolTip())
         refresh.clicked.connect(lambda _=False, n=name: self._update(n))
         row.addWidget(refresh, 0, Qt.AlignmentFlag.AlignTop)
         self._update_buttons[name.lower()] = refresh
 
         remove = QPushButton("×")
-        remove.setObjectName("StoreRemove")
+        remove.setProperty("variant", "remove")
         remove.setCursor(Qt.CursorShape.PointingHandCursor)
         remove.setFixedSize(34, 34)
         remove.setToolTip(i18n.tr("store.remove_tip", name=name))
+        remove.setAccessibleName(remove.toolTip())
         remove.clicked.connect(lambda _=False, n=name: self._remove(n))
         row.addWidget(remove, 0, Qt.AlignmentFlag.AlignTop)
         return card

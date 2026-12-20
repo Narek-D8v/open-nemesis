@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -63,9 +64,28 @@ PROMPT_HEADER = (
     'ВЫЗОВ: имя {"параметр": "значение"}\n'
     "Потом подожди результат и продолжи. Когда всё готово, напиши ответ "
     "обычным текстом, без слова ВЫЗОВ.\n"
-    "Не выдумывай результаты. Не пиши план, если можно сразу сделать. "
-    "Один шаг за раз."
+    "Работай как внимательный мастер: сначала коротко пойми, что просят и "
+    "какие 1–2 шага нужны; делай по одному шагу; перед ответом проверь "
+    "результат инструментом (прочитай файл, запусти команду) и только "
+    "потом отвечай. Не выдумывай результаты. Ошибся — исправь и повтори."
 )
+
+#: запрос самопроверки после ответа на задачу-создание: маленькая модель
+#: сверяет результат с задачей и сама исправляет ошибки до сдачи
+SELF_CHECK_HEADER = (
+    "Проверь свою работу перед ответом пользователю.\n"
+    "1) Сверь с задачей: всё ли сделано, нет ли ошибок и выдумок?\n"
+    "2) Если что-то не так или не сделано — исправь инструментом и проверь "
+    "результат снова.\n"
+    "3) Если всё верно — напиши окончательный ответ пользователю заново, "
+    "коротко и по делу.\n"
+    "Задача: "
+)
+
+
+def self_check_request(task: str) -> str:
+    """Короткая просьба проверить свой ответ по исходной задаче."""
+    return SELF_CHECK_HEADER + _short(task, 500)
 
 
 @dataclass(frozen=True)
@@ -188,6 +208,16 @@ def build_simple_prompt(config: Config, tools: list[Any]) -> str:
     return "\n".join(lines)
 
 
+#: сквозной счётчик id вызовов: одинаковые text-1 из разных шагов
+#: ломали историю провайдера (дубли tool_call_id)
+_CALL_IDS = itertools.count(1)
+
+
+def _new_call_id() -> str:
+    """Уникальный id текстового вызова на всё время работы процесса."""
+    return f"text-{next(_CALL_IDS)}"
+
+
 def parse_text_calls(
     text: str, known: set[str], limit: int = 3
 ) -> list[ToolCall]:
@@ -219,7 +249,7 @@ def parse_and_strip(
             continue
         calls.append(
             ToolCall(
-                id=f"text-{len(calls) + 1}",
+                id=_new_call_id(),
                 name=name,
                 arguments=_fix_paths(arguments, workspace),
             )
@@ -291,7 +321,7 @@ def _json_calls(
             continue
         found.append(
             ToolCall(
-                id=f"text-{offset + len(found) + 1}",
+                id=_new_call_id(),
                 name=parsed[0],
                 arguments=_fix_paths(parsed[1], workspace),
             )
@@ -402,7 +432,7 @@ def _salvage_call(
             continue
         arguments[key] = _unescape(value)
     return ToolCall(
-        id=f"text-{offset + 1}",
+        id=_new_call_id(),
         name=name_match.group(1),
         arguments=_fix_paths(arguments, workspace),
     )

@@ -1,6 +1,16 @@
 <!doctype html>
 <html lang="ru">
 <head>
+<script>
+/* Немуся: без браузерного меню на правый клик (Обновить, Сохранить как, Поделиться).
+   В полях ввода оставляем нативное меню — там только копировать/вставить. */
+document.addEventListener('contextmenu', function (event) {
+  var target = event.target;
+  var editable = target && target.closest && target.closest('input, textarea, [contenteditable="true"]');
+  if (editable) return;
+  event.preventDefault();
+}, true);
+</script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Файлы — Немуся</title>
@@ -15,7 +25,7 @@
   </div>
   <div class="top-right">
     <span class="disk" id="disk">—</span>
-    <button class="ghost" id="refresh" type="button" title="Обновить список">
+    <button class="ghost" id="refresh" type="button" title="Обновить список" aria-label="Обновить список">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 6v5h-5M4 18v-5h5"/><path d="M18.3 9A7 7 0 0 0 6 6.5L4 11m16 2-2 4.5A7 7 0 0 1 5.7 15"/></svg>
     </button>
     <a class="ghost" id="chats-link" href="/chats" title="Переписки">Чаты</a>
@@ -59,7 +69,7 @@
     <h2>Нужен ключ</h2>
     <p class="hint">Страница открыта снаружи. Вставь админский ключ из настроек бота — он запомнится в этой вкладке.</p>
     <input id="gate-key" type="password" placeholder="админский ключ" autocomplete="current-password">
-    <button class="primary" type="submit">Открыть</button>
+    <button class="primary" type="submit" aria-label="Открыть">Открыть</button>
     <p class="gate-error" id="gate-error" hidden></p>
   </form>
 </div>

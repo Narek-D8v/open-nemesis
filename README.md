@@ -1,11 +1,11 @@
 # Немуся (Nemesis)
 
-[![CI Tests & Checks](https://github.com/Narek-D8v/Nemesis-desktop/actions/workflows/tests.yml/badge.svg)](https://github.com/Narek-D8v/Nemesis-desktop/actions/workflows/tests.yml)
+[![CI Tests & Checks](https://github.com/Narek-D8v/open-nemesis/actions/workflows/tests.yml/badge.svg)](https://github.com/Narek-D8v/open-nemesis/actions/workflows/tests.yml)
 
 Голосовой ассистент для Windows на Python с графическим интерфейсом (PySide6),
 LLM-агентом с вызовом инструментов, локальным и облачным голосом.
 
-**Исходный код:** <https://github.com/Narek-D8v/Nemesis-desktop> ·
+**Исходный код:** <https://github.com/Narek-D8v/open-nemesis> ·
 
 **Автор:** Narek Haroyan (Narek-D8v) · 
 
@@ -582,7 +582,7 @@ Nemesis.spec        # единая конфигурация сборки PyInsta
 ## Автор
 
 **Narek Haroyan (Narek-D8v)** — <https://github.com/Narek-D8v>\
-Исходный код: <https://github.com/Narek-D8v/Nemesis-desktop>
+Исходный код: <https://github.com/Narek-D8v/open-nemesis>
 
 ## Лицензия
 

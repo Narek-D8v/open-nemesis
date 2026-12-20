@@ -58,6 +58,8 @@ class VoiceManager:
         on_wake: OnWake = None,
         wake_only: bool = False,
         busy: OnBusy = None,
+        owner: str = "",
+        respect_manual: bool = False,
     ) -> None:
         self.config = config
         self.on_text = on_text
@@ -65,9 +67,30 @@ class VoiceManager:
         self.on_amplitude = on_amplitude
         self.on_wake = on_wake
         self._wake_only = wake_only
+        #: можно ли перебивать ассистента голосом (раньше атрибута не было,
+        #: и _record_command падал с AttributeError при первом wake word)
+        self.barge_in = bool(getattr(config.voice, "barge_in", True))
         #: True, пока агент занят/озвучивает ответ — микрофон не записываем,
         #: иначе собственный голос Немуси попадает в STT как новая команда
         self._busy = busy
+        #: владелец микрофона для правила «один активный слушатель»
+        self._owner = owner or f"voice-{__import__('os').getpid()}"
+        #: True у фонового демона: замолкать, пока микрофон занят вручную
+        self._respect_manual = respect_manual
+        #: локальный Voice ID: пускает к STT только голос владельца
+        self._voiceid: Any = None
+        if not wake_only:
+            try:
+                from nemus.voice.voiceid import VoiceIdGate
+
+                gate = VoiceIdGate(config)
+                if gate.active:
+                    self._voiceid = gate
+                    logger.info(
+                        f"Voice ID: проверка голоса включена (порог {gate.threshold:.2f})."
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Voice ID не подключён: {exc}")
 
         audio_cfg = AudioConfig()
         self.recorder = Recorder(audio_cfg)
@@ -197,6 +220,13 @@ class VoiceManager:
             while self._running:
                 if self._wakeword is not None:
                     block = self.recorder.read_block()
+                    # правило «один активный слушатель»: пока микрофон включён
+                    # вручную (или идёт пауза после него), фон молчит
+                    if self._wake_only or self._respect_manual:
+                        from nemus.voice import mic_guard
+
+                        if not mic_guard.wake_allowed(self._owner):
+                            continue
                     self._report_amplitude(block)
                     clean = self.cleaner.clean(block)
                     pcm = clean.astype(np.int16).tobytes()
@@ -308,6 +338,11 @@ class VoiceManager:
         if not self._running or not audio_blocks:
             return
         audio = np.concatenate(audio_blocks)
+        gate = self._voiceid
+        if gate is not None and not gate.accept(audio):
+            # чужой голос (ТВ, видео, другой человек) не уходит в STT
+            self.on_state(AssistState.IDLE)
+            return
         try:
             # дать STT модели прогрузиться
             text = self.stt.transcribe(audio)

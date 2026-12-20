@@ -7,7 +7,8 @@ import sys
 
 def main() -> int:
     """Запускает GUI, headless-бота или локальный llama.cpp сервер."""
-    if "--llama-server" in sys.argv[1:]:
+    args = sys.argv[1:]
+    if "--llama-server" in args:
         # В собранном exe нет отдельного python.exe, поэтому llama.cpp сервер
         # поднимается этим же бинарником: аргументы дальше — уже CLI
         # llama_cpp.server (--model, --port, ...).
@@ -17,21 +18,28 @@ def main() -> int:
 
         runpy.run_module("llama_cpp.server", run_name="__main__")
         return 0
-    if "--modules" in sys.argv[1:]:
-        argv = [arg for arg in sys.argv[1:] if arg != "--modules"]
+    if "--modules" in args:
+        argv = [arg for arg in args if arg != "--modules"]
         from nemus.core.modules.cli import main as modules_main
 
         return modules_main(argv)
-    if "--telegram" in sys.argv[1:]:
-        argv = [arg for arg in sys.argv[1:] if arg != "--telegram"]
+    from nemus.deps import ensure_package
+
+    if "--telegram" in args:
+        if not ensure_package("telegram", "python-telegram-bot>=21.0,<23"):
+            return 1
+        argv = [arg for arg in args if arg != "--telegram"]
         from nemus.telegram_main import main as telegram_main
 
         return telegram_main(argv)
-    if "--cleanup" in sys.argv[1:]:
-        argv = [arg for arg in sys.argv[1:] if arg != "--cleanup"]
+    if "--cleanup" in args:
+        argv = [arg for arg in args if arg != "--cleanup"]
         from nemus.cleanup_main import main as cleanup_main
 
         return cleanup_main(argv)
+    # GUI работает на Qt (PySide6): пакет ставится до импорта nemus.app
+    if not ensure_package("PySide6", "PySide6>=6.7,<7", "PySide6 (Qt-интерфейс)"):
+        return 1
     from nemus.app import main as gui_main
 
     return gui_main()

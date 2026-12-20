@@ -22,7 +22,7 @@ from typing import Any, Callable
 
 from nemus.config import PROJECT_ROOT, AutopilotRule, Config
 from nemus.core.autonomy import AutonomyWatcher
-from nemus.utils.logger import logger
+from nemus.utils.logger import is_polling_noise, logger
 
 #: сколько событий храним в базе
 MAX_EVENTS = 1000
@@ -706,6 +706,9 @@ class Autopilot:
             # modules/<id>/data/worker.log. В Telegram его не пересылаем:
             # при запуске модуля таких строк десятки, и это выглядит как спам.
             if _MODULE_LOG_RE.search(line):
+                continue
+            # временные сетевые сбои и polling Telegram не шлём в чат
+            if is_polling_noise(line):
                 continue
             clean = re.sub(r"\s+", " ", line).strip()[:500]
             # Для отпечатка убираем метку времени: «Bot API не отвечает» с

@@ -32,7 +32,7 @@ from nemus.core.providers.llama_cpp import (
     stop_llama_cpp_server,
 )
 from nemus.utils.logger import logger
-from nemus.utils.redact import redact_secrets
+from nemus.utils.redact import redact_payload, redact_secrets
 
 StreamKind = Literal["content", "thought", "reset", "final"]
 
@@ -1186,6 +1186,8 @@ class LLMClient:
         self._sync_target()
 
         payload = self._messages_payload(messages)
+        # секреты, OTP и номера карт не уходят в облачную модель
+        cloud_payload = redact_payload(payload)
         failures: dict[str, str] = {}
         kinds: list[ErrorKind] = []
         targets = self._targets()
@@ -1294,8 +1296,13 @@ class LLMClient:
                 try:
                     # Тот же жёсткий лимит, что и у стрима: запрос без ответа
                     # не должен съедать все повторы и блокировать фолбэк.
+                    msg_payload = (
+                        payload
+                        if target.provider in ("ollama", "llama_cpp")
+                        else cloud_payload
+                    )
                     resp = _run_with_deadline(
-                        lambda kwargs=kwargs: litellm.completion(messages=payload, **kwargs),
+                        lambda kwargs=kwargs: litellm.completion(messages=msg_payload, **kwargs),
                         LOCAL_FIRST_CHUNK_TIMEOUT
                         if local
                         else FIRST_CHUNK_TIMEOUT,
@@ -1393,6 +1400,7 @@ class LLMClient:
         self._sync_target()
 
         payload = self._messages_payload(messages)
+        cloud_payload = redact_payload(payload)
         failures: dict[str, str] = {}
         kinds: list[ErrorKind] = []
         targets, paused = self._active_targets(self._targets())
@@ -1502,8 +1510,13 @@ class LLMClient:
                         f"LLM (stream) → {target.model} "
                         f"(попытка {attempt}/{max_attempts})"
                     )
+                    msg_payload = (
+                        payload
+                        if target.provider in ("ollama", "llama_cpp")
+                        else cloud_payload
+                    )
                     stream = _run_with_deadline(
-                        lambda kwargs=kwargs: litellm.completion(messages=payload, **kwargs),
+                        lambda kwargs=kwargs: litellm.completion(messages=msg_payload, **kwargs),
                         first_timeout,
                         target.model,
                     )

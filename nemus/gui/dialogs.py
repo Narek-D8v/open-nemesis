@@ -25,8 +25,6 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -60,17 +58,7 @@ from nemus.core.language import normalize as normalize_lang
 from nemus.core.mcp import MCP_PRESETS, parse_claude_config, parse_mcp_command
 from nemus.core.modules.manifest import load_manifest
 from nemus.core.providers import PROVIDER_SPECS
-from nemus.core.providers.hf_catalog import (
-    HFCatalogError,
-    group_hf_files,
-    list_hf_gguf_files,
-    search_hf_models,
-)
-from nemus.core.providers.hf_download import (
-    HFDownloadCancelled,
-    download_hf_model,
-    format_bytes,
-)
+from nemus.core.providers.hf_download import format_bytes
 from nemus.core.providers.llama_cpp import (
     LlamaCppInstallCancelled,
     install_llama_cpp,
@@ -401,6 +389,29 @@ class _UpdateWorker(QThread):
             self.done.emit(UpdateCheck(False, __version__, error=str(exc)))
 
 
+class _UpdateApplyWorker(QThread):
+    """Скачивает и устанавливает обновление в фоне."""
+
+    progress = Signal(int, int)
+    done = Signal(object)  # UpdateApplyResult
+
+    def __init__(self, release: Any) -> None:
+        super().__init__()
+        self._release = release
+
+    def run(self) -> None:  # noqa: D102
+        from nemus.core.updates import UpdateApplyResult, apply_update
+
+        try:
+            result = apply_update(
+                self._release,
+                progress=lambda done, total: self.progress.emit(done, total),
+            )
+            self.done.emit(result)
+        except Exception as exc:  # noqa: BLE001
+            self.done.emit(UpdateApplyResult(False, str(exc)))
+
+
 class _DiagnosticsWorker(QThread):
     """Собирает отчёт диагностики (включая Defender) вне GUI-потока."""
 
@@ -421,89 +432,6 @@ class _DiagnosticsWorker(QThread):
             report = Report()
             report.add(Check("Диагностика", "fail", f"внутренняя ошибка: {exc}"))
             self.done.emit(report)
-
-
-class _HFSearchWorker(QThread):
-    """Ищет GGUF-репозитории через API Hugging Face."""
-
-    done = Signal(bool, object, str)
-
-    def __init__(self, query: str, endpoint: str) -> None:
-        super().__init__()
-        self._query = query
-        self._endpoint = endpoint
-
-    def run(self) -> None:  # noqa: D102
-        try:
-            self.done.emit(True, search_hf_models(self._query, endpoint=self._endpoint), "")
-        except HFCatalogError as exc:
-            self.done.emit(False, [], str(exc))
-        except Exception as exc:  # noqa: BLE001
-            self.done.emit(False, [], str(exc))
-
-
-class _HFFilesWorker(QThread):
-    """Загружает список GGUF-файлов выбранного репозитория."""
-
-    done = Signal(bool, object, str, str)  # ok, files, error, repo
-
-    def __init__(self, repo: str, endpoint: str) -> None:
-        super().__init__()
-        self._repo = repo
-        self._endpoint = endpoint
-
-    def run(self) -> None:  # noqa: D102
-        try:
-            self.done.emit(
-                True,
-                list_hf_gguf_files(self._repo, endpoint=self._endpoint),
-                "",
-                self._repo,
-            )
-        except HFCatalogError as exc:
-            self.done.emit(False, [], str(exc), self._repo)
-        except Exception as exc:  # noqa: BLE001
-            self.done.emit(False, [], str(exc), self._repo)
-
-
-class _HFDownloadWorker(QThread):
-    """Качает GGUF с Hugging Face в фоне, не блокируя окно настроек."""
-
-    progress = Signal(int, int)
-    done = Signal(bool, str, str)
-
-    def __init__(
-        self,
-        cfg: Any,
-        repo: str,
-        filename: str,
-        revision: str,
-    ) -> None:
-        super().__init__()
-        self._cfg = cfg
-        self._repo = repo
-        self._filename = filename
-        self._revision = revision
-        self._cancel = threading.Event()
-
-    def cancel_download(self) -> None:
-        self._cancel.set()
-
-    def run(self) -> None:  # noqa: D102
-        try:
-            path = download_hf_model(
-                self._cfg,
-                repo=self._repo,
-                filename=self._filename,
-                revision=self._revision,
-                progress=lambda done, total: self.progress.emit(done, total),
-                cancel=self._cancel,
-            )
-            self.done.emit(True, "", str(path))
-        except HFDownloadCancelled:
-            self.done.emit(False, i18n.tr("llm.hf_cancelled"), "")
-        except Exception as exc:  # noqa: BLE001
-            self.done.emit(False, str(exc), "")
 
 
 class _LlamaInstallWorker(QThread):
@@ -630,18 +558,19 @@ class _MCPServerCard(QFrame):
         head.addWidget(self.lbl_dot, 0, Qt.AlignmentFlag.AlignTop)
 
         self.btn_probe = QPushButton(i18n.tr("mcp.probe"))
-        self.btn_probe.setObjectName("Ghost")
+        self.btn_probe.setProperty("variant", "ghost")
         self.btn_probe.setToolTip(i18n.tr("mcp.probe_tip"))
         head.addWidget(self.btn_probe, 0, Qt.AlignmentFlag.AlignTop)
         self.btn_delete = QPushButton(i18n.tr("mcp.delete"))
-        self.btn_delete.setObjectName("Ghost")
+        self.btn_delete.setProperty("variant", "ghost")
         self.btn_delete.setToolTip(i18n.tr("mcp.delete_tip"))
         head.addWidget(self.btn_delete, 0, Qt.AlignmentFlag.AlignTop)
         self.btn_expand = QPushButton("▾")
-        self.btn_expand.setObjectName("Ghost")
+        self.btn_expand.setProperty("variant", "ghost")
         self.btn_expand.setCheckable(True)
         self.btn_expand.setFixedWidth(34)
         self.btn_expand.setToolTip(i18n.tr("mcp.expand_tip"))
+        self.btn_expand.setAccessibleName(i18n.tr("mcp.expand_tip"))
         head.addWidget(self.btn_expand, 0, Qt.AlignmentFlag.AlignTop)
         outer.addLayout(head)
 
@@ -821,9 +750,13 @@ class _SkillRow(QFrame):
         self.lbl_desc.installEventFilter(self)
         texts.addWidget(self.lbl_name)
         texts.addWidget(self.lbl_desc)
-        self.detail = self._build_detail()
         #: подробности открыты (isVisible() не годится: вкладка может быть скрыта)
         self._details_open = False
+        #: подробности строятся при первом раскрытии: для сотни скиллов это
+        #: экономит сотни виджетов и заметно ускоряет открытие настроек
+        self._detail_built = False
+        self.detail = QFrame()
+        self.detail.setObjectName("SkillDetail")
         self.detail.setVisible(False)
         texts.addWidget(self.detail)
         row.addLayout(texts, 1)
@@ -833,14 +766,16 @@ class _SkillRow(QFrame):
         self._paint_state()
 
     # ------------------------------------------------------------ подробности
-    def _build_detail(self) -> QFrame:
+    def _build_detail(self) -> None:
         """Панель подробностей: полное описание, разделы инструкции, инструменты.
 
         Всё в переносе и с невидимыми разрывами в длинных токенах, поэтому
         панель не шире строки и не растягивает вкладку.
         """
-        box = QFrame()
-        box.setObjectName("SkillDetail")
+        if self._detail_built:
+            return
+        self._detail_built = True
+        box = self.detail
         v = QVBoxLayout(box)
         v.setContentsMargins(10, 8, 10, 8)
         v.setSpacing(6)
@@ -862,7 +797,6 @@ class _SkillRow(QFrame):
         if self._tools:
             add(i18n.tr("skills.tools") + " " + ", ".join(self._tools), dim=True)
         add(i18n.tr("skills.path") + " " + self._path, dim=True)
-        return box
 
     def _refresh_desc(self) -> None:
         """Краткое описание со стрелкой: ▸ свёрнуто, ▾ подробности открыты."""
@@ -873,6 +807,8 @@ class _SkillRow(QFrame):
     def _toggle_details(self) -> None:
         """Разворачивает/сворачивает подробности по клику на описание."""
         self._details_open = not self._details_open
+        if self._details_open:
+            self._build_detail()
         self.detail.setVisible(self._details_open)
         self._refresh_desc()
 
@@ -926,6 +862,10 @@ class SettingsDialog(QDialog):
         self._models_cache: dict[str, list[tuple[str, bool]]] = {}
         #: все живые воркеры списков: быстрые переключения не должны убивать QThread
         self._models_workers: set[_ModelsWorker] = set()
+        #: скиллы читаются с диска в фоне, пока открыта первая вкладка
+        self._skills_cache_lock = threading.Lock()
+        self._skills_cache: tuple[Path, list[Any] | None] = (Path(), None)
+        self._preload_skills()
         self._build_ui()
         self._load()
         # подключаем после _load: начальное заполнение списка моделей —
@@ -957,6 +897,7 @@ class SettingsDialog(QDialog):
         tabs.addTab(
             self._scrollable(self._build_character_tab()), i18n.tr("tab.character")
         )
+        tabs.addTab(self._scrollable(self._build_avatar_tab()), i18n.tr("tab.avatar"))
         tabs.addTab(self._tts_page, i18n.tr("tab.tts"))
         tabs.addTab(
             self._scrollable(self._build_spotify_tab()), i18n.tr("tab.spotify")
@@ -980,9 +921,9 @@ class SettingsDialog(QDialog):
         buttons = QHBoxLayout()
         buttons.setSpacing(10)
         cancel_btn = QPushButton(i18n.tr("btn.cancel"))
-        cancel_btn.setObjectName("Ghost")
+        cancel_btn.setProperty("variant", "ghost")
         save_btn = QPushButton(i18n.tr("btn.save"))
-        save_btn.setObjectName("Primary")
+        save_btn.setProperty("variant", "primary")
         save_btn.clicked.connect(self._save)
         cancel_btn.clicked.connect(self.reject)
         buttons.addStretch(1)
@@ -1000,6 +941,87 @@ class SettingsDialog(QDialog):
         area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         area.setWidget(widget)
         return area
+
+    # --------------------------------------------------------------- АВАТАР
+    def _build_avatar_tab(self) -> QWidget:
+        """Окно персонажа: спрайты, 2D-скелет или 3D в отдельном процессе."""
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setSpacing(12)
+        intro = QLabel(i18n.tr("avatar.intro"))
+        intro.setObjectName("SubLabel")
+        intro.setWordWrap(True)
+        v.addWidget(intro)
+        self.chk_avatar_enabled = QCheckBox(i18n.tr("avatar.enabled"))
+        v.addWidget(self.chk_avatar_enabled)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+        self.cb_avatar_mode = QComboBox()
+        self.cb_avatar_mode.addItem(i18n.tr("avatar.mode.sprites"), "sprites")
+        self.cb_avatar_mode.addItem(i18n.tr("avatar.mode.skeleton"), "skeleton")
+        self.cb_avatar_mode.addItem(i18n.tr("avatar.mode.model3d"), "3d")
+        form.addRow(i18n.tr("avatar.mode"), self.cb_avatar_mode)
+
+        self.spin_avatar_size = QSpinBox()
+        self.spin_avatar_size.setRange(140, 640)
+        self.spin_avatar_size.setSingleStep(20)
+        self.spin_avatar_size.setSuffix(" px")
+        form.addRow(i18n.tr("avatar.size"), self.spin_avatar_size)
+
+        self.spin_avatar_opacity = QSpinBox()
+        self.spin_avatar_opacity.setRange(20, 100)
+        self.spin_avatar_opacity.setSuffix(" %")
+        form.addRow(i18n.tr("avatar.opacity"), self.spin_avatar_opacity)
+
+        model_row = QHBoxLayout()
+        self.edit_avatar_model = QLineEdit()
+        self.edit_avatar_model.setPlaceholderText(
+            "data/avatar/models/Nemesis.vrm (по умолчанию модель Немуси)"
+        )
+        model_row.addWidget(self.edit_avatar_model, 1)
+        btn_model = QPushButton("…")
+        btn_model.setFixedWidth(36)
+        btn_model.clicked.connect(self._pick_avatar_model)
+        model_row.addWidget(btn_model)
+        form.addRow(i18n.tr("avatar.model"), model_row)
+
+        sprites_row = QHBoxLayout()
+        self.edit_avatar_sprites = QLineEdit()
+        self.edit_avatar_sprites.setPlaceholderText("data/avatar/sprites")
+        sprites_row.addWidget(self.edit_avatar_sprites, 1)
+        btn_sprites = QPushButton("…")
+        btn_sprites.setFixedWidth(36)
+        btn_sprites.clicked.connect(self._pick_avatar_sprites)
+        sprites_row.addWidget(btn_sprites)
+        form.addRow(i18n.tr("avatar.sprites"), sprites_row)
+        v.addLayout(form)
+
+        hints = QLabel(
+            i18n.tr("avatar.model_hint") + "\n" + i18n.tr("avatar.sprites_hint")
+        )
+        hints.setObjectName("SubLabel")
+        hints.setWordWrap(True)
+        v.addWidget(hints)
+        v.addStretch(1)
+        return w
+
+    def _pick_avatar_model(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            i18n.tr("avatar.model"),
+            str(PROJECT_ROOT),
+            "3D (*.vrm *.glb *.gltf)",
+        )
+        if path:
+            self.edit_avatar_model.setText(path)
+
+    def _pick_avatar_sprites(self) -> None:
+        path = QFileDialog.getExistingDirectory(
+            self, i18n.tr("avatar.sprites"), str(PROJECT_ROOT)
+        )
+        if path:
+            self.edit_avatar_sprites.setText(path)
 
     # ------------------------------------------------------------- ХАРАКТЕР
     def _build_character_tab(self) -> QWidget:
@@ -1138,10 +1160,10 @@ class SettingsDialog(QDialog):
         state_buttons = QHBoxLayout()
         state_buttons.setSpacing(8)
         refresh = QPushButton(i18n.tr("character.refresh"))
-        refresh.setObjectName("Ghost")
+        refresh.setProperty("variant", "ghost")
         refresh.clicked.connect(self._refresh_character_state)
         reset = QPushButton(i18n.tr("character.reset"))
-        reset.setObjectName("Ghost")
+        reset.setProperty("variant", "ghost")
         reset.clicked.connect(self._reset_character_state)
         state_buttons.addWidget(refresh)
         state_buttons.addWidget(reset)
@@ -1272,7 +1294,7 @@ class SettingsDialog(QDialog):
         lform.addRow("", self.lc_install_progress)
 
         self.btn_lc_advanced = QPushButton("▸ " + i18n.tr("llm.local_advanced"))
-        self.btn_lc_advanced.setObjectName("Ghost")
+        self.btn_lc_advanced.setProperty("variant", "ghost")
         self.btn_lc_advanced.setCheckable(True)
         self.btn_lc_advanced.toggled.connect(self._toggle_lc_advanced)
         self._lc_advanced = QWidget()
@@ -1292,105 +1314,12 @@ class SettingsDialog(QDialog):
         local_hint.setWordWrap(True)
         local_hint.setStyleSheet(_HINT)
         lform.addRow("", local_hint)
+        store_hint = QLabel(i18n.tr("llm.local_models_hint"))
+        store_hint.setWordWrap(True)
+        store_hint.setStyleSheet(_HINT)
+        lform.addRow("", store_hint)
         form.addRow(local)
 
-        hf = self._hf_group = QGroupBox(i18n.tr("llm.hf_group"))
-        hbox = QVBoxLayout(hf)
-        hbox.setSpacing(8)
-
-        self.edit_hf_query = QLineEdit()
-        self.edit_hf_query.setPlaceholderText(i18n.tr("llm.hf_search_ph"))
-        self.edit_hf_query.setClearButtonEnabled(True)
-        self.edit_hf_query.returnPressed.connect(self._search_hf)
-        self.btn_hf_search = QPushButton(i18n.tr("llm.hf_search"))
-        self.btn_hf_search.setMinimumWidth(88)
-        self.btn_hf_search.clicked.connect(self._search_hf)
-        search_row = QHBoxLayout()
-        search_row.setSpacing(8)
-        search_row.addWidget(self.edit_hf_query, 1)
-        search_row.addWidget(self.btn_hf_search)
-
-        self.lbl_hf_search = QLabel(i18n.tr("llm.hf_search_hint"))
-        self.lbl_hf_search.setWordWrap(True)
-        self.lbl_hf_search.setStyleSheet(_HINT)
-
-        self.cb_hf_results = QListWidget()
-        self.cb_hf_results.setObjectName("HFList")
-        self.cb_hf_results.setMinimumHeight(150)
-        self.cb_hf_results.setMaximumHeight(220)
-        self.cb_hf_results.setToolTip(i18n.tr("llm.hf_results_ph"))
-        self.cb_hf_results.currentItemChanged.connect(self._on_hf_result_selected)
-        self.cb_hf_files = QListWidget()
-        self.cb_hf_files.setObjectName("HFList")
-        self.cb_hf_files.setMinimumHeight(96)
-        self.cb_hf_files.setMaximumHeight(150)
-        self.cb_hf_files.setToolTip(i18n.tr("llm.hf_files_ph"))
-        self.cb_hf_files.currentItemChanged.connect(self._on_hf_file_selected)
-
-        results_caption = QLabel(i18n.tr("llm.hf_results"))
-        results_caption.setStyleSheet("font-weight:600;font-size:12px;")
-        files_caption = QLabel(i18n.tr("llm.hf_files"))
-        files_caption.setStyleSheet("font-weight:600;font-size:12px;")
-
-        self.edit_hf_repo = QLineEdit()
-        self.edit_hf_repo.setPlaceholderText("Qwen/Qwen2.5-7B-Instruct-GGUF")
-        self.edit_hf_file = QLineEdit()
-        self.edit_hf_file.setPlaceholderText("qwen2.5-7b-instruct-q4_k_m.gguf")
-        self.edit_hf_revision = QLineEdit()
-        self.edit_hf_revision.setPlaceholderText("main")
-        self.chk_hf_auto = QCheckBox(i18n.tr("llm.hf_auto"))
-
-        self.btn_hf_manual = QPushButton("▸ " + i18n.tr("llm.hf_manual"))
-        self.btn_hf_manual.setObjectName("Ghost")
-        self.btn_hf_manual.setCheckable(True)
-        self.btn_hf_manual.toggled.connect(self._toggle_hf_manual)
-        self._hf_manual = QWidget()
-        mform = QFormLayout(self._hf_manual)
-        mform.setContentsMargins(0, 0, 0, 0)
-        mform.setSpacing(8)
-        mform.addRow(i18n.tr("llm.hf_repo"), self.edit_hf_repo)
-        mform.addRow(i18n.tr("llm.hf_file"), self.edit_hf_file)
-        mform.addRow(i18n.tr("llm.hf_revision"), self.edit_hf_revision)
-        self._hf_manual.setVisible(False)
-        self.edit_hf_repo.textChanged.connect(self._update_hf_download_state)
-        self.edit_hf_file.textChanged.connect(self._update_hf_download_state)
-
-        self.btn_hf_download = QPushButton(i18n.tr("llm.hf_download"))
-        self.btn_hf_download.setObjectName("Primary")
-        self.btn_hf_download.setEnabled(False)
-        self.btn_hf_download.clicked.connect(self._download_hf_model)
-        self.hf_progress = QProgressBar()
-        self.hf_progress.setRange(0, 100)
-        self.hf_progress.setValue(0)
-        self.hf_progress.setVisible(False)
-        self.lbl_hf_status = QLabel("")
-        self.lbl_hf_status.setWordWrap(True)
-        self.lbl_hf_status.setStyleSheet(_HINT)
-        download_row = QHBoxLayout()
-        download_row.setSpacing(8)
-        download_row.addWidget(self.btn_hf_download)
-        download_row.addWidget(self.lbl_hf_status, 1)
-
-        hbox.addLayout(search_row)
-        hbox.addWidget(self.lbl_hf_search)
-        hbox.addWidget(results_caption)
-        hbox.addWidget(self.cb_hf_results)
-        hbox.addWidget(files_caption)
-        hbox.addWidget(self.cb_hf_files)
-        hbox.addLayout(download_row)
-        hbox.addWidget(self.hf_progress)
-        hbox.addWidget(self.btn_hf_manual)
-        hbox.addWidget(self._hf_manual)
-        hbox.addWidget(self.chk_hf_auto)
-        hf_hint = QLabel(i18n.tr("llm.hf_tip"))
-        hf_hint.setWordWrap(True)
-        hf_hint.setStyleSheet(_HINT)
-        hbox.addWidget(hf_hint)
-        form.addRow(hf)
-        self._hf_worker: _HFDownloadWorker | None = None
-        self._hf_search_worker: _HFSearchWorker | None = None
-        self._hf_files_worker: _HFFilesWorker | None = None
-        self._hf_pending_repo = ""
         self._lc_install_worker: _LlamaInstallWorker | None = None
         self._lc_install_running = False
         self._lc_package_ok = False
@@ -1469,144 +1398,6 @@ class SettingsDialog(QDialog):
         )
         if path:
             self.edit_lc_path.setText(path)
-
-    def _hf_endpoint(self) -> str:
-        return self.config.llm.llama_cpp.hf_endpoint or "https://huggingface.co"
-
-    def _search_hf(self) -> None:
-        """Ищет GGUF-модели на Hugging Face в фоне."""
-        worker = self._hf_search_worker
-        if worker is not None and worker.isRunning():
-            return
-        self.btn_hf_search.setEnabled(False)
-        self.lbl_hf_search.setText(i18n.tr("llm.hf_searching"))
-        worker = _HFSearchWorker(
-            self.edit_hf_query.text().strip(), self._hf_endpoint()
-        )
-        worker.done.connect(self._hf_search_done)
-        self._hf_search_worker = worker
-        worker.start()
-
-    def _hf_search_done(self, ok: bool, models: Any, error: str) -> None:
-        self.btn_hf_search.setEnabled(True)
-        if not ok:
-            self.lbl_hf_search.setText(i18n.tr("llm.hf_search_failed", msg=error))
-            return
-        self.cb_hf_results.clear()
-        self.cb_hf_files.clear()
-        self.edit_hf_file.clear()
-        self._update_hf_download_state()
-        items = list(models or [])
-        for model in items:
-            downloads = f"{model.downloads:,}".replace(",", " ")
-            label = f"{model.repo_id}\n⬇ {downloads} · ♥ {model.likes}"
-            if model.gated:
-                label += " · 🔒"
-            item = QListWidgetItem(label)
-            item.setData(Qt.ItemDataRole.UserRole, model.repo_id)
-            item.setToolTip(model.repo_id)
-            self.cb_hf_results.addItem(item)
-        if items:
-            self.lbl_hf_search.setText(i18n.tr("llm.hf_found", n=len(items)))
-            self.cb_hf_results.setCurrentRow(0)
-        else:
-            self.lbl_hf_search.setText(i18n.tr("llm.hf_not_found"))
-
-    def _on_hf_result_selected(
-        self, current: QListWidgetItem | None, _previous: Any = None
-    ) -> None:
-        if current is None:
-            return
-        repo = str(current.data(Qt.ItemDataRole.UserRole) or "").strip()
-        if not repo:
-            return
-        self.edit_hf_repo.setText(repo)
-        self._load_hf_files(repo)
-
-    def _load_hf_files(self, repo: str) -> None:
-        """Подтягивает .gguf-файлы выбранного репозитория."""
-        worker = self._hf_files_worker
-        if worker is not None and worker.isRunning():
-            self._hf_pending_repo = repo
-            QTimer.singleShot(100, self._load_pending_hf_files)
-            return
-        self.cb_hf_files.clear()
-        self.edit_hf_file.clear()
-        self._update_hf_download_state()
-        self.lbl_hf_search.setText(i18n.tr("llm.hf_files_loading"))
-        worker = _HFFilesWorker(repo, self._hf_endpoint())
-        worker.done.connect(self._hf_files_done)
-        self._hf_files_worker = worker
-        worker.start()
-
-    def _hf_files_done(
-        self, ok: bool, files: Any, error: str, repo: str
-    ) -> None:
-        pending = self._hf_pending_repo
-        self._hf_pending_repo = ""
-        if repo != self.edit_hf_repo.text().strip():
-            if pending:
-                QTimer.singleShot(0, self._load_pending_hf_files)
-            return  # пользователь уже выбрал другой репозиторий
-        if not ok:
-            self.lbl_hf_search.setText(i18n.tr("llm.hf_files_failed", msg=error))
-            return
-        items = group_hf_files(list(files or []))
-        self.cb_hf_files.clear()
-        self.edit_hf_file.clear()
-        self._update_hf_download_state()
-        for item in items:
-            size = format_bytes(item.size) if item.size else "?"
-            suffix = (
-                f" · {item.parts} части, будут склеены" if item.split else ""
-            )
-            entry = QListWidgetItem(f"{item.filename}\n{size}{suffix}")
-            entry.setData(Qt.ItemDataRole.UserRole, item.filename)
-            entry.setToolTip(item.filename)
-            self.cb_hf_files.addItem(entry)
-        self.lbl_hf_search.setText(i18n.tr("llm.hf_files_found", n=len(items)))
-        if items:
-            self.cb_hf_files.setCurrentRow(0)
-        if pending:
-            QTimer.singleShot(0, self._load_pending_hf_files)
-
-    def _load_pending_hf_files(self) -> None:
-        repo = self._hf_pending_repo
-        if not repo:
-            return
-        worker = self._hf_files_worker
-        if worker is not None and worker.isRunning():
-            QTimer.singleShot(100, self._load_pending_hf_files)
-            return
-        self._hf_pending_repo = ""
-        self._load_hf_files(repo)
-
-    def _on_hf_file_selected(
-        self, current: QListWidgetItem | None, _previous: Any = None
-    ) -> None:
-        filename = ""
-        if current is not None:
-            filename = str(current.data(Qt.ItemDataRole.UserRole) or "").strip()
-        if filename:
-            self.edit_hf_file.setText(filename)
-        self._update_hf_download_state()
-
-    def _update_hf_download_state(self, *_args: Any) -> None:
-        """Кнопка скачивания активна, когда есть репозиторий и файл."""
-        worker = self._hf_worker
-        if worker is not None and worker.isRunning():
-            self.btn_hf_download.setEnabled(False)
-            return
-        repo = self.edit_hf_repo.text().strip()
-        filename = self.edit_hf_file.text().strip()
-        direct = "huggingface.co" in repo or "hf.co" in repo
-        self.btn_hf_download.setEnabled(bool(repo and (filename or direct)))
-
-    def _toggle_hf_manual(self, checked: bool) -> None:
-        """Прячет ручные поля: при обычном поиске они только мешают."""
-        self._hf_manual.setVisible(checked)
-        arrow = "▾" if checked else "▸"
-        self.btn_hf_manual.setText(f"{arrow} {i18n.tr('llm.hf_manual')}")
 
     def _toggle_lc_advanced(self, checked: bool) -> None:
         """Параметры сервера нужны редко — держим их свёрнутыми."""
@@ -1755,83 +1546,8 @@ class SettingsDialog(QDialog):
         if self._lc_install_running and worker is not None:
             worker.cancel_install()
 
-    def _download_hf_model(self) -> None:
-        """Запускает скачивание выбранного GGUF в фоне."""
-        if self._hf_worker is not None and self._hf_worker.isRunning():
-            return
-        repo = self.edit_hf_repo.text().strip()
-        filename = self.edit_hf_file.text().strip()
-        revision = self.edit_hf_revision.text().strip() or "main"
-        if not repo or (
-            not filename
-            and "huggingface.co" not in repo
-            and "hf.co" not in repo
-        ):
-            self.lbl_hf_status.setText(i18n.tr("llm.hf_need_fields"))
-            return
-
-        self.lbl_hf_status.setText(i18n.tr("llm.hf_starting"))
-        self.hf_progress.setRange(0, 0)
-        self.hf_progress.setVisible(True)
-        self.btn_hf_download.setEnabled(False)
-        worker = _HFDownloadWorker(self.config, repo, filename, revision)
-        worker.progress.connect(self._hf_progress)
-        worker.done.connect(self._hf_done)
-        self._hf_worker = worker
-        worker.start()
-
-    def _hf_progress(self, done: int, total: int) -> None:
-        """Обновляет полосу загрузки (вызывается из потока через сигнал)."""
-        if total > 0:
-            # QProgressBar(int) не переживает размеры в десятки гигабайт,
-            # поэтому шкала — тысячные доли, а точный размер показываем текстом.
-            self.hf_progress.setRange(0, 1000)
-            self.hf_progress.setValue(min(1000, int(done * 1000 / total)))
-            self.lbl_hf_status.setText(
-                f"{format_bytes(done)} / {format_bytes(total)}"
-            )
-        else:
-            self.hf_progress.setRange(0, 0)
-            self.lbl_hf_status.setText(format_bytes(done))
-
-    def _hf_done(self, ok: bool, message: str, path: str) -> None:
-        """Завершает загрузку: выбирает файл и обновляет каталог моделей."""
-        self.btn_hf_download.setEnabled(True)
-        if not ok:
-            self.hf_progress.setVisible(False)
-            self.lbl_hf_status.setText(i18n.tr("llm.hf_failed", msg=message))
-            return
-
-        target = Path(path)
-        self.edit_lc_path.setText(str(target))
-        try:
-            shown = target.resolve().relative_to(PROJECT_ROOT).as_posix()
-        except ValueError:
-            shown = target.resolve().as_posix()
-        model = f"llama_cpp/{shown}"
-        self.config.llm.llama_cpp.model_path = str(target)
-        try:
-            models, _ = list_models("llama_cpp", self.config)
-        except Exception:  # noqa: BLE001
-            models = []
-        if models:
-            self._models_cache["llama_cpp"] = list(models)
-            if self.cb_provider.currentText().strip() == "llama_cpp":
-                self._fill_models("llama_cpp", keep=model, models=models)
-        self.hf_progress.setRange(0, 100)
-        self.hf_progress.setValue(100)
-        self.hf_progress.setVisible(True)
-        self.lbl_hf_status.setText(i18n.tr("llm.hf_done", name=target.name))
-
-    def _cancel_hf_download(self) -> None:
-        worker = self._hf_worker
-        if worker is not None and worker.isRunning():
-            worker.cancel_download()
-            worker.wait(2000)
-
     def reject(self) -> None:
-        """Отмена настроек не оставляет фоновую загрузку без присмотра."""
-        self._cancel_hf_download()
+        """Отмена настроек не оставляет фоновую установку без присмотра."""
         self._cancel_lc_install()
         super().reject()
 
@@ -1847,7 +1563,6 @@ class SettingsDialog(QDialog):
         """llama.cpp и ключи API взаимоисключающие: меньше лишних полей."""
         local = self.cb_provider.currentText().strip() == "llama_cpp"
         self._set_llm_group_visible(self._local_group, local)
-        self._set_llm_group_visible(self._hf_group, local)
         self._set_llm_group_visible(self._keys_group, not local)
 
     def _on_provider_changed(self) -> None:
@@ -1989,10 +1704,10 @@ class SettingsDialog(QDialog):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(8)
         self.btn_tts_load = QPushButton(i18n.tr("tts.load"))
-        self.btn_tts_load.setObjectName("Ghost")
+        self.btn_tts_load.setProperty("variant", "ghost")
         self.btn_tts_load.clicked.connect(self._load_voices)
         self.btn_tts_preview = QPushButton(i18n.tr("tts.preview"))
-        self.btn_tts_preview.setObjectName("Ghost")
+        self.btn_tts_preview.setProperty("variant", "ghost")
         self.btn_tts_preview.clicked.connect(self._preview_voice)
         row.addWidget(self.btn_tts_load)
         row.addWidget(self.btn_tts_preview)
@@ -2078,10 +1793,12 @@ class SettingsDialog(QDialog):
             self._select_by_data(self.cb_tts_voice, keep)
 
     def _on_tab_changed(self, index: int) -> None:
-        """При первом открытии вкладки TTS подтягивает полный список голосов."""
+        """Ленивое наполнение вкладок: TTS и скиллы грузятся при первом показе."""
         widget = self._tabs.widget(index)
         if widget is self._tts_page and self._tts_engine_id() not in self._tts_full_by_engine:
             self._load_voices()
+        elif widget is self._skills_page and not self._skills_loaded:
+            self._skills_refresh()
 
     def _load_voices(self) -> None:
         """Запрашивает полный список голосов выбранного движка (фоновый поток)."""
@@ -2175,6 +1892,7 @@ class SettingsDialog(QDialog):
         refresh_row.setSpacing(8)
         refresh_row.addWidget(QLabel(i18n.tr("mcp.refresh")))
         self.slider_mcp_refresh = QSlider(Qt.Orientation.Horizontal)
+        self.slider_mcp_refresh.setObjectName("McpRefreshSlider")
         self.slider_mcp_refresh.setRange(0, len(_REFRESH_STEPS) - 1)
         self.slider_mcp_refresh.setMinimumWidth(140)
         self.slider_mcp_refresh.setMaximumWidth(240)
@@ -2210,12 +1928,12 @@ class SettingsDialog(QDialog):
         self.cb_mcp_presets.setToolTip(i18n.tr("mcp.presets_tip"))
         presets.addWidget(self.cb_mcp_presets, 1)
         btn_preset = QPushButton(i18n.tr("mcp.preset_add"))
-        btn_preset.setObjectName("Ghost")
+        btn_preset.setProperty("variant", "ghost")
         btn_preset.setToolTip(i18n.tr("mcp.preset_add_tip"))
         btn_preset.clicked.connect(self._mcp_add_preset)
         presets.addWidget(btn_preset)
         btn_import = QPushButton(i18n.tr("mcp.import"))
-        btn_import.setObjectName("Ghost")
+        btn_import.setProperty("variant", "ghost")
         btn_import.setToolTip(i18n.tr("mcp.import_tip"))
         btn_import.clicked.connect(self._mcp_import_file)
         presets.addWidget(btn_import)
@@ -2244,15 +1962,15 @@ class SettingsDialog(QDialog):
         bottom = QHBoxLayout()
         bottom.setSpacing(8)
         self.btn_mcp_add = QPushButton(i18n.tr("mcp.add"))
-        self.btn_mcp_add.setObjectName("Ghost")
+        self.btn_mcp_add.setProperty("variant", "ghost")
         self.btn_mcp_add.setToolTip(i18n.tr("mcp.add_tip"))
         self.btn_mcp_add.clicked.connect(self._mcp_add)
         self.btn_mcp_paste = QPushButton(i18n.tr("mcp.paste"))
-        self.btn_mcp_paste.setObjectName("Ghost")
+        self.btn_mcp_paste.setProperty("variant", "ghost")
         self.btn_mcp_paste.setToolTip(i18n.tr("mcp.paste_tip"))
         self.btn_mcp_paste.clicked.connect(self._mcp_paste_command)
         self.btn_mcp_refresh = QPushButton(i18n.tr("mcp.refresh_tools"))
-        self.btn_mcp_refresh.setObjectName("Ghost")
+        self.btn_mcp_refresh.setProperty("variant", "ghost")
         self.btn_mcp_refresh.setToolTip(i18n.tr("mcp.refresh_tip"))
         self.btn_mcp_refresh.clicked.connect(self._mcp_refresh_tools)
         bottom.addWidget(self.btn_mcp_add)
@@ -2517,7 +2235,7 @@ class SettingsDialog(QDialog):
         redirect_row.setSpacing(8)
         redirect_row.addWidget(self.edit_sp_redirect)
         self.btn_sp_copy = QPushButton(i18n.tr("spotify.copy"))
-        self.btn_sp_copy.setObjectName("Ghost")
+        self.btn_sp_copy.setProperty("variant", "ghost")
         self.btn_sp_copy.clicked.connect(self._copy_redirect)
         redirect_row.addWidget(self.btn_sp_copy)
         form.addRow("Client ID", self.edit_sp_id)
@@ -2528,7 +2246,7 @@ class SettingsDialog(QDialog):
         v.addLayout(form)
 
         self.btn_sp_login = QPushButton(i18n.tr("spotify.signin"))
-        self.btn_sp_login.setObjectName("Primary")
+        self.btn_sp_login.setProperty("variant", "primary")
         self.btn_sp_login.clicked.connect(self._spotify_login)
         v.addWidget(self.btn_sp_login)
         self.lbl_sp_status = QLabel("")
@@ -2631,11 +2349,11 @@ class SettingsDialog(QDialog):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(8)
         self.btn_tg_check = QPushButton(i18n.tr("tg.check"))
-        self.btn_tg_check.setObjectName("Ghost")
+        self.btn_tg_check.setProperty("variant", "ghost")
         self.btn_tg_check.clicked.connect(self._check_telegram)
         row.addWidget(self.btn_tg_check)
         btn_father = QPushButton(i18n.tr("tg.botfather"))
-        btn_father.setObjectName("Ghost")
+        btn_father.setProperty("variant", "ghost")
         btn_father.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl("https://t.me/BotFather"))
         )
@@ -2759,7 +2477,7 @@ class SettingsDialog(QDialog):
         self.spin_cleanup_days.setSuffix(i18n.tr("tools.cleanup_days_suffix"))
         cform.addRow(i18n.tr("tools.cleanup_days"), self.spin_cleanup_days)
         self.btn_cleanup = QPushButton(i18n.tr("tools.cleanup_button"))
-        self.btn_cleanup.setObjectName("Ghost")
+        self.btn_cleanup.setProperty("variant", "ghost")
         self.btn_cleanup.clicked.connect(self._cleanup_old_files)
         cform.addRow("", self.btn_cleanup)
         cleanup_hint = QLabel(i18n.tr("tools.cleanup_hint"))
@@ -2840,8 +2558,12 @@ class SettingsDialog(QDialog):
         row = QHBoxLayout()
         row.setSpacing(10)
         self.btn_updates = QPushButton(i18n.tr("about.check_updates"))
+        self.btn_install_update = QPushButton(i18n.tr("about.install_update"))
+        self.btn_install_update.setProperty("variant", "primary")
+        self.btn_install_update.setToolTip(i18n.tr("about.install_update_tip"))
         self.btn_diagnostics = QPushButton(i18n.tr("about.diagnostics"))
         row.addWidget(self.btn_updates)
+        row.addWidget(self.btn_install_update)
         row.addWidget(self.btn_diagnostics)
         row.addStretch(1)
         v.addLayout(row)
@@ -2853,21 +2575,95 @@ class SettingsDialog(QDialog):
         v.addStretch(1)
 
         self._update_worker: _UpdateWorker | None = None
+        self._apply_worker: _UpdateApplyWorker | None = None
         self._diagnostics_worker: _DiagnosticsWorker | None = None
+        self._update_applying = False
         self.btn_updates.clicked.connect(self._check_updates)
+        self.btn_install_update.clicked.connect(self._install_update_pressed)
         self.btn_diagnostics.clicked.connect(self._run_diagnostics)
         return w
 
     # ------------------------------------------------- обновления/диагностика
+    def _set_update_buttons(self, enabled: bool) -> None:
+        if enabled and self._update_applying:
+            return
+        self.btn_updates.setEnabled(enabled)
+        self.btn_install_update.setEnabled(enabled)
+
     def _check_updates(self) -> None:
         """GitHub Releases в фоне: окно настроек не должно ждать сеть."""
-        self.btn_updates.setEnabled(False)
+        if self._update_applying:
+            return
+        self._set_update_buttons(False)
         self.lbl_update.setText(i18n.tr("about.checking"))
         worker = _UpdateWorker()
         self._update_worker = worker
         worker.done.connect(self._on_update_checked)
-        worker.finished.connect(lambda: self.btn_updates.setEnabled(True))
+        worker.finished.connect(lambda: self._set_update_buttons(True))
         worker.start()
+
+    def _install_update_pressed(self) -> None:
+        """Кнопка «Обновить с GitHub»: проверяем и сразу ставим релиз."""
+        if self._update_applying:
+            return
+        self._set_update_buttons(False)
+        self.lbl_update.setText(i18n.tr("about.checking"))
+        worker = _UpdateWorker()
+        self._update_worker = worker
+        worker.done.connect(self._on_update_checked_for_install)
+        worker.finished.connect(lambda: self._set_update_buttons(True))
+        worker.start()
+
+    def _confirm_update_box(
+        self, result: Any, *, offer_install: bool
+    ) -> Any:
+        """Показывает, что нового; возвращает кнопку установки, если она была."""
+        release = result.release
+        notes = (release.notes or "").strip()
+        text = result.summary()
+        if notes:
+            text += "\n\n" + notes[:800]
+        box = QMessageBox(self)
+        box.setWindowTitle(i18n.tr("about.check_updates"))
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(text)
+        install_btn = None
+        if offer_install:
+            install_btn = box.addButton(
+                i18n.tr("about.update_install_now"), QMessageBox.ButtonRole.AcceptRole
+            )
+            box.addButton(
+                i18n.tr("about.update_later"), QMessageBox.ButtonRole.RejectRole
+            )
+        else:
+            open_btn = box.addButton(
+                i18n.tr("about.update_open"), QMessageBox.ButtonRole.AcceptRole
+            )
+            box.addButton(
+                i18n.tr("about.update_later"), QMessageBox.ButtonRole.RejectRole
+            )
+            box.exec()
+            if box.clickedButton() is open_btn:
+                QDesktopServices.openUrl(QUrl(release.asset_url or release.url))
+            return None
+        box.exec()
+        return install_btn if box.clickedButton() is install_btn else None
+
+    def _on_update_checked_for_install(self, result: Any) -> None:
+        from nemus.core.updates import UpdateCheck
+
+        if not isinstance(result, UpdateCheck):
+            self.lbl_update.setText(i18n.tr("about.update_failed"))
+            return
+        if not result.ok or not result.newer or result.release is None:
+            self.lbl_update.setText(result.summary())
+            return
+        release = result.release
+        self.lbl_update.setText(
+            i18n.tr("about.update_found", version=release.version)
+        )
+        if self._confirm_update_box(result, offer_install=True) is not None:
+            self._start_apply_update(release)
 
     def _on_update_checked(self, result: Any) -> None:
         from nemus.core.updates import UpdateCheck
@@ -2885,23 +2681,111 @@ class SettingsDialog(QDialog):
         self.lbl_update.setText(
             i18n.tr("about.update_found", version=release.version)
         )
-        notes = (release.notes or "").strip()
-        text = result.summary()
-        if notes:
-            text += "\n\n" + notes[:800]
+        install_btn = self._confirm_update_box(result, offer_install=True)
+        if install_btn is not None:
+            self._start_apply_update(release)
+
+    def _start_apply_update(self, release: Any) -> None:
+        """Запускает скачивание и установку обновления в фоне."""
+        self._update_applying = True
+        self._set_update_buttons(False)
+        self.lbl_update.setText(i18n.tr("about.installing"))
+        worker = _UpdateApplyWorker(release)
+        self._apply_worker = worker
+        worker.progress.connect(self._on_update_progress)
+        worker.done.connect(self._on_update_applied)
+        worker.finished.connect(lambda: self._set_update_buttons(True))
+        worker.start()
+
+    def _on_update_progress(self, done: int, total: int) -> None:
+        if total > 0:
+            percent = min(100, int(done * 100 / total))
+            self.lbl_update.setText(
+                i18n.tr("about.installing_percent", percent=percent)
+            )
+        else:
+            self.lbl_update.setText(i18n.tr("about.installing"))
+
+    def _on_update_applied(self, result: Any) -> None:
+        """Итог установки: предлагаем перезапуск или показываем ошибку."""
+        self._update_applying = False
+        ok = bool(getattr(result, "ok", False))
+        message = str(getattr(result, "message", "") or "")
+        if not ok:
+            self.lbl_update.setText(
+                i18n.tr("about.update_apply_failed", msg=message or "?")
+            )
+            self._show_update_error(message, str(getattr(result, "download_url", "")))
+            return
+        self.lbl_update.setText(i18n.tr("about.update_ready"))
+        if not getattr(result, "restart_needed", False):
+            QMessageBox.information(
+                self, i18n.tr("about.update_ready"), message
+            )
+            return
+        answer = QMessageBox.question(
+            self,
+            i18n.tr("about.update_ready"),
+            i18n.tr("about.update_restart_ask"),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            if message:
+                self.lbl_update.setText(message)
+            return
+        self._restart_after_update(str(getattr(result, "script", "")))
+
+    def _show_update_error(self, message: str, url: str) -> None:
         box = QMessageBox(self)
         box.setWindowTitle(i18n.tr("about.check_updates"))
         box.setTextFormat(Qt.TextFormat.PlainText)
-        box.setText(text)
-        open_btn = box.addButton(
-            i18n.tr("about.update_open"), QMessageBox.ButtonRole.AcceptRole
-        )
+        box.setText(i18n.tr("about.update_apply_failed", msg=message or "?"))
+        open_btn = None
+        if url:
+            open_btn = box.addButton(
+                i18n.tr("about.update_open"), QMessageBox.ButtonRole.AcceptRole
+            )
         box.addButton(
-            i18n.tr("about.update_later"), QMessageBox.ButtonRole.RejectRole
+            i18n.tr("about.diag_close"), QMessageBox.ButtonRole.RejectRole
         )
         box.exec()
-        if box.clickedButton() is open_btn:
-            QDesktopServices.openUrl(QUrl(release.asset_url or release.url))
+        if open_btn is not None and box.clickedButton() is open_btn:
+            QDesktopServices.openUrl(QUrl(url))
+
+    def _restart_after_update(self, script: str) -> None:
+        """Закрывает окно и перезапускает Немусю (или запускает замену exe)."""
+        from PySide6.QtWidgets import QApplication
+
+        from nemus.core.updates import launch_update_script
+
+        parent = self.parent()
+        if script:
+            if not launch_update_script(script):
+                QMessageBox.warning(
+                    self,
+                    i18n.tr("about.update_ready"),
+                    i18n.tr("about.update_apply_failed", msg=script),
+                )
+                return
+            self.accept()
+            quit_signal = getattr(parent, "quit_requested", None)
+            if quit_signal is not None:
+                quit_signal.emit()
+            else:
+                app = QApplication.instance()
+                if app is not None:
+                    app.quit()
+            return
+        # исходники уже обновлены — обычный перезапуск приложения
+        self.accept()
+        restart_signal = getattr(parent, "restart_requested", None)
+        if restart_signal is not None:
+            restart_signal.emit()
+            return
+        from nemus.core.restart import relaunch_process
+
+        QTimer.singleShot(200, relaunch_process)
 
     def _run_diagnostics(self) -> None:
         """Полная диагностика (SmartScreen, Defender, модули) вне GUI-потока."""
@@ -2981,7 +2865,7 @@ class SettingsDialog(QDialog):
             h.addWidget(box)
             h.addStretch(1)
             btn_settings = QPushButton(i18n.tr("modules.settings"))
-            btn_settings.setObjectName("Ghost")
+            btn_settings.setProperty("variant", "ghost")
             btn_settings.setToolTip(i18n.tr("modules.settings_tip"))
             btn_settings.clicked.connect(
                 lambda _checked=False, mid=row["id"]: self._open_module_settings(mid)
@@ -3071,10 +2955,28 @@ class SettingsDialog(QDialog):
             box.setChecked(dialog.result_item.enabled)
 
     # ---------------------------------------------------------------- Skills
+    def _preload_skills(self) -> None:
+        """Читает SKILL.md с диска в фоне: вкладка скиллов открывается сразу."""
+        root = self._skills_root_path()
+
+        def work() -> None:
+            try:
+                loaded: list[Any] | None = [
+                    skill for skill in load_skills(root) if skill.kind != "command"
+                ]
+            except OSError:
+                loaded = None
+            with self._skills_cache_lock:
+                self._skills_cache = (root, loaded)
+
+        threading.Thread(target=work, name="skills-preload", daemon=True).start()
+
     def _build_skills_tab(self) -> QWidget:
         """Скиллы Claude Agent Skills: включение, список, папка на диске."""
         self._skill_checks: dict[str, QCheckBox] = {}
         self._skill_rows: dict[str, _SkillRow] = {}
+        self._skills_loaded = False
+        self._skills_all = 0
 
         w = QWidget()
         v = QVBoxLayout(w)
@@ -3087,11 +2989,11 @@ class SettingsDialog(QDialog):
         top.addWidget(self.chk_skills_enabled)
         top.addStretch(1)
         btn_refresh = QPushButton(i18n.tr("skills.refresh"))
-        btn_refresh.setObjectName("Ghost")
-        btn_refresh.clicked.connect(self._skills_refresh)
+        btn_refresh.setProperty("variant", "ghost")
+        btn_refresh.clicked.connect(self._skills_refresh_forced)
         top.addWidget(btn_refresh)
         btn_open = QPushButton(i18n.tr("skills.open_folder"))
-        btn_open.setObjectName("Ghost")
+        btn_open.setProperty("variant", "ghost")
         btn_open.setToolTip(i18n.tr("skills.open_folder_tip"))
         btn_open.clicked.connect(self._skills_open_folder)
         top.addWidget(btn_open)
@@ -3106,6 +3008,14 @@ class SettingsDialog(QDialog):
         self.lbl_skills_path.setWordWrap(True)
         self.lbl_skills_path.setStyleSheet(_HINT)
         v.addWidget(self.lbl_skills_path)
+
+        self.skills_search = QLineEdit()
+        self.skills_search.setObjectName("SkillsSearch")
+        self.skills_search.setPlaceholderText(i18n.tr("skills.search"))
+        self.skills_search.setClearButtonEnabled(True)
+        self.skills_search.setAccessibleName(i18n.tr("skills.search"))
+        self.skills_search.textChanged.connect(self._skills_apply_filter)
+        v.addWidget(self.skills_search)
 
         self._skills_list_box = QWidget()
         self._skills_list = QVBoxLayout(self._skills_list_box)
@@ -3124,18 +3034,24 @@ class SettingsDialog(QDialog):
         self.lbl_skills_status.setStyleSheet(_HINT)
         v.addWidget(self.lbl_skills_status)
         v.addStretch(1)
-
-        self._skills_refresh()
+        # список читается с диска при первом открытии вкладки (см. _on_tab_changed)
         return w
 
     def _skills_root_path(self) -> Path:
         """Папка со скиллами из конфига (относительный путь — от корня проекта)."""
         return skills_root(getattr(self.config.skills, "dir", None))
 
+    def _skills_refresh_forced(self) -> None:
+        """Кнопка «Обновить»: перечитывает скиллы с диска, не беря кэш."""
+        with self._skills_cache_lock:
+            self._skills_cache = (Path(), None)
+        self._skills_refresh()
+
     def _skills_refresh(self) -> None:
         """Перечитывает скиллы с диска и перерисовывает список галочек."""
         if not hasattr(self, "_skills_list"):
             return
+        self._skills_list_box.setUpdatesEnabled(False)
         while self._skills_list.count():
             item = self._skills_list.takeAt(0)
             widget = item.widget()
@@ -3143,18 +3059,27 @@ class SettingsDialog(QDialog):
                 widget.deleteLater()
         self._skill_checks.clear()
         self._skill_rows.clear()
+        self._skills_loaded = False
 
         root = self._skills_root_path()
         self.lbl_skills_path.setText(f"{i18n.tr('skills.folder')}: {root.as_posix()}")
-        try:
-            # команды плагинов — не скиллы: их выключают/включают вместе с плагином
-            skills = [
-                skill for skill in load_skills(root) if skill.kind != "command"
-            ]
-        except OSError as exc:
-            self.lbl_skills_empty.setText(i18n.tr("skills.load_fail", msg=str(exc)))
-            self.lbl_skills_empty.setVisible(True)
-            return
+        with self._skills_cache_lock:
+            cache_root, cached = self._skills_cache
+        skills = cached if cache_root == root and cached is not None else None
+        if skills is None:
+            try:
+                # команды плагинов — не скиллы: их выключают/включают вместе с плагином
+                skills = [
+                    skill for skill in load_skills(root) if skill.kind != "command"
+                ]
+            except OSError as exc:
+                self._skills_list_box.setUpdatesEnabled(True)
+                self._skills_all = 0
+                self.lbl_skills_empty.setText(i18n.tr("skills.load_fail", msg=str(exc)))
+                self.lbl_skills_empty.setVisible(True)
+                return
+            with self._skills_cache_lock:
+                self._skills_cache = (root, skills)
 
         disabled = {d.strip().lower() for d in self.config.skills.disabled}
         for skill in sorted(skills, key=lambda s: s.name.lower()):
@@ -3171,10 +3096,32 @@ class SettingsDialog(QDialog):
             self._skill_checks[skill.name] = row.box
             self._skill_rows[skill.name] = row
             self._skills_list.addWidget(row)
+        self._skills_all = len(skills)
+        self._skills_loaded = True
+        self._skills_list_box.setUpdatesEnabled(True)
         self.lbl_skills_empty.setVisible(not skills)
-        self.lbl_skills_status.setText(
-            i18n.tr("skills.count", n=len(skills)) if skills else ""
-        )
+        self._skills_apply_filter(self.skills_search.text())
+
+    def _skills_apply_filter(self, query: str = "") -> None:
+        """Скрывает строки, не подходящие под поиск по имени и описанию."""
+        needle = str(query or "").strip().lower()
+        shown = 0
+        for name, row in self._skill_rows.items():
+            haystack = f"{name} {row._description}".lower()
+            match = not needle or needle in haystack
+            row.setVisible(match)
+            if match:
+                shown += 1
+        if not self._skills_all:
+            self.lbl_skills_status.setText("")
+        elif needle:
+            self.lbl_skills_status.setText(
+                i18n.tr("skills.count_filtered", shown=shown, total=self._skills_all)
+            )
+        else:
+            self.lbl_skills_status.setText(
+                i18n.tr("skills.count", n=self._skills_all)
+            )
 
     def _skills_open_folder(self) -> None:
         """Открывает папку со скиллами в проводнике (создав её при необходимости)."""
@@ -3205,6 +3152,14 @@ class SettingsDialog(QDialog):
         self._character_stack.setCurrentIndex(max(0, mode_index))
         self.edit_character_prompt.setPlainText(ch.custom_prompt)
         self._refresh_character_state()
+        av = cfg.avatar
+        self.chk_avatar_enabled.setChecked(bool(av.enabled))
+        self._select_by_data(self.cb_avatar_mode, str(av.mode or "sprites"))
+        self.spin_avatar_size.setValue(int(av.size or 280))
+        opacity = max(0.2, min(1.0, float(av.opacity or 1.0)))
+        self.spin_avatar_opacity.setValue(int(round(opacity * 100)))
+        self.edit_avatar_model.setText(av.model_path or "")
+        self.edit_avatar_sprites.setText(av.sprites_dir or "")
         self.cb_provider.setCurrentText(cfg.llm.default_provider)
         self._update_provider_visibility()
         self._fill_models(cfg.llm.default_provider, keep=cfg.llm.default_model)
@@ -3218,10 +3173,6 @@ class SettingsDialog(QDialog):
             le.setText(pc.api_key if pc else "")
         lc = cfg.llm.llama_cpp
         self.edit_lc_path.setText(lc.model_path)
-        self.edit_hf_repo.setText(lc.hf_repo)
-        self.edit_hf_file.setText(lc.hf_file)
-        self.edit_hf_revision.setText(lc.hf_revision or "main")
-        self.chk_hf_auto.setChecked(bool(lc.auto_download))
         self.edit_lc_host.setText(lc.host)
         self.spin_lc_port.setValue(int(lc.port or 8081))
         self.spin_lc_ctx.setValue(int(lc.n_ctx or 8192))
@@ -3330,9 +3281,9 @@ class SettingsDialog(QDialog):
         )
         self._update_mcp_status()
 
-        # Скиллы: общий тумблер + список с диска (галочки = включённые)
+        # Скиллы: общий тумблер; список с диска читается при первом открытии вкладки
         self.chk_skills_enabled.setChecked(cfg.skills.enabled)
-        self._skills_refresh()
+        self._skills_loaded = False
 
         # Модули: общий тумблер и галочки
         self.chk_modules_enabled.setChecked(cfg.modules.enabled)
@@ -3343,9 +3294,6 @@ class SettingsDialog(QDialog):
     def _save(self) -> None:
         if self._lc_install_running:
             self.lbl_lc_pkg.setText(i18n.tr("llm.local_install_wait"))
-            return
-        if self._hf_worker is not None and self._hf_worker.isRunning():
-            self.lbl_hf_status.setText(i18n.tr("llm.hf_wait"))
             return
         cfg = self.config
         name = self.name_input.text().strip()
@@ -3364,6 +3312,15 @@ class SettingsDialog(QDialog):
         ch.quiet_hours_end = self.edit_character_quiet_end.text().strip() or "08:00"
         ch.advanced = self.cb_character_mode.currentData() == "advanced"
         ch.custom_prompt = self.edit_character_prompt.toPlainText().strip()[:4000]
+        av = cfg.avatar
+        av.enabled = self.chk_avatar_enabled.isChecked()
+        av.mode = str(self.cb_avatar_mode.currentData() or "sprites")
+        av.size = self.spin_avatar_size.value()
+        av.opacity = self.spin_avatar_opacity.value() / 100.0
+        av.model_path = self.edit_avatar_model.text().strip()
+        av.sprites_dir = (
+            self.edit_avatar_sprites.text().strip() or "data/avatar/sprites"
+        )
         cfg.llm.default_provider = self.cb_provider.currentText()
         cfg.llm.default_model = self._current_model() or cfg.llm.default_model
         cfg.llm.auto_free_fallback = self.chk_auto_free.isChecked()
@@ -3385,10 +3342,6 @@ class SettingsDialog(QDialog):
             set_secret(f"llm/{name}/api_key", v)
         lc = cfg.llm.llama_cpp
         lc.model_path = self.edit_lc_path.text().strip()
-        lc.hf_repo = self.edit_hf_repo.text().strip()
-        lc.hf_file = self.edit_hf_file.text().strip()
-        lc.hf_revision = self.edit_hf_revision.text().strip() or "main"
-        lc.auto_download = self.chk_hf_auto.isChecked()
         lc.host = self.edit_lc_host.text().strip() or "127.0.0.1"
         lc.port = self.spin_lc_port.value()
         lc.n_ctx = self.spin_lc_ctx.value()
@@ -3464,11 +3417,13 @@ class SettingsDialog(QDialog):
         cfg.mcp.refresh_seconds = _REFRESH_STEPS[self.slider_mcp_refresh.value()]
         cfg.mcp.servers = [s.model_copy(deep=True) for s in self._mcp_servers]
 
-        # Скиллы: общий режим и список отключённых
+        # Скиллы: общий режим и список отключённых. Если вкладку не открывали,
+        # список не читался — прежний disabled не трогаем.
         cfg.skills.enabled = self.chk_skills_enabled.isChecked()
-        cfg.skills.disabled = [
-            name for name, box in self._skill_checks.items() if not box.isChecked()
-        ]
+        if self._skills_loaded:
+            cfg.skills.disabled = [
+                name for name, box in self._skill_checks.items() if not box.isChecked()
+            ]
 
         # Модули: общий режим и включение по id
         cfg.modules.enabled = self.chk_modules_enabled.isChecked()
@@ -3503,11 +3458,9 @@ class SettingsDialog(QDialog):
             "_mcp_probe_worker",
             "_mcp_refresh_worker",
             "_tg_check_worker",
-            "_hf_search_worker",
-            "_hf_files_worker",
-            "_hf_worker",
             "_lc_install_worker",
             "_update_worker",
+            "_apply_worker",
             "_diagnostics_worker",
         )
         workers = [getattr(self, name, None) for name in names]
@@ -3638,9 +3591,9 @@ class ConfirmDialog(QDialog):
         buttons = QHBoxLayout()
         buttons.setSpacing(10)
         yes_btn = QPushButton(i18n.tr("confirm.allow"))
-        yes_btn.setObjectName("Primary")
+        yes_btn.setProperty("variant", "primary")
         no_btn = QPushButton(i18n.tr("confirm.deny"))
-        no_btn.setObjectName("Ghost")
+        no_btn.setProperty("variant", "ghost")
         yes_btn.clicked.connect(lambda: self._accept_with_result(True))
         no_btn.clicked.connect(lambda: self._accept_with_result(False))
         buttons.addStretch(1)

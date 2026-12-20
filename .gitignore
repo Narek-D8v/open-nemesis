@@ -23,6 +23,7 @@ config/config.yaml
 *.bak
 *.orig
 *.rej
+OpenUltron.zip
 
 # Данные (память, логи, модели)
 data/
