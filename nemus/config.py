@@ -253,12 +253,14 @@ class WakeWordConfig(BaseModel):
 
 
 class STTConfig(BaseModel):
-    # auto — облако Gemini/OpenAI при наличии ключа, иначе локальный Whisper;
-    # gemini/openai — только выбранное облако; faster-whisper — только локально
+    # auto — облако Groq/Gemini/OpenAI при наличии ключа, иначе локальный
+    # Whisper; groq/gemini/openai — только выбранное облако; faster-whisper — только локально
     engine: str = "auto"
     model: str = "small"
     #: модель OpenAI для облачной расшифровки (быстро и без загрузки модели)
     cloud_model: str = "gpt-4o-mini-transcribe"
+    #: модель Groq для облачной расшифровки (самая точная Whisper на быстром Groq)
+    groq_model: str = "whisper-large-v3"
     #: модель Gemini для облачной расшифровки (ключ Gemini, без ffmpeg)
     gemini_model: str = "gemini-3.5-transcribe"
     language: str = "ru"
@@ -681,6 +683,8 @@ class GUIConfig(BaseModel):
     start_minimized: bool = False
     #: язык интерфейса: ru | en (применяется при следующем запуске)
     language: str = "ru"
+    #: обои по темам: имя темы → путь к картинке (PNG/JPG/WebP)
+    wallpapers: dict[str, str] = Field(default_factory=dict)
     #: переопределение горячих клавиш: действие → последовательность
     keybinds: dict[str, str] = Field(default_factory=dict)
 
@@ -700,6 +704,77 @@ class AvatarConfig(BaseModel):
     model_path: str = "data/avatar/models/Nemesis.vrm"
     #: папка со спрайтами состояний для режима sprites
     sprites_dir: str = "data/avatar/sprites"
+    #: гулять самой по рабочему столу и запрыгивать на окна
+    autonomy: bool = True
+
+
+class GameModeConfig(BaseModel):
+    """Игровой режим: тишина, ничего лишнего в фоне, буст игры и переводчик."""
+
+    #: глобальная горячая клавиша «вкл/выкл игровой режим»
+    toggle_hotkey: str = "ctrl+alt+g"
+    #: глобальная горячая клавиша «перевести выделенное»
+    translate_hotkey: str = "ctrl+alt+t"
+    #: язык перевода: auto — русский ↔ английский, либо ru / en
+    translate_to: str = "auto"
+    #: понижать приоритет Немуси и повышать приоритет игры
+    boost: bool = True
+    #: останавливать окно аватара на время игрового режима
+    stop_avatar: bool = True
+    #: переводить выделенный мышкой текст сразу, в реальном времени
+    live_translate: bool = True
+    #: уточнять перевод быстрой моделью (точнее, но на пару секунд позже)
+    ai_refine: bool = True
+
+
+class TranslateConfig(BaseModel):
+    """Переводчик: окно выделения и игровой оверлей поверх окна."""
+
+    #: горячая клавиша перевода
+    hotkey: str = "ctrl+alt+t"
+    #: переводить окно в игровом режиме, если выделения нет
+    game_mode: bool = True
+    #: как часто проверять окно на изменения, секунд
+    poll_interval_sec: float = 1.2
+    #: целевой язык: auto / ru / en / hy
+    target_lang: str = "auto"
+    #: языки OCR для игрового оверлея
+    ocr_langs: list[str] = Field(default_factory=lambda: ["rus", "eng", "hye"])
+    #: уточнять черновик быстрой моделью Немуси в фоне
+    refine_with_llm: bool = True
+    #: максимальная высота карточки выделения от высоты экрана
+    max_card_height_ratio: float = 0.45
+
+
+class HotkeysConfig(BaseModel):
+    """Глобальные горячие клавиши быстрых действий Немуси."""
+
+    enabled: bool = True
+    look: str = "ctrl+alt+s"
+    stop: str = "ctrl+alt+x"
+    repeat_macro: str = "ctrl+alt+r"
+    ptt: str = "ctrl+alt+space"
+    speak_selection: str = "ctrl+alt+v"
+    note_selection: str = "ctrl+alt+n"
+    explain_code: str = "ctrl+alt+e"
+    scan_file: str = "ctrl+alt+d"
+    copy_clean: str = "ctrl+alt+c"
+    palette: str = "ctrl+alt+k"
+
+
+class AntiAfkConfig(BaseModel):
+    """Анти-АФК: не давать Windows уснуть и шевелить мышь."""
+
+    enabled: bool = True
+    hotkey: str = "ctrl+alt+a"
+    # display | input | both
+    mode: Literal["display", "input", "both"] = "both"
+    #: средний интервал между микросдвигами мыши, секунд
+    interval_sec: float = 60.0
+    #: случайный разброс интервала в обе стороны, секунд
+    jitter_sec: float = 20.0
+    #: если задано — микросдвиг только когда активное окно содержит эту строку
+    target_window_substring: str = ""
 
 
 class LoggingConfig(BaseModel):
@@ -831,6 +906,10 @@ class Config(BaseModel):
     stickers: StickersConfig = Field(default_factory=StickersConfig)
     gui: GUIConfig = Field(default_factory=GUIConfig)
     avatar: AvatarConfig = Field(default_factory=AvatarConfig)
+    game_mode: GameModeConfig = Field(default_factory=GameModeConfig)
+    translate: TranslateConfig = Field(default_factory=TranslateConfig)
+    hotkeys: HotkeysConfig = Field(default_factory=HotkeysConfig)
+    anti_afk: AntiAfkConfig = Field(default_factory=AntiAfkConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     autopilot: AutopilotConfig = Field(default_factory=AutopilotConfig)
     healing: HealingConfig = Field(default_factory=HealingConfig)

@@ -5,10 +5,11 @@
 Используется ``comtypes`` (уже в зависимостях проекта), без установки
 дополнительных пакетов.
 
-Предохранители:
-
-* :func:`focused_is_password` — если фокус в поле пароля, снимок экрана не
-  делается (пароль не может уйти в облако даже картинкой);
+Здесь же:
+* :func:`selected_text` — выделенный текст через TextPattern (без Ctrl+C);
+* :func:`focused_is_password` / :func:`focused_is_secret_field` — защита от
+  ввода паролей, PIN и карт (поле помечено Windows как пароль или называется
+  «Пароль», «PIN», «CVV», «Card number»);
 * :func:`emergency_escape_pressed` — двойное нажатие Esc за 1.5 секунды
   считается аварийной остановкой автоматизации.
 """
@@ -17,7 +18,7 @@ from __future__ import annotations
 
 import ctypes
 import platform
-import sys
+import re
 import threading
 import time
 from typing import Any
@@ -65,6 +66,12 @@ _INTERACTIVE_TYPES = frozenset(
         "splitbutton",
         "document",
     }
+)
+#: названия полей, куда нельзя вводить текст: пароли, PIN, CVV, карты, OTP
+_SECRET_FIELD_RE = re.compile(
+    r"(?i)(pass(?:word|code|wd)?|парол\w*|passwd|pwd|\bpin\b|пин\b|cvv|cvc|"
+    r"card\s*number|номер\s*карты|security\s*code|код\s*подтвержд\w*|"
+    r"one[- ]time|\botp\b|проверочн\w* код)"
 )
 
 _local = threading.local()
@@ -240,6 +247,25 @@ def find_element(name: str, kind: str = "", limit: int = 150) -> dict[str, Any] 
     return best
 
 
+def focused_info() -> dict[str, Any] | None:
+    """Сведения об элементе с клавиатурным фокусом: тип, имя, пароль."""
+    if not _WINDOWS:
+        return None
+    try:
+        uia = _get_uia()
+        focused = uia.GetFocusedElement()
+        if focused is None:
+            return None
+        kind = _CONTROL_TYPES.get(int(focused.CurrentControlType or 0), "")
+        return {
+            "kind": kind,
+            "name": str(focused.CurrentName or "").strip(),
+            "password": bool(focused.CurrentIsPassword),
+        }
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def focused_is_password() -> bool:
     """True, если клавиатурный фокус сейчас в поле пароля."""
     if not _WINDOWS:
@@ -259,6 +285,17 @@ def focused_is_password() -> bool:
     except Exception:  # noqa: BLE001
         pass
     return False
+
+
+def focused_is_secret_field() -> bool:
+    """True, если фокус в поле пароля/PIN/CVV/карты (по флагу или названию)."""
+    if focused_is_password():
+        return True
+    info = focused_info()
+    if not info:
+        return False
+    name = str(info.get("name") or "")
+    return bool(name and _SECRET_FIELD_RE.search(name))
 
 
 def password_field_active() -> bool:
@@ -294,13 +331,105 @@ def reset_escape() -> None:
         _esc_presses.clear()
 
 
+# ---------------------------------------------------- выделенный текст (TextPattern)
+_TEXT_PATTERN_ID = 10014
+
+
+def _uia_selection() -> Any | None:
+    """Создаёт объект IUIAutomation для чтения выделенного текста."""
+    try:
+        import comtypes
+        import comtypes.client
+
+        try:
+            comtypes.CoInitialize()
+        except Exception:  # noqa: BLE001
+            pass
+        comtypes.client.GetModule("UIAutomationCore.dll")
+        from comtypes.gen import UIAutomationClient as UIA
+
+        return comtypes.client.CreateObject(
+            UIA.CUIAutomation, interface=UIA.IUIAutomation
+        )
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _selection_of(uia: Any, UIA: Any, element: Any) -> str:
+    try:
+        raw = element.GetCurrentPattern(_TEXT_PATTERN_ID)
+        if not raw:
+            return ""
+        pattern = raw.QueryInterface(UIA.IUIAutomationTextPattern)
+        ranges = pattern.GetSelection()
+        parts: list[str] = []
+        for i in range(ranges.Length):
+            text = ranges.GetElement(i).GetText(-1)
+            if text:
+                parts.append(text)
+        return "\n".join(parts).strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _search_selection(uia: Any, UIA: Any, element: Any, levels: int) -> str:
+    current = element
+    for _ in range(levels):
+        if not current:
+            break
+        text = _selection_of(uia, UIA, current)
+        if text:
+            return text
+        try:
+            current = uia.ControlViewWalker.GetParentElement(current)
+        except Exception:  # noqa: BLE001
+            break
+    return ""
+
+
+def selected_text() -> str:
+    """Выделенный текст активного окна (или окна под курсором)."""
+    if not _WINDOWS:
+        return ""
+    uia = _uia_selection()
+    if uia is None:
+        return ""
+    from comtypes.gen import UIAutomationClient as UIA
+
+    # 1. элемент под курсором (выделяют мышкой) и его родители
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        point = wintypes.POINT()
+        if ctypes.windll.user32.GetCursorPos(ctypes.byref(point)):
+            element = uia.ElementFromPoint(point)
+            text = _search_selection(uia, UIA, element, 8)
+            if text:
+                return text
+    except Exception:  # noqa: BLE001
+        pass
+    # 2. элемент с фокусом (выделение клавиатурой)
+    try:
+        focused = uia.GetFocusedElement()
+        text = _search_selection(uia, UIA, focused, 6)
+        if text:
+            return text
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
 __all__ = [
     "available",
     "describe_foreground",
     "emergency_escape_pressed",
     "find_element",
+    "focused_info",
     "focused_is_password",
+    "focused_is_secret_field",
     "foreground_elements",
     "password_field_active",
     "reset_escape",
+    "selected_text",
 ]

@@ -45,7 +45,7 @@ from nemus.core.todo import TodoList, current_todo
 from nemus.core.tools.base import Tool, ToolResult
 from nemus.core.tools.registry import ToolRegistry
 from nemus.utils.logger import logger
-from nemus.utils.redact import redact_secrets
+from nemus.utils.redact import redact_outgoing, redact_secrets
 
 if TYPE_CHECKING:
     from nemus.core.memory import Memory
@@ -2042,6 +2042,7 @@ class Agent:
             is_promise_only(text)
             or looks_like_deferral(text)
             or looks_like_access_denial(text)
+            or claims_completed_action(text)
         ):
             # Лёгкая модель пообещала работу («сейчас запустим!»), предложила
             # скрипт, спросила разрешения («делаем?») или выдумала отказ
@@ -3824,7 +3825,8 @@ class Agent:
         повторить вызов, а после нескольких неудач — предложением сменить
         способ. Отказ политики/пользователя повторять не заставляем.
         """
-        content = self._clip_tool_result(result.to_model())
+        # ключи, пароли, OTP и номера карт не попадают в историю и к модели
+        content = redact_outgoing(self._clip_tool_result(result.to_model()))
         if result.ok:
             self._tool_failures.pop(name, None)
             return content
@@ -3866,6 +3868,15 @@ class Agent:
         Копия нужна, чтобы информационный предпросмотр не попал в сам вызов
         инструмента и не подменил аргументы, пришедшие от модели.
         """
+        if tool.name in ("control_screen", "press_key"):
+            from nemus.core.permissions import risky_screen_reason
+
+            reason = risky_screen_reason(tool.name, args)
+            if reason:
+                payload = dict(args)
+                payload["risk_warning"] = reason
+                return payload
+            return args
         if tool.name not in self._INSTALL_TOOL_CONFIRM:
             return args
         from nemus.core.tools.system import verification_confirmation

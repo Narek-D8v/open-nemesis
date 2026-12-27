@@ -23,7 +23,7 @@ from nemus.voice.audio import AudioConfig, EnergyVAD, Recorder, block_rms
 from nemus.voice.noise import create_noise_reducer
 from nemus.voice.params import SAMPLE_RATE, VAD_SILENCE_MS, VAD_THRESHOLD
 from nemus.voice.realtime.base import RealtimeCallbacks, RealtimeState
-from nemus.voice.stt import STTEngine, build_hotwords
+from nemus.voice.stt import STTChain
 from nemus.voice.tts import TTSEngine, resolve_openai_key
 
 #: порог нормализованного RMS для перебивания речи ассистента (выше VAD)
@@ -89,9 +89,10 @@ class LocalLiveSession:
         self._running = False
         self._recorder: Recorder | None = None
         self._cleaner: Any = None
-        self._stt: STTEngine | None = None
+        self._stt: STTChain | None = None
         self._tts: TTSEngine | None = None
         self._agent: Agent | None = None
+        self._voiceid: Any = None
         #: приложение заглушило микрофон (например, озвучивает напоминание)
         self._mic_muted = False
 
@@ -146,13 +147,25 @@ class LocalLiveSession:
             model=cfg.voice.tts.openai_model,
             api_key=resolve_openai_key(cfg.llm.providers),
         )
-        self._stt = STTEngine(
-            model=cfg.voice.stt.model,
-            language=cfg.voice.stt.language,
-            device=cfg.voice.stt.device,
-            beam_size=cfg.voice.stt.beam_size,
-            hotwords=build_hotwords(cfg),
-        )
+        self._stt = STTChain(cfg)
+        logger.info(f"Локальный диалог, STT: {self._stt.description}")
+        try:
+            from nemus.voice.voiceid import VoiceIdGate
+
+            gate = VoiceIdGate(cfg)
+            if gate.active:
+                self._voiceid = gate
+                logger.info(
+                    "Локальный диалог: Voice ID включён "
+                    f"(порог {gate.threshold:.2f})."
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Локальный диалог: Voice ID не подключён: {exc}")
+        # Silero грузится 8 секунд: прогреваем в фоне, чтобы первый ответ
+        # не заставлял ждать
+        threading.Thread(
+            target=self._warm_tts, daemon=True, name="local-tts-warmup"
+        ).start()
         self._agent = Agent(
             config=cfg,
             llm=self.llm,
@@ -201,6 +214,25 @@ class LocalLiveSession:
                         logger.info("Голосовой компаньон: пауза — возвращаюсь к wake word")
                         break
                     continue
+                # слишком короткий шум (щелчок, кашель) в STT не отправляем:
+                # Whisper на таком придумывает целые фразы
+                try:
+                    from nemus.voice.voiceid import speech_bounds
+
+                    _, _, speech = speech_bounds(audio)
+                except Exception:  # noqa: BLE001
+                    speech = audio.size / self.sample_rate
+                if speech < 0.35:
+                    logger.debug(
+                        f"Локальный диалог: короткий звук ({speech:.2f} с) — пропускаю."
+                    )
+                    continue
+                gate = self._voiceid
+                if gate is not None and not gate.accept(audio):
+                    logger.info(
+                        "Локальный диалог: голос не владельца — пропускаю."
+                    )
+                    continue
                 self._emit_state(RealtimeState.THINKING)
                 text = self._stt.transcribe(audio) if self._stt else ""
                 if not text:
@@ -211,8 +243,11 @@ class LocalLiveSession:
                 self._respond(text)
                 self._last_activity = time.monotonic()
         except Exception as exc:  # noqa: BLE001
-            logger.exception("Сбой локального диалога")
-            self._emit_error(str(exc))
+            if self._running:
+                logger.exception("Сбой локального диалога")
+                self._emit_error(str(exc))
+            else:
+                logger.debug(f"Локальный диалог завершён: {exc}")
         finally:
             self._running = False
             try:
@@ -234,8 +269,18 @@ class LocalLiveSession:
         barge_blocks = 0
         seen_tts = False
         settle_until = 0.0
+        deadline = time.monotonic() + 30.0
         while self._running:
-            block = self._recorder.read_block()
+            if time.monotonic() > deadline:
+                break
+            try:
+                block = self._recorder.read_block()
+            except TimeoutError:
+                continue
+            except RuntimeError:
+                if not self._running:
+                    break
+                raise
             block = self._cleaner.clean(block)
             # внешняя озвучка (напоминание и т.п.): микрофон не слушаем
             if self._mic_muted:
@@ -307,6 +352,19 @@ class LocalLiveSession:
                 time.sleep(0.02)
 
     # --------------------------------------------------------------- helpers
+    def _warm_tts(self) -> None:
+        """Заранее загружает модель TTS в фоне."""
+        if self._tts is None:
+            return
+        try:
+            path = self._tts.synthesize("Готов.")
+            try:
+                path.unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"Локальный диалог: TTS не прогрет: {exc}")
+
     def _close_cleaner(self) -> None:
         close = getattr(self._cleaner, "close", None)
         if callable(close):

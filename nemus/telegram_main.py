@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
 import os
 import signal
 import sys
@@ -31,7 +32,7 @@ from nemus.config import Config, get_config, load_config
 from nemus.core.factory import Core, build_core
 from nemus.core.llm import warm_up
 from nemus.core.telegram_bot import TelegramBot
-from nemus.utils.avatar_state import ensure_process, stop_process, write_state
+from nemus.utils.avatar_state import ensure_process, lock_pid, stop_process, write_state
 from nemus.utils.instance_lock import (
     acquire_headless_lock,
     gui_running,
@@ -290,7 +291,14 @@ def main(argv: list[str] | None = None) -> int:
 
     # Аватар — отдельный процесс: поднимаем его сразу, даже если сам бот
     # уже запущен в другом экземпляре или открыт GUI.
-    early_avatar = _ensure_avatar(config, args)
+    # Но не в игровом режиме: иначе аватар появляется при каждом старте.
+    try:
+        from nemus.core import game_mode as _gm_start
+
+        _game_at_start = _gm_start.is_active()
+    except Exception:  # noqa: BLE001
+        _game_at_start = False
+    early_avatar = False if _game_at_start else _ensure_avatar(config, args)
     if early_avatar:
         logger.info("Аватар запущен отдельным окном (демон).")
 
@@ -324,10 +332,22 @@ def main(argv: list[str] | None = None) -> int:
         if avatar_on:
             write_state(avatar_last_state)
 
+    avatar_heartbeat = {"started": False}
+
     def _start_avatar() -> None:
         """Окно персонажа без GUI: если avatar.enabled в настройках."""
         nonlocal avatar_on
-        if not _ensure_avatar(config, args):
+        if not _avatar_allowed(config, args):
+            return
+        # В игровом режиме окно не запускаем, но помним, что оно нужно:
+        # при выключении режима аватар вернётся.
+        try:
+            from nemus.core import game_mode
+
+            in_game = game_mode.is_active()
+        except Exception:  # noqa: BLE001
+            in_game = False
+        if not in_game and not _ensure_avatar(config, args):
             return
         avatar_on = True
         write_state(avatar_last_state)
@@ -337,9 +357,11 @@ def main(argv: list[str] | None = None) -> int:
                 if avatar_on:
                     write_state(avatar_last_state)
 
-        threading.Thread(
-            target=_heartbeat, name="avatar-heartbeat", daemon=True
-        ).start()
+        if not avatar_heartbeat["started"]:
+            avatar_heartbeat["started"] = True
+            threading.Thread(
+                target=_heartbeat, name="avatar-heartbeat", daemon=True
+            ).start()
         if not early_avatar:
             logger.info("Аватар запущен отдельным окном (демон).")
     _install_signals(stop)
@@ -366,6 +388,57 @@ def main(argv: list[str] | None = None) -> int:
         # подняться, а первый запрос при необходимости дождётся импорта.
         threading.Thread(target=warm_up, name="llm-warmup", daemon=True).start()
         bot = TelegramBot(config, core)
+        # быстрый путь команд-сценариев работает и без GUI: действия
+        # подключаем к Telegram и голосу демона, планировщик запускаем
+        scenario_engine = getattr(core, "scenarios", None)
+        if scenario_engine is not None:
+            from nemus.core import security as _security
+            from nemus.core.permissions import Decision
+            from nemus.core.scenarios import ScenarioActions
+
+            def _scenario_notify(text: str) -> None:
+                if not bot.send_text(f"▶ {text}", owner=True):
+                    logger.info(f"Сценарий: уведомление не отправлено — {text}")
+
+            def _scenario_speak(text: str) -> None:
+                if voice is not None:
+                    try:
+                        voice._speak(text)
+                    except Exception:  # noqa: BLE001
+                        logger.debug("Сценарий: озвучка не удалась", exc_info=True)
+
+            def _scenario_tool(name: str, args: dict[str, Any]) -> str:
+                tool = core.registry.get(name)
+                if tool is None:
+                    raise ValueError(f"Инструмент '{name}' не найден.")
+                blocked = _security.LAYER.blocked_reason(name, args)
+                if blocked:
+                    raise PermissionError(
+                        f"запрещено политикой безопасности: {blocked}"
+                    )
+                decision = core.permissions.check(tool, args)
+                if decision == Decision.DENY:
+                    raise PermissionError(f"инструмент '{name}' запрещён политикой.")
+                if decision == Decision.ASK:
+                    # в headless нет окна подтверждения — не выполняем
+                    raise PermissionError(
+                        f"инструмент '{name}' требует подтверждения в GUI"
+                    )
+                result = core.registry.execute(name, args)
+                content = str(getattr(result, "content", "") or "")
+                if not getattr(result, "ok", True):
+                    raise RuntimeError(
+                        content or f"{name} завершился с ошибкой"
+                    )
+                return content
+
+            scenario_engine.actions = ScenarioActions(
+                notify=_scenario_notify,
+                speak=_scenario_speak,
+                run_tool=_scenario_tool,
+            )
+            if scenario_engine.enabled:
+                scenario_engine.start()
         if not _start_bot_with_retry(bot, stop):
             if stop.is_set():
                 return 0
@@ -394,24 +467,355 @@ def main(argv: list[str] | None = None) -> int:
             logger.warning(f"Не удалось записать heartbeat {health}: {exc}")
 
         _start_avatar()
-        if config.voice.wake_word.enabled and config.voice.enabled and not args.no_voice:
+
+        def _start_voice() -> None:
+            """Поднимает фоновое прослушивание слова активации."""
+            nonlocal voice
+            if voice is not None:
+                return
+            if not (
+                config.voice.wake_word.enabled and config.voice.enabled
+                and not args.no_voice
+            ):
+                return
             # Демон тоже слушает «Немуся» и другие слова активации: команда
             # уходит агенту, ответ озвучивается. Без микрофона просто
             # пишется предупреждение в лог, бот работает дальше.
             try:
                 from nemus.voice.daemon import DaemonVoice
 
-                voice = DaemonVoice(
+                # ответы голосового демона озвучиваются, но не дублируются
+                # в Telegram: чат не должен превращаться в ленту событий
+                candidate = DaemonVoice(
                     config,
                     core,
-                    on_reply=lambda text: bot.send_text(f"🎙 {text}", owner=True),
                     on_state=_avatar_send,
                 )
-                if not voice.start():
-                    voice = None
+                if candidate.start():
+                    voice = candidate
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"Голосовой режим демона не запущен: {exc}")
                 voice = None
+
+        _start_voice()
+
+        # --- игровой режим: тишина, ничего лишнего в фоне, буст игры
+        from nemus.core import game_mode, hotkeys, translator
+
+        game_cfg = config.game_mode
+        game_stop = threading.Event()
+        suspended = {"voice": False, "avatar": False, "services": False}
+        # первый вызов watcher — это просто начальное состояние при старте,
+        # о нём не сообщаем
+        game_notify = {"ready": False}
+
+        def _notify_owner(text: str) -> None:
+            """Системное уведомление Windows (без Telegram — не засоряем чат)."""
+            def _show() -> None:
+                try:
+                    from nemus.utils.system_notify import notify
+
+                    notify("Немуся", text)
+                except Exception:  # noqa: BLE001
+                    logger.debug("Системное уведомление не показано")
+
+            threading.Thread(
+                target=_show, daemon=True, name="game-mode-notify"
+            ).start()
+
+        def _on_game_mode(enabled: bool) -> None:
+            """Применяет игровой режим при его включении/выключении."""
+            nonlocal voice, avatar_on
+            if enabled:
+                suspended["voice"] = voice is not None
+                suspended["avatar"] = bool(game_cfg.stop_avatar and avatar_on)
+                suspended["services"] = bool(bot.healthy)
+                if voice is not None:
+                    try:
+                        voice.stop()
+                    except Exception:  # noqa: BLE001
+                        logger.exception("Игровой режим: голос не остановлен")
+                    voice = None
+                if suspended["avatar"]:
+                    if avatar_on or lock_pid() is not None:
+                        try:
+                            stop_process()
+                        except Exception:  # noqa: BLE001
+                            logger.exception("Игровой режим: аватар не остановлен")
+                    avatar_on = False
+                if suspended["services"]:
+                    try:
+                        bot._stop_services()
+                    except Exception:  # noqa: BLE001
+                        logger.exception("Игровой режим: службы не остановлены")
+            else:
+                if suspended["avatar"]:
+                    _start_avatar()
+                if suspended["voice"]:
+                    _start_voice()
+                if suspended["services"]:
+                    try:
+                        bot._start_services()
+                    except Exception:  # noqa: BLE001
+                        logger.exception("Игровой режим: службы не запущены")
+                suspended.update(voice=False, avatar=False, services=False)
+            if game_cfg.boost:
+                try:
+                    game_mode.apply_boost(enabled)
+                except Exception:  # noqa: BLE001
+                    logger.exception("Игровой режим: буст не сработал")
+            # Системное уведомление при любом переключении режима.
+            if game_notify["ready"]:
+                _notify_owner(
+                    "Игровой режим "
+                    + ("включён." if enabled else "выключен.")
+                )
+            else:
+                game_notify["ready"] = True
+
+        game_mode.run_watcher(_on_game_mode, game_stop)
+        if game_cfg.boost:
+            game_mode.run_boost_keeper(game_stop)
+
+        def _hotkey_toggle_game() -> None:
+            data = game_mode.toggle("hotkey")
+            active = bool(data.get("enabled"))
+            logger.info(
+                "Горячая клавиша: игровой режим "
+                + ("включён." if active else "выключен.")
+            )
+
+        tcfg = getattr(config, "translate", None)
+        hotkey_translate = (
+            getattr(tcfg, "hotkey", "") or game_cfg.translate_hotkey
+            if tcfg is not None
+            else game_cfg.translate_hotkey
+        )
+        target_lang = game_cfg.translate_to
+        if target_lang == "auto" and tcfg is not None:
+            target_lang = getattr(tcfg, "target_lang", "auto") or "auto"
+
+        def _hotkey_translate() -> None:
+            ok = translator.translate_selection_or_window(target_lang)
+            if not ok:
+                ok = translator.open_translator_popup("", target_lang)
+            logger.info(
+                "Горячая клавиша: переводчик "
+                + ("запущен." if ok else "не запустился.")
+            )
+
+        def _hotkey_palette() -> None:
+            """Круговая палитра отдельным окном поверх всего экрана."""
+            try:
+                from nemus.config import PROJECT_ROOT
+                from nemus.gui.radial_palette import RESULT_FILE, spawn_remote
+
+                result = Path(PROJECT_ROOT) / RESULT_FILE
+                try:
+                    macros_dir = Path(config.tools.workspace) / "macros"
+                except Exception:  # noqa: BLE001
+                    macros_dir = Path(PROJECT_ROOT) / "data" / "workspace" / "macros"
+                if not spawn_remote(result, macros_dir):
+                    logger.warning("Горячая клавиша: палитра не запустилась.")
+            except Exception:  # noqa: BLE001
+                logger.exception("Горячая клавиша: ошибка палитры")
+
+        shortcut_handlers: dict[str, Any] = {}
+
+        bindings = {
+            "game_mode": game_cfg.toggle_hotkey,
+            "translate": hotkey_translate,
+        }
+        handlers = {
+            "game_mode": _hotkey_toggle_game,
+            "translate": _hotkey_translate,
+        }
+        hcfg = getattr(config, "hotkeys", None)
+        if hcfg is not None and getattr(hcfg, "enabled", True):
+            from nemus.core import shortcut_actions as sc
+
+            def _notify(title: str, message: str) -> None:
+                """Системное уведомление Windows, без сообщений в Telegram."""
+                logger.info(f"Горячая клавиша «{title}»: {message}")
+
+                def _show() -> None:
+                    try:
+                        from nemus.utils.system_notify import notify
+
+                        notify(title, message)
+                    except Exception:  # noqa: BLE001
+                        logger.debug("Горячая клавиша: уведомление не показано")
+
+                threading.Thread(
+                    target=_show, daemon=True, name="hotkey-notify"
+                ).start()
+
+            def _ask(prompt: str) -> None:
+                def _work() -> None:
+                    try:
+                        sc.reset_stop()
+                        stop_event = sc._stop_event
+                        final = ""
+                        deltas: list[str] = []
+                        for event in core.agent.run(
+                            prompt, stop=stop_event, observe=False
+                        ):
+                            if event.kind == "assistant_delta":
+                                deltas.append(event.text)
+                            elif event.kind in ("assistant_text", "final") and (
+                                event.text
+                            ):
+                                final = event.text
+                        answer = (final or "".join(deltas)).strip()
+                        if not answer:
+                            _notify("Экран", "Агент не дал ответ.")
+                            return
+                        _notify("Экран", answer)
+                        if voice is not None:
+                            try:
+                                voice._speak(answer)
+                            except Exception:  # noqa: BLE001
+                                pass
+                    except Exception as exc:  # noqa: BLE001
+                        _notify("Экран", f"Ошибка: {exc}")
+
+                threading.Thread(
+                    target=_work, name="hotkey-look", daemon=True
+                ).start()
+
+            def _speak(text: str) -> None:
+                if voice is None:
+                    _notify("Озвучка", "Голосовой режим недоступен.")
+                    return
+                voice._speak(text)
+
+            def _ptt() -> None:
+                if voice is None or not voice.listen_now():
+                    _notify("Микрофон", "Голосовой ввод недоступен.")
+
+            def _stop_agent() -> None:
+                try:
+                    ev = getattr(bot, "_stop_event", None)
+                    if ev is not None:
+                        ev.set()
+                    sessions = getattr(bot, "_sessions", {}) or {}
+                    for session in sessions.values():
+                        sev = getattr(session, "stop_event", None)
+                        if sev is not None:
+                            sev.set()
+                except Exception:  # noqa: BLE001
+                    pass
+                if voice is not None:
+                    mgr = getattr(voice, "_manager", None)
+                    tts = getattr(mgr, "tts", None)
+                    if tts is not None:
+                        try:
+                            tts.stop()
+                        except Exception:  # noqa: BLE001
+                            pass
+
+            actions = sc.ShortcutActions(
+                core,
+                notify=_notify,
+                ask=_ask,
+                speak=_speak,
+                ptt=_ptt,
+                palette=_hotkey_palette,
+                stop_agent=_stop_agent,
+            )
+            shortcut_handlers = actions.handlers()
+            for name, handler in shortcut_handlers.items():
+                combo = str(getattr(hcfg, name, "") or "").strip()
+                if combo:
+                    bindings[name] = combo
+                    handlers[name] = handler
+            afk_cfg = getattr(config, "anti_afk", None)
+            if afk_cfg is not None and getattr(afk_cfg, "enabled", True):
+                combo = str(getattr(afk_cfg, "hotkey", "") or "").strip()
+                if combo and "anti_afk" in shortcut_handlers:
+                    bindings["anti_afk"] = combo
+                    handlers["anti_afk"] = shortcut_handlers["anti_afk"]
+        hotkeys.start_hotkeys(bindings, handlers)
+
+        def _run_palette_action(action_id: str, arg: str = "") -> None:
+            """Выполняет действие, выбранное в круговой палитре."""
+            if action_id == "game_mode":
+                threading.Thread(
+                    target=_hotkey_toggle_game, daemon=True, name="palette-game"
+                ).start()
+                return
+            if action_id == "translate":
+                threading.Thread(
+                    target=_hotkey_translate, daemon=True, name="palette-translate"
+                ).start()
+                return
+            if action_id == "macro" and arg:
+                registry = getattr(core, "registry", None)
+                if registry is not None and "run_macro" in registry:
+                    from nemus.core import shortcut_actions as sc
+
+                    def _macro() -> None:
+                        try:
+                            sc.reset_stop()
+                            registry.execute(
+                                "run_macro", {"action": "run", "name": arg}
+                            )
+                        except Exception:  # noqa: BLE001
+                            logger.exception("Палитра: макрос не запущен")
+
+                    threading.Thread(
+                        target=_macro, daemon=True, name="palette-macro"
+                    ).start()
+                return
+            fn = shortcut_handlers.get(action_id)
+            if fn is not None:
+                threading.Thread(
+                    target=fn, daemon=True, name=f"palette-{action_id}"
+                ).start()
+
+        def _palette_watch() -> None:
+            from nemus.config import PROJECT_ROOT
+            from nemus.gui.radial_palette import RESULT_FILE
+
+            path = Path(PROJECT_ROOT) / RESULT_FILE
+            # старое действие из прошлого запуска не выполняем повторно
+            try:
+                old = json.loads(path.read_text(encoding="utf-8"))
+                last_seq = int(old.get("seq") or 0)
+            except Exception:  # noqa: BLE001
+                last_seq = 0
+            while not game_stop.is_set():
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                except Exception:  # noqa: BLE001
+                    data = None
+                if isinstance(data, dict):
+                    try:
+                        seq = int(data.get("seq") or 0)
+                    except (TypeError, ValueError):
+                        seq = 0
+                    if seq and seq != last_seq:
+                        last_seq = seq
+                        action_id = str(data.get("action") or "")
+                        arg = str(data.get("arg") or "")
+                        if action_id:
+                            logger.info(
+                                f"Палитра: выбрано действие «{action_id}»"
+                            )
+                            _run_palette_action(action_id, arg)
+                game_stop.wait(0.2)
+
+        threading.Thread(
+            target=_palette_watch, name="palette-watch", daemon=True
+        ).start()
+
+        if getattr(game_cfg, "live_translate", True):
+            try:
+                from nemus.core import live_translate
+
+                live_translate.run_watcher(game_stop, target_lang)
+            except Exception:  # noqa: BLE001
+                logger.exception("Живой перевод не запущен")
 
         logger.info("Telegram-бот работает. Ctrl+C — остановка.")
         down_since = 0.0
@@ -519,6 +923,10 @@ def main(argv: list[str] | None = None) -> int:
         logger.exception("Headless-бот упал")
         return 1
     finally:
+        try:
+            game_stop.set()
+        except NameError:
+            pass
         if avatar_on:
             try:
                 stop_process()
@@ -535,6 +943,11 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:  # noqa: BLE001
                 logger.exception("Не удалось остановить голос демона")
         if core is not None:
+            if getattr(core, "scenarios", None) is not None:
+                try:
+                    core.scenarios.stop()
+                except Exception:  # noqa: BLE001
+                    logger.exception("Не удалось остановить сценарии")
             if core.modules is not None:
                 try:
                     core.modules.close()

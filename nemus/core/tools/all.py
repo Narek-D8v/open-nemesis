@@ -8,6 +8,7 @@ from nemus.core.tools.basic import basic_tools
 from nemus.core.tools.browser import browser_tools
 from nemus.core.tools.downloads import download_tools
 from nemus.core.tools.files import file_tools
+from nemus.core.tools.game import game_tools
 from nemus.core.tools.godot import godot_tools
 from nemus.core.tools.keyboard import keyboard_tools
 from nemus.core.tools.macros import macro_tools
@@ -49,4 +50,5 @@ def all_builtin_tools() -> list[Tool]:
     tools.extend(video_tools())
     tools.extend(website_tools())
     tools.extend(godot_tools())
+    tools.extend(game_tools())
     return tools

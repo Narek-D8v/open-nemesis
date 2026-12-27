@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Any
 
@@ -43,7 +44,24 @@ _MASK = "***"
 _CLOUD_KEY = re.compile(
     r"(?:nvapi-[A-Za-z0-9_\-]{10,}|sk-or-v1-[A-Za-z0-9_\-]{10,}|"
     r"sk-ant-[A-Za-z0-9_\-]{10,}|gsk_[A-Za-z0-9]{10,}|hf_[A-Za-z0-9]{10,}|"
-    r"xai-[A-Za-z0-9]{10,}|r8_[A-Za-z0-9]{10,}|pplx-[A-Za-z0-9]{10,})"
+    r"xai-[A-Za-z0-9]{10,}|r8_[A-Za-z0-9]{10,}|pplx-[A-Za-z0-9]{10,}|"
+    r"rm-[A-Za-z0-9_\-]{16,}|rk_[A-Za-z0-9_\-]{10,}|pk_[A-Za-z0-9_\-]{10,}|"
+    r"xox[abprs]-[A-Za-z0-9\-]{10,}|gh[opush]_[A-Za-z0-9_]{20,}|"
+    r"github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})"
+)
+#: приватный ключ (PEM): строки от BEGIN до END
+_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)",
+    re.S,
+)
+#: JWT-токен: три base64-сегмента через точку
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")
+#: переменные окружения с секретами: их точные значения тоже скрываем
+_SECRET_ENV_WORDS = ("KEY", "TOKEN", "PASSWORD", "SECRET", "CREDENTIAL")
+#: текстовое значение похоже на пароль/PIN/CVV рядом со словом-подсказкой
+_SECRET_LABELS = (
+    r"пароль|password|passwd|pwd|passcode|секрет\w*|secret|"
+    r"токен|token|api[ _-]?key|ключ|pin|пин|cvv|cvc"
 )
 #: номер банковской карты: 13-19 цифр, можно с пробелами/дефисами
 _CARD_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
@@ -55,7 +73,7 @@ _OTP_RE = re.compile(
 )
 #: пароль/токен после слова-подсказки и разделителя
 _PASSWORD_RE = re.compile(
-    r"(?i)\b(пароль|password|passwd|pwd|секрет\w*|secret|токен|token)"
+    r"(?i)\b" + _SECRET_LABELS +
     r"(\s*[:=—-]\s*|\s+)([^\s,;\"'<>]{4,})"
 )
 
@@ -71,6 +89,20 @@ def _luhn_ok(digits: str) -> bool:
                 d -= 9
         total += d
     return total % 10 == 0
+
+
+def _env_secret_values() -> list[str]:
+    """Точные значения секретных переменных окружения (длинные — первыми)."""
+    try:
+        values = {
+            value.strip()
+            for name, value in os.environ.items()
+            if any(word in name.upper() for word in _SECRET_ENV_WORDS)
+            and len(value.strip()) >= 8
+        }
+        return sorted(values, key=len, reverse=True)
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def _mask_otp(match: re.Match[str]) -> str:
@@ -110,12 +142,27 @@ def redact_outgoing(text: str) -> str:
     """
     if not text:
         return text
+    for value in _env_secret_values():
+        text = text.replace(value, _MASK)
     text = redact_secrets(text)
+    text = _PRIVATE_KEY_RE.sub(_MASK, text)
+    text = _JWT_RE.sub(_MASK, text)
     text = _CLOUD_KEY.sub(_MASK, text)
     text = _CARD_RE.sub(_mask_card, text)
     text = _PASSWORD_RE.sub(_mask_password, text)
     text = _OTP_RE.sub(_mask_otp, text)
     return text
+
+
+def looks_like_card_number(text: str) -> bool:
+    """True, если строка похожа на номер банковской карты (Луна)."""
+    raw = (text or "").strip()
+    if not raw or len(raw) > 32:
+        return False
+    if re.sub(r"[\d\s\-]", "", raw):
+        return False
+    digits = re.sub(r"\D", "", raw)
+    return 13 <= len(digits) <= 19 and _luhn_ok(digits)
 
 
 def redact_payload(value: Any) -> Any:
@@ -131,4 +178,9 @@ def redact_payload(value: Any) -> Any:
     return value
 
 
-__all__ = ["redact_secrets", "redact_outgoing", "redact_payload"]
+__all__ = [
+    "redact_secrets",
+    "redact_outgoing",
+    "redact_payload",
+    "looks_like_card_number",
+]

@@ -39,6 +39,27 @@ def _load_pyautogui() -> Any:
     return pyautogui
 
 
+def _stop_requested() -> bool:
+    try:
+        from nemus.core import shortcut_actions
+
+        return shortcut_actions.stop_requested()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _sleep(seconds: float) -> None:
+    """Спит короткими шагами: стоп-кран прерывает макрос сразу."""
+    deadline = time.monotonic() + max(0.0, float(seconds or 0.0))
+    while True:
+        if _stop_requested():
+            raise RuntimeError("остановлено пользователем")
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return
+        time.sleep(min(0.05, left))
+
+
 class RunMacroTool(Tool):
     name = "run_macro"
     description = (
@@ -176,6 +197,8 @@ class RunMacroTool(Tool):
             )
 
         title = f"«{name}»" if name.strip() else "без имени"
+        if name.strip():
+            self._remember(name)
         active_before = screen._active_window_title()
         if window.strip():
             focused = self._focus(window)
@@ -190,6 +213,8 @@ class RunMacroTool(Tool):
             for loop in range(repeat):
                 for index, step in enumerate(steps, 1):
                     step_no = index
+                    if _stop_requested():
+                        raise RuntimeError("остановлено пользователем")
                     if time.monotonic() - started > MAX_DURATION:
                         return ToolResult.failure(
                             f"Макрос {title} остановлен: превышен предел "
@@ -197,7 +222,7 @@ class RunMacroTool(Tool):
                         )
                     self._apply(pg, step, pressed)
                 if interval and loop + 1 < repeat:
-                    time.sleep(interval)
+                    _sleep(interval)
         except Exception as exc:  # noqa: BLE001
             return ToolResult.failure(
                 f"Макрос {title} сорвался на шаге {step_no} "
@@ -227,14 +252,14 @@ class RunMacroTool(Tool):
     def _apply(self, pg: Any, step: dict[str, Any], pressed: list[str]) -> None:
         do = step["do"]
         if do == "sleep":
-            time.sleep(step["seconds"])
+            _sleep(step["seconds"])
             return
         if do == "key":
             keys = step["keys"]
             for key in keys:
                 pg.keyDown(key)
                 pressed.append(key)
-            time.sleep(step["hold"])
+            _sleep(step["hold"])
             for key in reversed(keys):
                 pg.keyUp(key)
                 if key in pressed:
@@ -421,6 +446,17 @@ class RunMacroTool(Tool):
     def _path(self, name: str) -> Path:
         return self._macro_dir() / f"{name.strip()}.json"
 
+    def _remember(self, name: str) -> None:
+        """Запоминает последний запущенный/сохранённый макрос для хоткея повтора."""
+        name = (name or "").strip()
+        if not name:
+            return
+        try:
+            base = self._macro_dir().parent
+            (base / "last_macro.txt").write_text(name, encoding="utf-8")
+        except OSError:
+            pass
+
     def _save(
         self,
         name: str,
@@ -459,6 +495,7 @@ class RunMacroTool(Tool):
             )
         except OSError as exc:
             return ToolResult.failure(f"Не удалось сохранить макрос: {exc}")
+        self._remember(name)
         return ToolResult.success(
             f"Макрос «{name}» сохранён: {len(normalized)} шагов, повтор {repeat}. "
             f"Запуск: action='run', name='{name}'.",

@@ -47,6 +47,22 @@ def pid_alive(pid: int) -> bool:
     """Проверяет, существует ли процесс (Windows и POSIX)."""
     if not pid or pid <= 0:
         return False
+    if os.name == "nt":
+        # os.kill(pid, 0) на Windows не годится: он даёт WinError 87
+        # для чужого процесса, и замки «вечно протухают».
+        import ctypes
+
+        SYNCHRONIZE = 0x00100000
+        WAIT_TIMEOUT = 0x00000102
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+        if not handle:
+            # Нет доступа — процесс существует, но с другим уровнем прав.
+            return kernel32.GetLastError() == 5
+        try:
+            return kernel32.WaitForSingleObject(handle, 0) == WAIT_TIMEOUT
+        finally:
+            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

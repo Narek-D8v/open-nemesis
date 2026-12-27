@@ -18,6 +18,7 @@ import asyncio
 import base64
 import concurrent.futures
 import io
+import re
 import sys
 import threading
 import time
@@ -39,6 +40,142 @@ _last_screen_size: tuple[int, int] = (0, 0)
 _last_scale: float = 1.0
 #: пронумерованные элементы последнего снимка (координаты — пиксели экрана).
 _last_elements: list[dict[str, Any]] = []
+
+#: Pilot: если пользователь сам двинул мышь больше чем на столько пикселей
+#: после последнего действия Немуси — управление экраном останавливается.
+MOVED_PX = 40
+_expected_cursor: tuple[int, int] | None = None
+
+#: опасные подписи кнопок: перед кликом спрашиваем подтверждение
+_RISKY_RE = re.compile(
+    r"(?i)(?:\b(?:delete|remove|format|uninstall|install|send|post|submit|buy|"
+    r"pay|order|transfer|reset|logout|log\s*out|shutdown|restart|allow|accept|"
+    r"agree|close|erase|clear|confirm)\b|"
+    r"(?:удал|ст[её]р|очист|формат|деинстал|установ|отправ|опублик|куп|оплат|"
+    r"заказ|перевед|сброс|выход|выйти|выключ|перезапус|закры|разреш|"
+    r"прин[ия]|прими|соглас|подтверд|войти))"
+)
+#: клавиши и сочетания, которые могут закрыть или удалить что-то
+_RISKY_KEYS = frozenset(
+    {
+        "alt+f4",
+        "ctrl+w",
+        "ctrl+shift+w",
+        "ctrl+q",
+        "shift+delete",
+        "delete",
+        "ctrl+shift+delete",
+        "ctrl+alt+delete",
+        "win+l",
+    }
+)
+_SUBMIT_KEYS = frozenset({"enter", "ctrl+enter", "return"})
+_KEY_ALIASES = {
+    "control": "ctrl",
+    "ctl": "ctrl",
+    "del": "delete",
+    "escape": "esc",
+    "return": "enter",
+    "windows": "win",
+    "winleft": "win",
+    "winright": "win",
+}
+_SEARCH_FIELD_RE = re.compile(
+    r"(?i)(search|поиск|найти|адрес|address|url|ссылка|введите запрос)"
+)
+
+
+def _normalize_combo(keys: Any) -> str:
+    """Приводит сочетание клавиш к каноническому виду для проверки риска."""
+    if isinstance(keys, str):
+        parts = re.split(r"[\s+]+", keys.strip().lower())
+    else:
+        parts = [str(k).strip().lower() for k in (keys or [])]
+    parts = [_KEY_ALIASES.get(p, p) for p in parts if p]
+    mods_order = ["ctrl", "shift", "alt", "win"]
+    mods = sorted((p for p in parts if p in mods_order), key=mods_order.index)
+    rest = [p for p in parts if p not in mods_order]
+    return "+".join(mods + rest)
+
+
+def _enter_would_send() -> str:
+    """Причина, по которой Enter может отправить/опубликовать текст, или ""."""
+    try:
+        from nemus.core import uia as _uia
+
+        info = _uia.focused_info()
+    except Exception:  # noqa: BLE001
+        return ""
+    if not info or info.get("kind") not in ("edit", "document"):
+        return ""
+    name = str(info.get("name") or "").strip()
+    if _SEARCH_FIELD_RE.search(name):
+        return ""
+    if info.get("kind") == "document":
+        return ""
+    return f"текстовое поле «{name[:40]}»" if name else "текстовое поле"
+
+
+def risky_reason(action: str, kwargs: dict[str, Any]) -> str:
+    """Причина спросить подтверждение перед действием или пустая строка."""
+    action = (action or "").strip().lower()
+    if action in ("click_uia", "click_text"):
+        target = str(kwargs.get("text") or "").strip()
+        if target and _RISKY_RE.search(target):
+            return f"клик по «{target[:60]}» может удалить, отправить, купить или изменить данные"
+    if action == "click_element":
+        try:
+            element_id = int(kwargs.get("id"))
+        except (TypeError, ValueError):
+            element_id = -1
+        for element in _get_elements():
+            if element.get("id") == element_id:
+                name = (element.get("text") or element.get("label") or "").strip()
+                if name and _RISKY_RE.search(name):
+                    return f"клик по «{name[:60]}» может удалить, отправить, купить или изменить данные"
+                break
+    if action in ("key", "hold"):
+        raw = kwargs.get("keys")
+        if raw is None and kwargs.get("key") is not None:
+            raw = kwargs.get("key")
+        combo = _normalize_combo(raw)
+        if not combo:
+            return ""
+        if combo in _RISKY_KEYS or _normalize_combo(kwargs.get("keys")) in _RISKY_KEYS:
+            return f"нажатие {combo} может закрыть окно или удалить данные"
+        if action == "key" and combo in _SUBMIT_KEYS:
+            why = _enter_would_send()
+            if why:
+                return f"Enter в {why} может отправить или опубликовать набранный текст"
+    return ""
+
+
+def _cursor_pos() -> tuple[int, int] | None:
+    try:
+        import pyautogui
+
+        pos = pyautogui.position()
+        return int(pos[0]), int(pos[1])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _mark_cursor() -> None:
+    global _expected_cursor
+    _expected_cursor = _cursor_pos()
+
+
+def _user_moved_mouse() -> bool:
+    """True, если пользователь сам сдвинул мышь после последнего действия."""
+    if _expected_cursor is None:
+        return False
+    cur = _cursor_pos()
+    if cur is None:
+        return False
+    dx = cur[0] - _expected_cursor[0]
+    dy = cur[1] - _expected_cursor[1]
+    return (dx * dx + dy * dy) ** 0.5 > MOVED_PX
+
 
 #: защищает согласованность состояния последнего снимка между потоками
 #: (текстовый чат и realtime-сессия выполняются в разных потоках).
@@ -745,6 +882,19 @@ class ControlScreenTool(Tool):
     settings: ScreenSettings | None = None
 
     def execute(self, action: str = "", **kwargs: Any) -> ToolResult:
+        """Pilot-обёртка: стоп при движении мыши пользователем + метка курсора."""
+        if _user_moved_mouse():
+            _mark_cursor()
+            return ToolResult.failure(
+                "Пользователь пошевелил мышь — управление экраном остановлено. "
+                "Спроси пользователя через ask_user, продолжать ли."
+            )
+        try:
+            return self._execute_inner(action, **kwargs)
+        finally:
+            _mark_cursor()
+
+    def _execute_inner(self, action: str = "", **kwargs: Any) -> ToolResult:
         action = (action or "").strip().lower()
         if not action:
             return ToolResult.failure("Не указано действие (action).")
@@ -907,9 +1057,26 @@ class ControlScreenTool(Tool):
         return ToolResult.success(f"Прокрутка на {amount}.")
 
     def _type(self, pg: Any, kw: dict[str, Any]) -> ToolResult:
+        from nemus.utils.redact import looks_like_card_number
+
         text = str(kw.get("text") or "")
         if not text:
             return ToolResult.failure("Для type нужен text.")
+        try:
+            from nemus.core import uia as _uia
+
+            if _uia.focused_is_secret_field():
+                return ToolResult.failure(
+                    "Фокус в поле пароля, PIN, CVV или номера карты — не ввожу "
+                    "туда текст. Попроси пользователя ввести это самому."
+                )
+        except Exception:  # noqa: BLE001
+            pass
+        if looks_like_card_number(text):
+            return ToolResult.failure(
+                "Текст похож на номер банковской карты — не ввожу его. "
+                "Попроси пользователя ввести номер самому."
+            )
         # Длину сообщаем целиком: обрезанный фрагмент модель принимает за
         # неполный ввод и повторяет печать (дубли текста в окне).
         if text.isascii():
@@ -955,6 +1122,14 @@ class ControlScreenTool(Tool):
             while time.monotonic() < deadline:
                 time.sleep(0.1)
                 try:
+                    from nemus.core import shortcut_actions
+
+                    if shortcut_actions.stop_requested():
+                        aborted = "стоп-кран"
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
                     from nemus.core import uia as _uia
 
                     if _uia.emergency_escape_pressed():
@@ -963,6 +1138,10 @@ class ControlScreenTool(Tool):
                         break
                 except Exception:  # noqa: BLE001
                     pass
+                # пользователь сам сдвинул мышь — стоп
+                if _user_moved_mouse():
+                    aborted = "пользователь пошевелил мышь"
+                    break
                 # резкий рывок курсора (пользователь перехватил мышь) — стоп
                 try:
                     pos = pg.position()

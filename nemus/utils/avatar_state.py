@@ -11,6 +11,7 @@ Telegram-демон) пишут текущее состояние в ``data/avat
 
 from __future__ import annotations
 
+import array
 import ctypes
 import json
 import os
@@ -27,6 +28,17 @@ from nemus.config import PROJECT_ROOT
 #: файл состояния и замок одного экземпляра
 STATE_FILE = "data/avatar_state.json"
 LOCK_FILE = "data/avatar.lock"
+#: замок самого 3D-окна — не даёт остаться двум окнам после перезапуска
+LOCK3D_FILE = "data/avatar3d.lock"
+#: громкость озвучки (0..1, пишется ~20 раз в секунду) и текст, который сейчас озвучивают
+LEVEL_FILE = "data/avatar_level.json"
+SAY_FILE = "data/avatar_say.json"
+#: команда «закрыться» отдельным файлом, чтобы heartbeat не мог её перезаписать
+QUIT_FILE = "data/avatar_quit.json"
+#: отметка «пользователь закрыл окно сам» — чтобы не перезапускать его сразу
+CLOSED_FILE = "data/avatar_closed.json"
+#: громкость старше этого (сек) считается тишиной
+LEVEL_MAX_AGE = 0.4
 
 #: сколько секунд состояние считается свежим (heartbeat идёт чаще)
 STATE_MAX_AGE = 8.0
@@ -56,13 +68,20 @@ def lock_path() -> Path:
     return Path(PROJECT_ROOT) / LOCK_FILE
 
 
+def lock3d_path() -> Path:
+    return Path(PROJECT_ROOT) / LOCK3D_FILE
+
+
 def write_state(value: Any, ts: float | None = None) -> bool:
     """Пишет состояние атомарно (с повторами и запасным путём для Windows)."""
     data = {
         "state": normalize_state(value),
         "ts": time.time() if ts is None else float(ts),
     }
-    p = state_path()
+    return _atomic_write(state_path(), data)
+
+
+def _atomic_write(p: Path, data: dict[str, Any]) -> bool:
     payload = json.dumps(data, ensure_ascii=False)
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -89,6 +108,121 @@ def write_state(value: Any, ts: float | None = None) -> bool:
         except OSError:
             pass
         return False
+
+
+def request_quit() -> bool:
+    """Просит окно/демон аватара закрыться (живёт QUIT_MAX_AGE секунд)."""
+    return _atomic_write(Path(PROJECT_ROOT) / QUIT_FILE, {"ts": time.time()})
+
+
+def quit_requested() -> bool:
+    """Есть ли свежая команда закрыться."""
+    p = Path(PROJECT_ROOT) / QUIT_FILE
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        ts = float(data.get("ts") or 0.0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    if ts > 0 and time.time() - ts <= QUIT_MAX_AGE:
+        return True
+    try:
+        p.unlink()
+    except OSError:
+        pass
+    return False
+
+
+def clear_quit() -> None:
+    try:
+        (Path(PROJECT_ROOT) / QUIT_FILE).unlink()
+    except OSError:
+        pass
+
+
+def mark_closed() -> bool:
+    """Отметить, что пользователь сам закрыл окно аватара."""
+    return _atomic_write(Path(PROJECT_ROOT) / CLOSED_FILE, {"ts": time.time()})
+
+
+def take_closed_marker(max_age: float = 15.0) -> bool:
+    """True и съесть отметку, если окно закрыли недавно."""
+    p = Path(PROJECT_ROOT) / CLOSED_FILE
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        ts = float(data.get("ts") or 0.0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    try:
+        p.unlink()
+    except OSError:
+        pass
+    return ts > 0 and time.time() - ts <= max_age
+
+
+def clear_closed_marker() -> None:
+    try:
+        (Path(PROJECT_ROOT) / CLOSED_FILE).unlink()
+    except OSError:
+        pass
+
+
+def write_level(level: float) -> bool:
+    """Громкость озвучки 0..1: по ней двигается рот персонажа (если TTS её отдаёт)."""
+    value = max(0.0, min(1.0, float(level)))
+    return _atomic_write(Path(PROJECT_ROOT) / LEVEL_FILE, {"v": round(value, 3), "ts": time.time()})
+
+
+def read_level(max_age: float = LEVEL_MAX_AGE) -> float:
+    """Свежая громкость озвучки; устаревшая — 0 (тишина)."""
+    try:
+        data = json.loads((Path(PROJECT_ROOT) / LEVEL_FILE).read_text(encoding="utf-8"))
+        if isinstance(data, dict) and time.time() - float(data.get("ts") or 0.0) <= max_age:
+            return max(0.0, min(1.0, float(data.get("v") or 0.0)))
+    except (OSError, ValueError, TypeError):
+        pass
+    return 0.0
+
+
+def write_say(text: str) -> bool:
+    """Текст, который сейчас озвучат: рот двигается по буквам, пока нет реальной громкости."""
+    return _atomic_write(
+        Path(PROJECT_ROOT) / SAY_FILE,
+        {"id": time.time_ns(), "text": str(text or "")[:4000], "ts": time.time()},
+    )
+
+
+def read_say() -> tuple[int, str]:
+    """(id, текст) последней озвучиваемой фразы; id растёт с каждой новой."""
+    try:
+        data = json.loads((Path(PROJECT_ROOT) / SAY_FILE).read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return int(data.get("id") or 0), str(data.get("text") or "")
+    except (OSError, ValueError, TypeError):
+        pass
+    return 0, ""
+
+
+def rms_level(pcm: bytes, sample_width: int = 2, gain: float = 4.0) -> float:
+    """Громкость блока PCM (int16 или float32) в 0..1 — удобно вызывать из цикла воспроизведения TTS."""
+    if not pcm:
+        return 0.0
+    try:
+        if sample_width == 4:
+            samples = array.array("f")
+            full = 1.0
+        else:
+            samples = array.array("h")
+            full = 32768.0
+        usable = len(pcm) - (len(pcm) % samples.itemsize)
+        samples.frombytes(pcm[:usable])
+    except (ValueError, TypeError):
+        return 0.0
+    if not samples:
+        return 0.0
+    step = max(1, len(samples) // 512)
+    picked = samples[::step]
+    mean_sq = sum(float(v) * float(v) for v in picked) / len(picked)
+    return max(0.0, min(1.0, (mean_sq ** 0.5) / full * gain))
 
 
 def read_raw_state() -> tuple[str, float]:
@@ -162,7 +296,15 @@ def kill_pid(pid: int) -> None:
 
 def lock_pid() -> int | None:
     """PID живого процесса аватара или None (замок протух — убираем)."""
-    p = lock_path()
+    return _lock_pid(lock_path())
+
+
+def lock3d_pid() -> int | None:
+    """PID живого 3D-окна или None (замок протух — убираем)."""
+    return _lock_pid(lock3d_path())
+
+
+def _lock_pid(p: Path) -> int | None:
     try:
         raw = p.read_text(encoding="utf-8").strip()
     except OSError:
@@ -185,14 +327,12 @@ def lock_pid() -> int | None:
     return None
 
 
-def acquire_lock() -> bool:
-    """Захватывает замок одного экземпляра окна аватара."""
-    p = lock_path()
+def _acquire_lock(p: Path) -> bool:
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(p), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
-        if lock_pid() is not None:
+        if _lock_pid(p) is not None:
             return False
         try:
             p.unlink()
@@ -211,8 +351,7 @@ def acquire_lock() -> bool:
     return True
 
 
-def release_lock() -> None:
-    p = lock_path()
+def _release_lock(p: Path) -> None:
     try:
         raw = p.read_text(encoding="utf-8").strip()
     except OSError:
@@ -222,6 +361,38 @@ def release_lock() -> None:
             p.unlink()
         except OSError:
             pass
+
+
+def acquire_lock() -> bool:
+    """Захватывает замок одного экземпляра окна аватара."""
+    return _acquire_lock(lock_path())
+
+
+def release_lock() -> None:
+    _release_lock(lock_path())
+
+
+def acquire_3d_lock() -> bool:
+    """Захватывает замок одного экземпляра 3D-окна."""
+    return _acquire_lock(lock3d_path())
+
+
+def release_3d_lock() -> None:
+    _release_lock(lock3d_path())
+
+
+def _kill_orphan_3d() -> None:
+    """Убивает 3D-окно, оставшееся без демона (иначе два окна мерцают друг над другом)."""
+    pid = lock3d_pid()
+    if pid is not None and pid > 0:
+        kill_pid(pid)
+        deadline = time.monotonic() + 1.0
+        while pid_alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+    try:
+        lock3d_path().unlink()
+    except OSError:
+        pass
 
 
 def windowless_python() -> str:
@@ -241,7 +412,10 @@ def ensure_process(config_path: str | None = None) -> bool:
     """Запускает окно аватара отдельным процессом, если его ещё нет."""
     if lock_pid() is not None:
         return True
-    # сбрасываем возможную старую команду «quit», иначе новый процесс сразу выйдет
+    # демона нет — подчищаем 3D-окно, которое могло остаться от старого запуска
+    _kill_orphan_3d()
+    # сбрасываем возможную старую команду закрыться, иначе новый процесс сразу выйдет
+    clear_quit()
     write_state("idle")
     cmd = [windowless_python(), "-m", "nemus.gui.avatar", "--avatar-daemon"]
     if config_path:
@@ -271,12 +445,14 @@ def stop_process(timeout: float = 4.0) -> None:
     """Просит окно аватара закрыться и ждёт выхода процесса."""
     pid = lock_pid()
     if pid is None:
+        _kill_orphan_3d()
+        clear_quit()
         try:
             state_path().unlink()
         except OSError:
             pass
         return
-    write_state("quit")
+    request_quit()
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         time.sleep(0.1)
@@ -293,6 +469,9 @@ def stop_process(timeout: float = 4.0) -> None:
             lock_path().unlink()
         except OSError:
             pass
+    # демон мог не успеть закрыть своё 3D-окно — добиваем его
+    _kill_orphan_3d()
+    clear_quit()
     try:
         state_path().unlink()
     except OSError:

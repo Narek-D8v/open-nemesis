@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from datetime import datetime, timezone
 import shutil
 import tempfile
 import threading
@@ -555,6 +556,10 @@ class MessagingMixin:
             return
         if await self._apply_remember_text(update, text):
             return
+        if await self._maybe_lock_command(update, text):
+            return
+        if await self._maybe_scenario_command(update, text):
+            return
         chat_id = update.effective_chat.id
         user = getattr(update, "effective_user", None)
         user_id = getattr(user, "id", None)
@@ -601,6 +606,252 @@ class MessagingMixin:
             return
         await self._run_task(update, text, images=pending_images)
 
+
+    #: сообщение с командой блокировки старше этого возраста не принимаем, сек
+    LOCK_MSG_MAX_AGE = 120.0
+    #: пауза между заявками на блокировку от одного человека, сек
+    LOCK_REQUEST_INTERVAL = 10.0
+
+    def _lock_owner_id(self) -> int | None:
+        """Владелец: админ из GUI, иначе первый allowed_users."""
+        admin = self._admin_user_id()
+        if admin:
+            return int(admin)
+        allowed = list(getattr(self.cfg, "allowed_users", None) or [])
+        return int(allowed[0]) if allowed else None
+
+    async def _maybe_lock_command(self, update: Any, text: str) -> bool:
+        """«Заблокируй ноут» из Telegram — NemoGuard без модели.
+
+        Защищённый сценарий, а не «есть слово заблокируй»:
+        * только владелец (админ или первый allowed_users);
+        * пересланные и старые сообщения не считаются командой;
+        * свой rate-limit: спам не дёргает замок и не засоряет чат;
+        * заявка уходит в NemoGuard с HMAC-подписью, событие — в аудит.
+        """
+        try:
+            from nemoguard import client as guard
+            from nemoguard import store as guard_store
+        except Exception:  # noqa: BLE001
+            return False
+        if not guard.is_lock_phrase(text):
+            return False
+        message = getattr(update, "message", None)
+        reply = getattr(update, "effective_message", None)
+
+        async def _answer(answer: str) -> None:
+            if reply is None:
+                return
+            try:
+                await reply.reply_text(answer)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"Telegram: ответ на блокировку не ушёл: {exc}")
+
+        user_id = int(getattr(getattr(update, "effective_user", None), "id", 0) or 0)
+        owner = self._lock_owner_id()
+        if owner is None or user_id != owner:
+            guard_store.audit(
+                "lock_denied", source=f"telegram:{user_id}", reason="не владелец"
+            )
+            await _answer("Блокировать экран может только владелец.")
+            return True
+        forwarded = (
+            getattr(message, "forward_date", None)
+            or getattr(message, "forward_origin", None)
+            or getattr(message, "forward_from", None)
+        )
+        if forwarded:
+            guard_store.audit(
+                "lock_rejected",
+                source=f"telegram:{user_id}",
+                reason="пересланное сообщение",
+            )
+            await _answer("Пересланное сообщение экран не блокирует. Напиши команду сама.")
+            return True
+        date = getattr(message, "date", None)
+        if date is not None:
+            now = datetime.now(timezone.utc)
+            sent = date if date.tzinfo else date.replace(tzinfo=timezone.utc)
+            if (now - sent).total_seconds() > self.LOCK_MSG_MAX_AGE:
+                guard_store.audit(
+                    "lock_rejected",
+                    source=f"telegram:{user_id}",
+                    reason="старое сообщение",
+                )
+                await _answer("Сообщение старое — не блокирую. Напиши команду заново.")
+                return True
+        now_mono = time.monotonic()
+        last_map = getattr(self, "_lock_request_at", None)
+        if last_map is None:
+            last_map = self._lock_request_at = {}
+        if now_mono - last_map.get(user_id, 0.0) < self.LOCK_REQUEST_INTERVAL:
+            guard_store.audit("lock_rate_limited", source=f"telegram:{user_id}")
+            return True
+        last_map[user_id] = now_mono
+        ok, result = await asyncio.to_thread(
+            guard.request_lock, f"telegram:{user_id}", "команда из Telegram"
+        )
+        if ok:
+            await _answer("🔒 Блокирую экран NemoGuard.")
+        else:
+            await _answer(f"Не смогла заблокировать: {result}")
+        return True
+
+    #: пересланное/старое сообщение не запускает сценарий, сек
+    SCENARIO_MSG_MAX_AGE = 120.0
+    #: минимальный интервал между командами-сценариями от одного человека, сек
+    SCENARIO_REQUEST_INTERVAL = 1.0
+
+    async def _scenario_reply(self, reply: Any, text: str) -> None:
+        if reply is None:
+            return
+        try:
+            await reply.reply_text(text)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"Telegram: ответ о сценарии не ушёл: {exc}")
+
+    async def _delayed_scenario_receipt(
+        self, reply: Any, run: dict[str, Any]
+    ) -> None:
+        """Квитанция, когда сценарий завершился позже короткого ожидания."""
+        future = run.get("future")
+        name = str(run.get("name") or "")
+        try:
+            result = await asyncio.wrap_future(future)
+            receipt = getattr(result, "receipt", None)
+            text = receipt() if callable(receipt) else f"✓ Сценарий «{name}» выполнен"
+        except Exception as exc:  # noqa: BLE001
+            text = f"✗ Сценарий «{name}»: {exc}"
+        await self._scenario_reply(reply, text)
+
+    async def _maybe_scenario_command(self, update: Any, text: str) -> bool:
+        """Быстрый путь команд-сценариев до LLM, с фильтром и анти-реплеем.
+
+        * только разрешённые пользователи (``allowed_users``);
+        * пересланные и старые сообщения не запускают команду;
+        * совпавшая фраза всегда обрабатывается здесь (в LLM не уходит);
+        * на паузе cooldown — короткий отказ вместо повторного запуска;
+        * ответ — короткая квитанция с длительностью и id запуска.
+        """
+        engine = getattr(getattr(self, "core", None), "scenarios", None)
+        if engine is None or not getattr(engine, "enabled", True):
+            return False
+        try:
+            matched = engine.match_text(text)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"Telegram: проверка фразы сценария упала: {exc}")
+            return False
+        if not matched:
+            return False
+        reply = getattr(update, "effective_message", None)
+        user_id = int(getattr(getattr(update, "effective_user", None), "id", 0) or 0)
+        allowed = set()
+        for raw in getattr(self.cfg, "allowed_users", None) or []:
+            try:
+                allowed.add(int(raw))
+            except (TypeError, ValueError):
+                continue
+        if not allowed or user_id not in allowed:
+            logger.info(
+                f"Telegram: сценарий от чужого пользователя {user_id} — игнорирую."
+            )
+            return True
+        message = getattr(update, "message", None)
+        forwarded = (
+            getattr(message, "forward_date", None)
+            or getattr(message, "forward_origin", None)
+            or getattr(message, "forward_from", None)
+        )
+        date = getattr(message, "date", None)
+        stale = False
+        if date is not None:
+            now = datetime.now(timezone.utc)
+            sent = date if date.tzinfo else date.replace(tzinfo=timezone.utc)
+            stale = (now - sent).total_seconds() > self.SCENARIO_MSG_MAX_AGE
+        if forwarded or stale:
+            reason = "пересланное сообщение" if forwarded else "старое сообщение"
+            logger.info(f"Telegram: сценарий не запущен ({reason}).")
+            await self._scenario_reply(
+                reply, f"Команда не запущена: {reason}. Напиши её сама."
+            )
+            return True
+        requires_owner = getattr(engine, "text_requires_owner", None)
+        if callable(requires_owner) and requires_owner(text):
+            owner = self._lock_owner_id()
+            if owner is not None and user_id != owner:
+                logger.info(
+                    f"Telegram: критичный сценарий от {user_id} — только владелец."
+                )
+                await self._scenario_reply(
+                    reply, "Эту команду может запускать только владелец."
+                )
+                return True
+        now_mono = time.monotonic()
+        last_map = getattr(self, "_scenario_request_at", None)
+        if last_map is None:
+            last_map = self._scenario_request_at = {}
+        if (
+            now_mono - last_map.get(user_id, 0.0)
+            < self.SCENARIO_REQUEST_INTERVAL
+        ):
+            await self._scenario_reply(
+                reply, "⏳ Команды слишком часто — подожди секунду."
+            )
+            return True
+        last_map[user_id] = now_mono
+        try:
+            routed = await asyncio.to_thread(engine.route_text, text)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Telegram: быстрый путь сценария упал")
+            await self._scenario_reply(reply, f"Команда не запустилась: {exc}")
+            return True
+        if routed.get("suppressed"):
+            names = ", ".join(routed.get("suppressed") or [])
+            await self._scenario_reply(
+                reply, f"⏳ Команда «{names}» уже выполнялась — подожди пару секунд."
+            )
+            return True
+        runs = routed.get("runs") or []
+        if not runs:
+            return True
+        lines: list[str] = []
+        delayed: list[dict[str, Any]] = []
+        for run in runs:
+            name = str(run.get("name") or "")
+            result = run.get("result")
+            future = run.get("future")
+            if result is None and future is not None:
+                try:
+                    result = await asyncio.wait_for(
+                        asyncio.wrap_future(future), timeout=5.0
+                    )
+                except asyncio.TimeoutError:
+                    # «выполняется…» отправим раньше, чем запустим ожидание
+                    # финальной квитанции, иначе при гонке на границе 5 с
+                    # финальное сообщение может прийти первым
+                    delayed.append(run)
+                    lines.append(f"▶ Сценарий «{name}» выполняется…")
+                    continue
+                except Exception as exc:  # noqa: BLE001
+                    lines.append(f"✗ Сценарий «{name}»: {exc}")
+                    continue
+            receipt = getattr(result, "receipt", None)
+            if callable(receipt):
+                lines.append(str(receipt()))
+            else:
+                lines.append(f"✓ Сценарий «{name}» выполнен")
+        if lines:
+            await self._scenario_reply(reply, "\n".join(lines))
+        for run in delayed:
+            task = asyncio.create_task(
+                self._delayed_scenario_receipt(reply, run)
+            )
+            tasks = getattr(self, "_scenario_receipt_tasks", None)
+            if tasks is None:
+                tasks = self._scenario_receipt_tasks = set()
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+        return True
 
     async def _apply_remember_text(self, update: Any, text: str) -> bool:
         """«запомни, что …» — пишет факт в журнал заметок без модели.

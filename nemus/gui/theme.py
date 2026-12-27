@@ -514,6 +514,15 @@ ACRYLIC_BLUR = False
 #: прозрачность фона в теме «Акрил», % (0 — плотный фон, 95 — почти прозрачный)
 ACRYLIC_TRANSPARENCY = 60
 
+#: показать обои под панелями: тема не закрашивает их сплошным фоном
+WALLPAPER_ACTIVE = False
+
+
+def set_wallpaper_active(active: bool) -> None:
+    """Включает/выключает полупрозрачные панели под обои."""
+    global WALLPAPER_ACTIVE
+    WALLPAPER_ACTIVE = bool(active)
+
 #: слои поверх подложки окна: (цвет, альфа). Панели затемняют стекло,
 #: поля и кнопки чуть светлее панелей, границы заметные
 _ACRYLIC_ALPHA: dict[str, tuple[str, float]] = {
@@ -527,6 +536,11 @@ _ACRYLIC_ALPHA: dict[str, tuple[str, float]] = {
     "BORDER_STRONG": ("#ffffff", 0.42),
     "USER_BG": ("#ffffff", 0.10),
 }
+
+
+def acrylic_bg_alpha() -> float:
+    """Плотность фона в акриле по ползунку: 0 % — 0.90, 95 % — почти 0."""
+    return max(0.0, 0.90 * (1.0 - ACRYLIC_TRANSPARENCY / 100.0))
 
 
 def is_acrylic(name: str | None = None) -> bool:
@@ -642,22 +656,46 @@ def qss() -> str:
     if _STYLE_TEMPLATE is None:
         _STYLE_TEMPLATE = _STYLE_PATH.read_text(encoding="utf-8")
     acrylic_on = ACRYLIC_BLUR and is_acrylic()
+    wallpaper_on = WALLPAPER_ACTIVE
     context: dict[str, object] = {key: globals()[key] for key in PALETTE_KEYS}
-    # в акриле обычные QWidget не красят фон, подложку даёт только окно
-    context["WIDGET_BG"] = "transparent" if acrylic_on else BG
+    # в акриле и с обоями обычные QWidget не красят фон: подложку дают окно и картинка
+    context["WIDGET_BG"] = "transparent" if (acrylic_on or wallpaper_on) else BG
     acrylic_extra = ""
     # без размытия под окном ничего нет, поэтому тема остаётся непрозрачной
     if acrylic_on:
         for key, (color, alpha) in _ACRYLIC_ALPHA.items():
             context[key] = _rgba(color, alpha)
         # как в macOS: боковая панель стеклянная, область чтения почти плотная
-        window_bg = _rgba("#1e1e1e", 0.90 - 0.40 * ACRYLIC_TRANSPARENCY / 100.0)
+        window_bg = _rgba("#1e1e1e", acrylic_bg_alpha())
         content_bg = _rgba("#1e1e1e", 0.80)
         # диалоги и всплывающие окна непрозрачные: у них нет своего размытия
         acrylic_extra = f"""
             QMainWindow {{ background: {window_bg}; }}
             #Sidebar {{ background: transparent; }}
             #ChatView {{ background: {content_bg}; }}
+            QDialog {{ background: {BG}; }}
+            QComboBox QAbstractItemView, QToolTip, QMenu {{
+                background: {BG_ELEVATED};
+                border: 1px solid {BORDER_LIGHT};
+            }}
+        """
+        if wallpaper_on:
+            # обои чёткие и видны сквозь акриловые панели; затемнение читаемости
+            # даёт слой поверх обоев в окне, здесь — только полупрозрачное стекло
+            acrylic_extra += f"""
+                QMainWindow {{ background: transparent; }}
+                #RootHost {{ background: transparent; }}
+                #Sidebar {{ background: {_rgba(BG_SECONDARY, 0.35)}; }}
+                #ChatView {{ background: {_rgba(BG, 0.50)}; }}
+            """
+    elif wallpaper_on:
+        # обычные темы: панели полупрозрачные, сквозь них видны обои
+        panel_bg = _rgba(BG_SECONDARY, 0.80)
+        acrylic_extra = f"""
+            QMainWindow {{ background: transparent; }}
+            #RootHost {{ background: transparent; }}
+            #Sidebar {{ background: {panel_bg}; }}
+            #ChatView {{ background: {panel_bg}; }}
             QDialog {{ background: {BG}; }}
             QComboBox QAbstractItemView, QToolTip, QMenu {{
                 background: {BG_ELEVATED};
@@ -725,8 +763,10 @@ __all__ = [
     "apply_theme",
     "current_theme",
     "set_acrylic_transparency",
+    "set_wallpaper_active",
     "qss",
     "ACRYLIC_BLUR",
+    "WALLPAPER_ACTIVE",
     "is_acrylic",
     "_families",
     "_check_icon_path",

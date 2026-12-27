@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
 import shlex
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QEvent, QObject, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QMouseEvent
+from PySide6.QtGui import QDesktopServices, QMouseEvent, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -71,6 +73,7 @@ from nemus.gui import i18n
 from nemus.gui.module_settings import ModuleSettingsDialog
 from nemus.gui.theme import (
     ACCENT_DANGER,
+    ACCENT_PRIMARY,
     ACCENT_SUCCESS,
     ACCENT_WARNING,
     TEXT,
@@ -334,6 +337,251 @@ class _TTSPreviewWorker(QThread):
             self._engine.stop()
         except Exception:  # noqa: BLE001
             pass
+
+
+class _VoiceIdWorker(QThread):
+    """Записывает фразы с микрофона и строит профиль Voice ID.
+
+    Как в настройке «Hey Google»: по одной фразе, с подсказками, общим
+    прогрессом, живым уровнем микрофона и кнопкой «Повторить фразу».
+    """
+
+    progress = Signal(int, int, str)  # номер фразы, всего фраз, текст
+    word_progress = Signal(int)  # сколько слов фразы уже распознано
+    phase = Signal(str)  # prepare / recording / saved / processing
+    level = Signal(float)  # громкость микрофона 0..1
+    fraction = Signal(float)  # общий прогресс записи 0..1
+    result = Signal(dict)  # готовый профиль (порог, калибровка)
+    done = Signal(bool, str)  # ok, сообщение
+
+    #: максимум секунд на одну фразу (запись кончится раньше, когда все
+    #: слова фразы распознаны)
+    PHRASE_SECONDS = 6.5
+    #: пауза «приготовьтесь» перед каждой фразой
+    PREPARE_SECONDS = 0.9
+
+    def __init__(
+        self, model_path: str = "", profile_path: str = "", threshold: float = 0.0
+    ) -> None:
+        super().__init__()
+        self._model_path = model_path
+        self._profile_path = profile_path
+        self._threshold = float(threshold or 0.0)
+        self._cancel = threading.Event()
+        self._retry = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def retry(self) -> None:
+        """Начать текущую фразу заново, не сбрасывая остальные записи."""
+        self._retry.set()
+
+    def run(self) -> None:  # noqa: D102
+        try:
+            self._run()
+        except Exception as exc:  # noqa: BLE001
+            self.done.emit(False, str(exc) or i18n.tr("voice.voiceid_cancelled"))
+
+    def _record_phrase(
+        self,
+        np: Any,
+        sd: Any,
+        idx: int,
+        total: int,
+        rate: int,
+        device: Any = None,
+        tracker: Any = None,
+        recognizer: Any = None,
+    ) -> tuple[Any, str]:
+        """Пишет одну фразу кусками: отдаёт уровень, прогресс и распознанные слова.
+
+        Запись останавливается сама, когда все слова фразы услышаны
+        (плюс короткий хвост), но не позже ``PHRASE_SECONDS``.
+        """
+        target = int(self.PHRASE_SECONDS * rate)
+        block = max(1, int(rate * 0.05))
+        chunks: list[Any] = []
+        got = 0
+        loud_samples = 0
+        heard_final = ""
+        last_matched = 0
+        last_match_got = -1
+        silence_samples = 0
+        tail = int(rate * 0.4)
+        if tracker is not None:
+            tracker.reset()
+            self.word_progress.emit(0)
+        with sd.InputStream(
+            samplerate=rate, channels=1, dtype="float32", blocksize=block, device=device
+        ) as stream:
+            while got < target:
+                if self._cancel.is_set():
+                    return None, "cancel"
+                if self._retry.is_set():
+                    return None, "retry"
+                data, _overflow = stream.read(min(block, target - got))
+                arr = np.asarray(data, dtype=np.float32).reshape(-1)
+                if arr.size == 0:
+                    break
+                chunks.append(arr.copy())
+                got += int(arr.size)
+                rms = float(np.sqrt(np.mean(arr * arr)))
+                self.level.emit(min(1.0, rms * 12.0))
+                self.fraction.emit((idx - 1 + got / target) / total)
+                if rms > 0.002:
+                    loud_samples += int(arr.size)
+                    silence_samples = 0
+                else:
+                    silence_samples += int(arr.size)
+                if tracker is not None and recognizer is not None:
+                    pcm = (
+                        (np.clip(arr, -1.0, 1.0) * 32767.0)
+                        .astype(np.int16)
+                        .tobytes()
+                    )
+                    try:
+                        if recognizer.AcceptWaveform(pcm):
+                            res = json.loads(recognizer.Result() or "{}")
+                            heard_final = (
+                                heard_final + " " + str(res.get("text") or "")
+                            ).strip()
+                            heard = heard_final
+                        else:
+                            part = json.loads(recognizer.PartialResult() or "{}")
+                            heard = (
+                                heard_final + " " + str(part.get("partial") or "")
+                            ).strip()
+                    except Exception:  # noqa: BLE001
+                        heard = heard_final
+                    matched = tracker.update(heard)
+                    if matched != last_matched:
+                        last_matched = matched
+                        last_match_got = got
+                        self.word_progress.emit(matched)
+                    if tracker.done and last_match_got >= 0 and got - last_match_got >= tail:
+                        break
+                # человек договорил и молчит — заканчиваем запись фразы
+                if loud_samples >= int(rate * 0.3) and silence_samples >= int(rate * 1.0):
+                    break
+        if tracker is not None and recognizer is not None:
+            # забираем финальный текст распознавания (в нём есть последнее слово)
+            try:
+                final = json.loads(recognizer.FinalResult() or "{}")
+                heard = (heard_final + " " + str(final.get("text") or "")).strip()
+                matched = tracker.update(heard)
+                if matched != last_matched:
+                    self.word_progress.emit(matched)
+            except Exception:  # noqa: BLE001
+                pass
+        audio = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
+        # тишина или только шорох — просим проверить микрофон
+        if float(np.max(np.abs(audio))) < 5e-4 or loud_samples < int(rate * 0.15):
+            return audio, "silence"
+        return audio, "ok"
+
+    def _run(self) -> None:
+        import numpy as np
+        import sounddevice as sd
+
+        from nemus.voice import mic_guard
+        from nemus.voice.voiceid import (
+            DEFAULT_MODEL_PATH,
+            DEFAULT_PROFILE_PATH,
+            SAMPLE_RATE,
+            PhraseTracker,
+            VoiceIdEngine,
+            _ENROLL_PHRASES,
+            build_profile,
+            pick_input_device,
+            save_profile,
+        )
+        from nemus.voice.wakeword import DEFAULT_MODEL as VOSK_MODEL
+
+        engine = VoiceIdEngine(self._model_path or DEFAULT_MODEL_PATH)
+        if not engine.available:
+            self.done.emit(False, i18n.tr("voice.voiceid_no_model"))
+            return
+        # распознавание слов фразы для подсветки: локальный Vosk, без сети
+        live_rec = None
+        try:
+            import vosk  # noqa: PLC0415
+
+            vosk_dir = PROJECT_ROOT / "data" / "models" / VOSK_MODEL
+            if vosk_dir.exists():
+                live_model = vosk.Model(str(vosk_dir))
+                live_rec = vosk.KaldiRecognizer(live_model, SAMPLE_RATE)
+        except Exception as exc:  # noqa: BLE001
+            from nemus.utils.logger import logger
+
+            logger.debug(f"Voice ID: подсветка слов недоступна: {exc}")
+        owner = f"voiceid-{os.getpid()}"
+        # пока идёт запись, фоновая wake-слушалка молчит
+        try:
+            mic_guard.claim_manual(owner)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            device = pick_input_device()
+            phrases = list(_ENROLL_PHRASES)
+            total = len(phrases)
+            samples: list[Any] = []
+            for idx, phrase in enumerate(phrases, 1):
+                while True:
+                    if self._cancel.is_set():
+                        self.done.emit(False, i18n.tr("voice.voiceid_cancelled"))
+                        return
+                    self._retry.clear()
+                    self.progress.emit(idx, total, phrase)
+                    self.phase.emit("prepare")
+                    self.fraction.emit((idx - 1) / total)
+                    time.sleep(0)
+                    if self._cancel.wait(self.PREPARE_SECONDS):
+                        self.done.emit(False, i18n.tr("voice.voiceid_cancelled"))
+                        return
+                    self.phase.emit("recording")
+                    tracker = PhraseTracker(phrase)
+                    audio, status = self._record_phrase(
+                        np,
+                        sd,
+                        idx,
+                        total,
+                        SAMPLE_RATE,
+                        device,
+                        tracker=tracker,
+                        recognizer=live_rec,
+                    )
+                    self.level.emit(0.0)
+                    if status == "cancel":
+                        self.done.emit(False, i18n.tr("voice.voiceid_cancelled"))
+                        return
+                    if status == "retry":
+                        continue
+                    if status == "silence":
+                        self.done.emit(False, i18n.tr("voice.voiceid_silence"))
+                        return
+                    samples.append(audio)
+                    self.phase.emit("saved")
+                    if self._cancel.wait(0.45):
+                        self.done.emit(False, i18n.tr("voice.voiceid_cancelled"))
+                        return
+                    break
+            if self._cancel.is_set():
+                self.done.emit(False, i18n.tr("voice.voiceid_cancelled"))
+                return
+            self.phase.emit("processing")
+            self.fraction.emit(1.0)
+            profile = build_profile(
+                samples, engine, threshold=self._threshold or None
+            )
+            save_profile(profile, self._profile_path or DEFAULT_PROFILE_PATH)
+            self.result.emit(dict(profile))
+            self.done.emit(True, "")
+        finally:
+            try:
+                mic_guard.release_manual(owner)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 class _MCPProbeWorker(QThread):
@@ -906,11 +1154,14 @@ class SettingsDialog(QDialog):
             self._scrollable(self._build_telegram_tab()), i18n.tr("tab.telegram")
         )
         tabs.addTab(self._scrollable(self._build_tools_tab()), i18n.tr("tab.tools"))
+        tabs.addTab(self._scrollable(self._build_game_tab()), i18n.tr("tab.game"))
         tabs.addTab(self._mcp_page, i18n.tr("tab.mcp"))
         self._skills_page = self._scrollable(self._build_skills_tab())
         tabs.addTab(self._skills_page, i18n.tr("tab.skills"))
         self._modules_page = self._scrollable(self._build_modules_tab())
         tabs.addTab(self._modules_page, i18n.tr("tab.modules"))
+        self._guard_page = self._scrollable(self._build_guard_tab())
+        tabs.addTab(self._guard_page, i18n.tr("tab.guard"))
         tabs.addTab(self._scrollable(self._build_about_tab()), i18n.tr("tab.about"))
         tabs.tabBar().setExpanding(False)
         tabs.setDocumentMode(False)
@@ -1622,6 +1873,97 @@ class SettingsDialog(QDialog):
         self.edit_wake_words.setToolTip(i18n.tr("voice.words_tip"))
         form.addRow(i18n.tr("voice.words"), self.edit_wake_words)
 
+        stt_box = QGroupBox(i18n.tr("voice.stt_group"))
+        sform = QFormLayout(stt_box)
+        sform.setSpacing(10)
+        self.cb_stt_engine = QComboBox()
+        self.cb_stt_engine.addItem(i18n.tr("voice.stt_auto"), "auto")
+        self.cb_stt_engine.addItem(i18n.tr("voice.stt_gemini"), "gemini")
+        self.cb_stt_engine.addItem(i18n.tr("voice.stt_openai"), "openai")
+        self.cb_stt_engine.addItem(i18n.tr("voice.stt_local"), "local")
+        sform.addRow(i18n.tr("voice.stt_engine"), self.cb_stt_engine)
+        form.addRow(stt_box)
+
+        self._voiceid_worker: _VoiceIdWorker | None = None
+        self._voiceid_profile: dict[str, Any] | None = None
+        #: слова текущей фразы, которые подсвечиваются по мере распознавания
+        self._voiceid_phrase_words: list[str] = []
+        vid = QGroupBox(i18n.tr("voice.voiceid_group"))
+        vid.setToolTip(i18n.tr("voice.voiceid_group_tip"))
+        vbox = QVBoxLayout(vid)
+        vbox.setSpacing(12)
+        self.chk_voiceid = QCheckBox(i18n.tr("voice.voiceid_enable"))
+        vbox.addWidget(self.chk_voiceid)
+
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        self.lbl_voiceid = QLabel("")
+        self.lbl_voiceid.setWordWrap(True)
+        self.lbl_voiceid.setObjectName("StatusLine")
+        self.lbl_voiceid_badge = QLabel("")
+        self.lbl_voiceid_badge.setObjectName("VoiceBadge")
+        head.addWidget(self.lbl_voiceid, 1)
+        head.addWidget(self.lbl_voiceid_badge, 0, Qt.AlignmentFlag.AlignTop)
+        vbox.addLayout(head)
+
+        # карточка записи в стиле пошаговой настройки «Hey Google»
+        self.voiceid_panel = QFrame()
+        self.voiceid_panel.setObjectName("VoiceIdPanel")
+        pl = QVBoxLayout(self.voiceid_panel)
+        pl.setContentsMargins(18, 16, 18, 16)
+        pl.setSpacing(10)
+        step_row = QHBoxLayout()
+        step_row.setSpacing(10)
+        self.lbl_voiceid_step = QLabel("")
+        self.lbl_voiceid_step.setObjectName("SectionLabel")
+        self.bar_voiceid = QProgressBar()
+        self.bar_voiceid.setRange(0, 1000)
+        self.bar_voiceid.setTextVisible(False)
+        self.bar_voiceid.setValue(0)
+        step_row.addWidget(self.lbl_voiceid_step)
+        step_row.addWidget(self.bar_voiceid, 1)
+        pl.addLayout(step_row)
+
+        self.lbl_voiceid_phrase = QLabel("")
+        self.lbl_voiceid_phrase.setObjectName("VoicePhrase")
+        self.lbl_voiceid_phrase.setWordWrap(True)
+        self.lbl_voiceid_phrase.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_voiceid_phrase.setMinimumHeight(76)
+        pl.addWidget(self.lbl_voiceid_phrase)
+
+        self.lbl_voiceid_hint = QLabel("")
+        self.lbl_voiceid_hint.setObjectName("SubLabel")
+        self.lbl_voiceid_hint.setWordWrap(True)
+        self.lbl_voiceid_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        pl.addWidget(self.lbl_voiceid_hint)
+
+        self.bar_voiceid_level = QProgressBar()
+        self.bar_voiceid_level.setObjectName("VoiceLevel")
+        self.bar_voiceid_level.setRange(0, 100)
+        self.bar_voiceid_level.setTextVisible(False)
+        self.bar_voiceid_level.setValue(0)
+        pl.addWidget(self.bar_voiceid_level)
+        vbox.addWidget(self.voiceid_panel)
+
+        vid_row = QHBoxLayout()
+        vid_row.setSpacing(8)
+        self.btn_voiceid_record = QPushButton(i18n.tr("voice.voiceid_record"))
+        self.btn_voiceid_record.setProperty("variant", "primary")
+        self.btn_voiceid_record.clicked.connect(self._record_voiceid)
+        self.btn_voiceid_retry = QPushButton(i18n.tr("voice.voiceid_retry"))
+        self.btn_voiceid_retry.setProperty("variant", "ghost")
+        self.btn_voiceid_retry.clicked.connect(self._retry_voiceid)
+        self.btn_voiceid_retry.setVisible(False)
+        self.btn_voiceid_remove = QPushButton(i18n.tr("voice.voiceid_remove"))
+        self.btn_voiceid_remove.setProperty("variant", "ghost")
+        self.btn_voiceid_remove.clicked.connect(self._remove_voiceid)
+        vid_row.addWidget(self.btn_voiceid_record)
+        vid_row.addWidget(self.btn_voiceid_retry)
+        vid_row.addStretch(1)
+        vid_row.addWidget(self.btn_voiceid_remove)
+        vbox.addLayout(vid_row)
+        form.addRow(vid)
+
         rt = QGroupBox(i18n.tr("voice.rt_group"))
         rt.setToolTip(i18n.tr("voice.rt_group_tip"))
         rform = QFormLayout(rt)
@@ -1651,6 +1993,239 @@ class SettingsDialog(QDialog):
         rform.addRow(self.chk_barge)
         form.addRow(rt)
         return w
+
+    # ------------------------------------------------------------- Voice ID
+    def _voiceid_paths(self) -> tuple[str, str]:
+        """Пути модели и профиля Voice ID из текущего конфига."""
+        vid = self.config.voice.voice_id
+        return str(vid.model_path or ""), str(vid.profile_path or "")
+
+    def _set_voiceid_badge(self, text: str, state: str) -> None:
+        """Цветной бейдж состояния профиля голоса."""
+        badge = self.lbl_voiceid_badge
+        badge.setText(text)
+        badge.setProperty("state", state)
+        style = badge.style()
+        if style is not None:
+            style.unpolish(badge)
+            style.polish(badge)
+        badge.update()
+
+    def _voiceid_idle_card(self, profile: dict[str, Any] | None, has_model: bool) -> None:
+        """Начальная/итоговая карточка в зависимости от состояния профиля."""
+        self.bar_voiceid.setValue(0)
+        self.bar_voiceid_level.setValue(0)
+        self.lbl_voiceid_step.setText(i18n.tr("voice.voiceid_step_idle"))
+        if profile is not None:
+            cal = profile.get("calibration") or {}
+            n = int(cal.get("samples") or 0)
+            sim = float(cal.get("mean_similarity") or 0.0)
+            thr = float(profile.get("threshold") or 0.0)
+            self.lbl_voiceid_phrase.setText(i18n.tr("voice.voiceid_enrolled_phrase"))
+            self.lbl_voiceid_hint.setText(
+                i18n.tr("voice.voiceid_enrolled_hint", n=n, sim=sim, thr=thr)
+            )
+        elif not has_model:
+            self.lbl_voiceid_phrase.setText(i18n.tr("voice.voiceid_no_model_phrase"))
+            self.lbl_voiceid_hint.setText(i18n.tr("voice.voiceid_no_model_hint"))
+        else:
+            self.lbl_voiceid_phrase.setText(i18n.tr("voice.voiceid_idle_phrase"))
+            self.lbl_voiceid_hint.setText(i18n.tr("voice.voiceid_idle_hint"))
+
+    def _refresh_voiceid_status(self, card: bool = True) -> None:
+        """Показывает, записан ли профиль голоса и есть ли модель."""
+        profile: dict[str, Any] | None = None
+        has_model = False
+        try:
+            from nemus.voice.voiceid import (
+                DEFAULT_MODEL_PATH,
+                DEFAULT_PROFILE_PATH,
+                VoiceIdEngine,
+                load_profile,
+            )
+
+            model_path, profile_path = self._voiceid_paths()
+            profile = load_profile(profile_path or DEFAULT_PROFILE_PATH)
+            has_model = VoiceIdEngine(
+                model_path or DEFAULT_MODEL_PATH
+            ).available
+            running = self._voiceid_worker is not None and self._voiceid_worker.isRunning()
+            if profile is not None:
+                cal = profile.get("calibration") or {}
+                thr = float(profile.get("threshold") or 0.0)
+                n = int(cal.get("samples") or 0)
+                text = (
+                    i18n.tr("voice.voiceid_ok", n=n, thr=thr)
+                    if n
+                    else i18n.tr("voice.voiceid_ok_thr", thr=thr)
+                )
+                self._set_voiceid_badge(
+                    i18n.tr("voice.voiceid_badge_ok"), "ok"
+                )
+                self.btn_voiceid_remove.setEnabled(not running)
+            elif not has_model:
+                text = i18n.tr("voice.voiceid_no_model")
+                self._set_voiceid_badge(
+                    i18n.tr("voice.voiceid_badge_no_model"), "warn"
+                )
+                self.btn_voiceid_remove.setEnabled(False)
+            else:
+                text = i18n.tr("voice.voiceid_none")
+                self._set_voiceid_badge(
+                    i18n.tr("voice.voiceid_badge_none"), "none"
+                )
+                self.btn_voiceid_remove.setEnabled(False)
+        except Exception as exc:  # noqa: BLE001
+            text = str(exc)
+            self.btn_voiceid_remove.setEnabled(False)
+            self._set_voiceid_badge(i18n.tr("voice.voiceid_badge_none"), "warn")
+        self.lbl_voiceid.setText(text)
+        if card:
+            self._voiceid_idle_card(profile, has_model)
+
+    def _record_voiceid(self) -> None:
+        """Записывает 8 фраз или останавливает уже идущую запись."""
+        worker = self._voiceid_worker
+        if worker is not None and worker.isRunning():
+            worker.cancel()
+            self.btn_voiceid_record.setEnabled(False)
+            self.btn_voiceid_retry.setEnabled(False)
+            return
+        model_path, profile_path = self._voiceid_paths()
+        worker = _VoiceIdWorker(
+            model_path=model_path,
+            profile_path=profile_path,
+            threshold=float(self.config.voice.voice_id.threshold or 0.0),
+        )
+        worker.progress.connect(self._voiceid_progress)
+        worker.word_progress.connect(self._voiceid_word)
+        worker.phase.connect(self._voiceid_phase)
+        worker.level.connect(self._voiceid_level)
+        worker.fraction.connect(self._voiceid_fraction)
+        worker.result.connect(self._voiceid_result)
+        worker.done.connect(self._voiceid_done)
+        # object живёт до реального конца потока: done приходит ещё из run(),
+        # а удалять QThread, пока он работает, нельзя — Qt аварийно закрывает окно
+        worker.finished.connect(lambda w=worker: self._voiceid_finished(w))
+        self._voiceid_worker = worker
+        self._voiceid_profile = None
+        self.btn_voiceid_record.setText(i18n.tr("voice.voiceid_cancel"))
+        self.btn_voiceid_record.setEnabled(True)
+        self.btn_voiceid_retry.setVisible(True)
+        self.btn_voiceid_retry.setEnabled(False)
+        self.btn_voiceid_remove.setEnabled(False)
+        self.chk_voiceid.setEnabled(False)
+        self.bar_voiceid.setValue(0)
+        self.bar_voiceid_level.setValue(0)
+        self.lbl_voiceid_step.setText(i18n.tr("voice.voiceid_step_idle"))
+        self.lbl_voiceid_phrase.setText(i18n.tr("voice.voiceid_preparing"))
+        self.lbl_voiceid_hint.setText(i18n.tr("voice.voiceid_mic_check"))
+        worker.start()
+
+    def _retry_voiceid(self) -> None:
+        """Перезаписать текущую фразу, не начиная всё заново."""
+        worker = self._voiceid_worker
+        if worker is not None and worker.isRunning():
+            worker.retry()
+            self.btn_voiceid_retry.setEnabled(False)
+
+    def _voiceid_finished(self, worker: Any) -> None:
+        if self._voiceid_worker is worker:
+            self._voiceid_worker = None
+        worker.deleteLater()
+        has_profile = self.lbl_voiceid_badge.property("state") == "ok"
+        self.btn_voiceid_remove.setEnabled(has_profile)
+
+    def _voiceid_result(self, profile: dict[str, Any]) -> None:
+        self._voiceid_profile = dict(profile)
+
+    def _voiceid_progress(self, n: int, total: int, phrase: str) -> None:
+        from nemus.voice.voiceid import phrase_words
+
+        self._voiceid_phrase_words = phrase_words(phrase)
+        self.lbl_voiceid_step.setText(
+            i18n.tr("voice.voiceid_step", n=n, total=total)
+        )
+        self._render_voiceid_phrase(0)
+
+    def _render_voiceid_phrase(self, matched: int = 0) -> None:
+        """Рисует фразу: распознанные слова — синие, остальные — серые."""
+        words = getattr(self, "_voiceid_phrase_words", [])
+        if not words:
+            return
+        parts: list[str] = []
+        for index, word in enumerate(words):
+            text = html.escape(word)
+            if index < matched:
+                parts.append(
+                    f'<span style="color:{ACCENT_PRIMARY}; font-weight:700;">{text}</span>'
+                )
+            else:
+                parts.append(f'<span style="color:{TEXT_DIM};">{text}</span>')
+        self.lbl_voiceid_phrase.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_voiceid_phrase.setText(" ".join(parts))
+
+    def _voiceid_word(self, matched: int) -> None:
+        """Слово фразы распознано во время записи — подсвечиваем."""
+        self._render_voiceid_phrase(matched)
+        total = len(getattr(self, "_voiceid_phrase_words", []))
+        if total and matched >= total:
+            self.lbl_voiceid_hint.setText(i18n.tr("voice.voiceid_all_words"))
+
+    def _voiceid_phase(self, phase: str) -> None:
+        if phase == "prepare":
+            self.lbl_voiceid_hint.setText(i18n.tr("voice.voiceid_get_ready"))
+            self.btn_voiceid_retry.setEnabled(False)
+        elif phase == "recording":
+            self.lbl_voiceid_hint.setText(i18n.tr("voice.voiceid_say_now"))
+            self.btn_voiceid_retry.setEnabled(True)
+        elif phase == "saved":
+            self.lbl_voiceid_hint.setText(i18n.tr("voice.voiceid_phrase_saved"))
+            self.bar_voiceid_level.setValue(0)
+        elif phase == "processing":
+            self.lbl_voiceid_step.setText(i18n.tr("voice.voiceid_step_processing"))
+            self.lbl_voiceid_phrase.setText(i18n.tr("voice.voiceid_processing_phrase"))
+            self.lbl_voiceid_hint.setText(i18n.tr("voice.voiceid_processing_hint"))
+            self.btn_voiceid_retry.setVisible(False)
+            self.bar_voiceid.setValue(1000)
+            self.bar_voiceid_level.setValue(0)
+
+    def _voiceid_level(self, value: float) -> None:
+        self.bar_voiceid_level.setValue(int(max(0.0, min(1.0, float(value))) * 100))
+
+    def _voiceid_fraction(self, value: float) -> None:
+        self.bar_voiceid.setValue(int(max(0.0, min(1.0, float(value))) * 1000))
+
+    def _voiceid_done(self, ok: bool, message: str) -> None:
+        self.btn_voiceid_record.setEnabled(True)
+        self.btn_voiceid_record.setText(i18n.tr("voice.voiceid_record"))
+        self.btn_voiceid_retry.setVisible(False)
+        self.btn_voiceid_retry.setEnabled(False)
+        self.chk_voiceid.setEnabled(True)
+        self.bar_voiceid_level.setValue(0)
+        self._refresh_voiceid_status()
+        if not ok:
+            self.lbl_voiceid_step.setText(i18n.tr("voice.voiceid_step_stopped"))
+            self.lbl_voiceid_phrase.setText(
+                message or i18n.tr("voice.voiceid_cancelled")
+            )
+            self.lbl_voiceid_hint.setText(i18n.tr("voice.voiceid_try_again"))
+            self.bar_voiceid.setValue(0)
+
+    def _remove_voiceid(self) -> None:
+        """Удаляет профиль голоса с диска."""
+        try:
+            from nemus.voice.voiceid import DEFAULT_PROFILE_PATH, _resolve
+
+            _, profile_path = self._voiceid_paths()
+            target = _resolve(profile_path or DEFAULT_PROFILE_PATH)
+            target.unlink(missing_ok=True)
+        except Exception as exc:  # noqa: BLE001
+            self.lbl_voiceid.setText(str(exc))
+            return
+        self._voiceid_profile = None
+        self._refresh_voiceid_status()
+        self.lbl_voiceid.setText(i18n.tr("voice.voiceid_removed"))
 
     # ------------------------------------------------------------------- TTS
     def _build_tts_tab(self) -> QWidget:
@@ -1799,6 +2374,8 @@ class SettingsDialog(QDialog):
             self._load_voices()
         elif widget is self._skills_page and not self._skills_loaded:
             self._skills_refresh()
+        elif widget is self._guard_page:
+            self._refresh_guard_status()
 
     def _load_voices(self) -> None:
         """Запрашивает полный список голосов выбранного движка (фоновый поток)."""
@@ -1870,6 +2447,52 @@ class SettingsDialog(QDialog):
 
     # ------------------------------------------------------------------- MCP
     # Готовые пресеты MCP-серверов живут в nemus.core.mcp.MCP_PRESETS (GUI лишь читает их).
+
+    # ------------------------------------------------------------- GAME MODE
+    def _build_game_tab(self) -> QWidget:
+        """Игровой режим: горячие клавиши, язык перевода и что останавливать."""
+        w = QWidget()
+        form = QFormLayout(w)
+        form.setSpacing(12)
+        intro = QLabel(i18n.tr("game.intro"))
+        intro.setWordWrap(True)
+        intro.setStyleSheet(f"color:{TEXT_DIM};")
+        form.addRow(intro)
+
+        self.lbl_game_state = QLabel("")
+        self.lbl_game_state.setObjectName("StatusLine")
+        form.addRow(i18n.tr("game.status"), self.lbl_game_state)
+
+        self.edit_game_toggle = QLineEdit()
+        self.edit_game_toggle.setPlaceholderText("ctrl+alt+g")
+        form.addRow(i18n.tr("game.toggle_hotkey"), self.edit_game_toggle)
+        self.edit_game_translate = QLineEdit()
+        self.edit_game_translate.setPlaceholderText("ctrl+alt+t")
+        form.addRow(i18n.tr("game.translate_hotkey"), self.edit_game_translate)
+        hint = QLabel(i18n.tr("game.hotkey_hint"))
+        hint.setWordWrap(True)
+        hint.setStyleSheet(_HINT)
+        form.addRow("", hint)
+
+        self.cb_game_lang = QComboBox()
+        self.cb_game_lang.addItem(i18n.tr("game.translate_auto"), "auto")
+        self.cb_game_lang.addItem(i18n.tr("game.lang_ru"), "ru")
+        self.cb_game_lang.addItem(i18n.tr("game.lang_en"), "en")
+        form.addRow(i18n.tr("game.translate_to"), self.cb_game_lang)
+
+        box = QGroupBox(i18n.tr("tab.game"))
+        bv = QVBoxLayout(box)
+        bv.setSpacing(8)
+        self.chk_game_boost = QCheckBox(i18n.tr("game.boost"))
+        self.chk_game_avatar = QCheckBox(i18n.tr("game.stop_avatar"))
+        self.chk_game_live = QCheckBox(i18n.tr("game.live_translate"))
+        self.chk_game_refine = QCheckBox(i18n.tr("game.ai_refine"))
+        bv.addWidget(self.chk_game_boost)
+        bv.addWidget(self.chk_game_avatar)
+        bv.addWidget(self.chk_game_live)
+        bv.addWidget(self.chk_game_refine)
+        form.addRow(box)
+        return w
 
     def _build_mcp_tab(self) -> QWidget:
         """MCP-серверы: тумблер и ползунок сверху, серверы — карточками."""
@@ -2583,6 +3206,272 @@ class SettingsDialog(QDialog):
         self.btn_diagnostics.clicked.connect(self._run_diagnostics)
         return w
 
+    # -------------------------------------------------------------- NEMOGUARD
+    def _build_guard_tab(self) -> QWidget:
+        """NemoGuard: пароль, Google Authenticator, статус и блокировка."""
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setSpacing(12)
+
+        intro = QLabel(i18n.tr("guard.intro"))
+        intro.setWordWrap(True)
+        intro.setStyleSheet(_HINT)
+        v.addWidget(intro)
+
+        self.lbl_guard_status = QLabel("")
+        self.lbl_guard_status.setWordWrap(True)
+        v.addWidget(self.lbl_guard_status)
+
+        # --- пароль
+        box = QGroupBox(i18n.tr("guard.password_box"))
+        form = QFormLayout(box)
+        form.setSpacing(10)
+        self.edit_guard_pass = QLineEdit()
+        self.edit_guard_pass.setEchoMode(QLineEdit.EchoMode.Password)
+        self.edit_guard_pass.setPlaceholderText(i18n.tr("guard.password_placeholder"))
+        self.edit_guard_pass2 = QLineEdit()
+        self.edit_guard_pass2.setEchoMode(QLineEdit.EchoMode.Password)
+        form.addRow(i18n.tr("guard.new_password"), self.edit_guard_pass)
+        form.addRow(i18n.tr("guard.repeat_password"), self.edit_guard_pass2)
+        pwd_row = QHBoxLayout()
+        self.btn_guard_set = QPushButton(i18n.tr("guard.set_password"))
+        self.btn_guard_set.setProperty("variant", "primary")
+        pwd_row.addWidget(self.btn_guard_set)
+        pwd_row.addStretch(1)
+        form.addRow("", pwd_row)
+        v.addWidget(box)
+
+        self.lbl_guard_recovery = QLabel("")
+        self.lbl_guard_recovery.setWordWrap(True)
+        self.lbl_guard_recovery.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.lbl_guard_recovery.setVisible(False)
+        v.addWidget(self.lbl_guard_recovery)
+
+        # --- Google Authenticator
+        totp_box = QGroupBox(i18n.tr("guard.totp"))
+        tv = QVBoxLayout(totp_box)
+        tv.setSpacing(10)
+        totp_hint = QLabel(i18n.tr("guard.totp_hint"))
+        totp_hint.setWordWrap(True)
+        totp_hint.setStyleSheet(_HINT)
+        tv.addWidget(totp_hint)
+        self.lbl_guard_totp = QLabel("")
+        self.lbl_guard_totp.setWordWrap(True)
+        self.lbl_guard_totp.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.lbl_guard_totp.setVisible(False)
+        tv.addWidget(self.lbl_guard_totp)
+        self.lbl_guard_qr = QLabel("")
+        self.lbl_guard_qr.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_guard_qr.setVisible(False)
+        tv.addWidget(self.lbl_guard_qr)
+        totp_row = QHBoxLayout()
+        totp_row.setSpacing(8)
+        self.btn_guard_show_totp = QPushButton(i18n.tr("guard.show_totp"))
+        self.edit_guard_code = QLineEdit()
+        self.edit_guard_code.setPlaceholderText(i18n.tr("guard.code_placeholder"))
+        self.edit_guard_code.setMaxLength(7)
+        self.edit_guard_code.textEdited.connect(self._guard_format_code)
+        self.btn_guard_check = QPushButton(i18n.tr("guard.check_code"))
+        totp_row.addWidget(self.btn_guard_show_totp)
+        totp_row.addWidget(self.edit_guard_code, 1)
+        totp_row.addWidget(self.btn_guard_check)
+        tv.addLayout(totp_row)
+        self.lbl_guard_totp_status = QLabel("")
+        self.lbl_guard_totp_status.setWordWrap(True)
+        self.lbl_guard_totp_status.setStyleSheet(_HINT)
+        tv.addWidget(self.lbl_guard_totp_status)
+        v.addWidget(totp_box)
+
+        # --- действия и примечание
+        action_row = QHBoxLayout()
+        self.btn_guard_lock = QPushButton(i18n.tr("guard.lock_now"))
+        action_row.addWidget(self.btn_guard_lock)
+        action_row.addStretch(1)
+        v.addLayout(action_row)
+        self.lbl_guard_action = QLabel("")
+        self.lbl_guard_action.setWordWrap(True)
+        self.lbl_guard_action.setStyleSheet(_HINT)
+        v.addWidget(self.lbl_guard_action)
+
+        note = QLabel(i18n.tr("guard.note"))
+        note.setWordWrap(True)
+        note.setStyleSheet(_HINT)
+        v.addWidget(note)
+        v.addStretch(1)
+
+        self.btn_guard_set.clicked.connect(self._guard_set_password)
+        self.btn_guard_show_totp.clicked.connect(self._guard_show_totp)
+        self.btn_guard_check.clicked.connect(self._guard_check_code)
+        self.btn_guard_lock.clicked.connect(self._guard_lock_now)
+        self._refresh_guard_status()
+        return w
+
+    def _refresh_guard_status(self) -> None:
+        try:
+            from nemoguard import client as guard_client
+
+            st = guard_client.status()
+        except Exception as exc:  # noqa: BLE001
+            self.lbl_guard_status.setText(i18n.tr("guard.status_error", msg=str(exc)))
+            return
+        parts = [
+            i18n.tr(
+                "guard.status_configured"
+                if st.get("configured")
+                else "guard.status_not_configured"
+            ),
+            i18n.tr("guard.status_locked" if st.get("locked") else "guard.status_unlocked"),
+            i18n.tr("guard.status_daemon_on", pid=st.get("daemon_pid"))
+            if st.get("daemon_pid")
+            else i18n.tr("guard.status_daemon_off"),
+        ]
+        self.lbl_guard_status.setText(" · ".join(parts))
+        configured = bool(st.get("configured"))
+        try:
+            from nemoguard import auth as guard_auth
+
+            pending = guard_auth.pending_setup()
+        except Exception:  # noqa: BLE001
+            pending = False
+        self.btn_guard_show_totp.setEnabled(configured)
+        self.btn_guard_check.setEnabled(configured and not pending)
+        # на шаге подтверждения пароль ещё не сохранён — поле кода нужно открыть
+        self.edit_guard_code.setEnabled(configured or pending)
+        self.btn_guard_lock.setEnabled(configured)
+
+    def _guard_format_code(self, text: str) -> None:
+        """Ставит дефис после третьей цифры: «123456» → «123-456»."""
+        from nemoguard import totp as guard_totp
+
+        pretty = guard_totp.format_code(text)
+        if pretty != text:
+            self.edit_guard_code.setText(pretty)
+            self.edit_guard_code.setCursorPosition(len(pretty))
+
+    def _guard_set_password(self) -> None:
+        from nemoguard import auth as guard_auth
+
+        p1 = self.edit_guard_pass.text()
+        p2 = self.edit_guard_pass2.text()
+        # второй шаг: пароль уже введён, ждём код из Google Authenticator
+        if guard_auth.pending_setup() and not p1.strip():
+            try:
+                result = guard_auth.confirm_setup(self.edit_guard_code.text())
+            except ValueError as exc:
+                QMessageBox.warning(
+                    self, i18n.tr("guard.password_box"), i18n.tr("guard.err_code", msg=str(exc))
+                )
+                return
+            self.edit_guard_code.clear()
+            self.btn_guard_set.setText(i18n.tr("guard.set_password"))
+            self.lbl_guard_recovery.setText(
+                i18n.tr("guard.recovery", code=result["recovery"])
+            )
+            self.lbl_guard_recovery.setVisible(True)
+            self.lbl_guard_totp_status.setText(i18n.tr("guard.totp_confirmed"))
+            self.lbl_guard_action.setText(i18n.tr("guard.saved_ok"))
+            try:
+                from nemoguard import autostart as guard_autostart
+
+                guard_autostart.install()
+            except Exception:  # noqa: BLE001
+                pass
+            self._refresh_guard_status()
+            return
+        if len(p1.strip()) < guard_auth.MIN_PASSWORD_LEN:
+            QMessageBox.warning(
+                self, i18n.tr("guard.password_box"), i18n.tr("guard.err_short")
+            )
+            return
+        if p1 != p2:
+            QMessageBox.warning(self, i18n.tr("guard.password_box"), i18n.tr("guard.err_mismatch"))
+            return
+        if guard_auth.is_configured():
+            ans = QMessageBox.question(
+                self,
+                i18n.tr("guard.password_box"),
+                i18n.tr("guard.replace_confirm"),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        try:
+            result = guard_auth.prepare_setup(p1)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(
+                self, i18n.tr("guard.password_box"), i18n.tr("guard.err_set", msg=str(exc))
+            )
+            return
+        self.edit_guard_pass.clear()
+        self.edit_guard_pass2.clear()
+        self.edit_guard_code.clear()
+        self.lbl_guard_recovery.setVisible(False)
+        self.lbl_guard_totp_status.setText("")
+        self._guard_fill_totp(result["totp_secret"])
+        self.btn_guard_set.setText(i18n.tr("guard.confirm_totp"))
+        self.lbl_guard_action.setText(i18n.tr("guard.confirm_step"))
+        self._refresh_guard_status()
+
+    def _guard_fill_totp(self, secret: str, now_code: str | None = None) -> None:
+        from nemoguard import qr as guard_qr, totp as guard_totp
+
+        text = i18n.tr("guard.totp_key", secret=guard_totp.pretty_secret(secret))
+        if now_code:
+            text += "\n" + i18n.tr("guard.totp_now", code=now_code)
+        self.lbl_guard_totp.setText(text)
+        self.lbl_guard_totp.setVisible(True)
+        try:
+            pix = QPixmap()
+            pix.loadFromData(guard_qr.qr_png(guard_totp.provisioning_uri(secret)), "PNG")
+        except Exception as exc:  # noqa: BLE001
+            self.lbl_guard_qr.setVisible(False)
+            self.lbl_guard_totp_status.setText(i18n.tr("guard.qr_error", msg=str(exc)))
+            return
+        self.lbl_guard_qr.setPixmap(pix)
+        self.lbl_guard_qr.setVisible(True)
+
+    def _guard_show_totp(self) -> None:
+        from nemoguard import auth as guard_auth, totp as guard_totp
+
+        secret = guard_auth.totp_secret()
+        if not secret:
+            self.lbl_guard_totp.setText(i18n.tr("guard.totp_missing"))
+            self.lbl_guard_totp.setVisible(True)
+            self.lbl_guard_qr.setVisible(False)
+            return
+        now_code = guard_totp.code_at(secret, int(time.time() // guard_totp.PERIOD))
+        self.lbl_guard_totp_status.setText("")
+        self._guard_fill_totp(secret, now_code)
+
+    def _guard_check_code(self) -> None:
+        from nemoguard import auth as guard_auth
+
+        if guard_auth.verify_totp(self.edit_guard_code.text()):
+            self.lbl_guard_totp_status.setText(i18n.tr("guard.code_ok"))
+        else:
+            self.lbl_guard_totp_status.setText(i18n.tr("guard.code_bad"))
+
+    def _guard_lock_now(self) -> None:
+        from nemoguard import client as guard_client
+
+        ans = QMessageBox.question(
+            self,
+            i18n.tr("guard.lock_title"),
+            i18n.tr("guard.lock_confirm"),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        _ok, message = guard_client.request_lock(source="gui", reason="кнопка в настройках")
+        self.lbl_guard_action.setText(message)
+        self._refresh_guard_status()
+
     # ------------------------------------------------- обновления/диагностика
     def _set_update_buttons(self, enabled: bool) -> None:
         if enabled and self._update_applying:
@@ -3194,6 +4083,9 @@ class SettingsDialog(QDialog):
         self.chk_wake.setChecked(cfg.voice.wake_word.enabled)
         self.cb_wake_engine.setCurrentText(cfg.voice.wake_word.engine)
         self.edit_wake_words.setText(", ".join(cfg.voice.wake_word.words))
+        self._select_by_data(self.cb_stt_engine, str(cfg.voice.stt.engine or "auto").lower())
+        self.chk_voiceid.setChecked(bool(cfg.voice.voice_id.enabled))
+        self._refresh_voiceid_status()
         rt = cfg.voice.realtime
         self.chk_realtime.setChecked(rt.enabled)
         self.cb_rt_provider.setCurrentText(rt.provider)
@@ -3205,6 +4097,23 @@ class SettingsDialog(QDialog):
         self.chk_rt_wake.setChecked(rt.wake_activates)
         self.chk_rt_fallback.setChecked(rt.offline_fallback)
         self.chk_barge.setChecked(cfg.voice.barge_in)
+        gm = cfg.game_mode
+        self.edit_game_toggle.setText(gm.toggle_hotkey)
+        self.edit_game_translate.setText(gm.translate_hotkey)
+        self._select_by_data(self.cb_game_lang, str(gm.translate_to or "auto"))
+        self.chk_game_boost.setChecked(bool(gm.boost))
+        self.chk_game_avatar.setChecked(bool(gm.stop_avatar))
+        self.chk_game_live.setChecked(bool(gm.live_translate))
+        self.chk_game_refine.setChecked(bool(getattr(gm, "ai_refine", True)))
+        try:
+            from nemus.core import game_mode as game_state
+
+            game_active = game_state.is_active()
+        except Exception:  # noqa: BLE001
+            game_active = False
+        self.lbl_game_state.setText(
+            i18n.tr("game.state_on" if game_active else "game.state_off")
+        )
         self.cb_perm.setCurrentText(cfg.tools.permission_mode)
         self.edit_auto_allow.setText(", ".join(cfg.tools.auto_allow))
         self.edit_workspace.setText(cfg.tools.workspace)
@@ -3357,6 +4266,8 @@ class SettingsDialog(QDialog):
         ]
         if words:
             cfg.voice.wake_word.words = words
+        cfg.voice.stt.engine = str(self.cb_stt_engine.currentData() or "auto")
+        cfg.voice.voice_id.enabled = self.chk_voiceid.isChecked()
         rt = cfg.voice.realtime
         rt.enabled = self.chk_realtime.isChecked()
         rt.provider = self.cb_rt_provider.currentText()
@@ -3368,6 +4279,19 @@ class SettingsDialog(QDialog):
         rt.wake_activates = self.chk_rt_wake.isChecked()
         rt.offline_fallback = self.chk_rt_fallback.isChecked()
         cfg.voice.barge_in = self.chk_barge.isChecked()
+        gm = cfg.game_mode
+        gm.toggle_hotkey = self.edit_game_toggle.text().strip() or gm.toggle_hotkey
+        gm.translate_hotkey = (
+            self.edit_game_translate.text().strip() or gm.translate_hotkey
+        )
+        gm.translate_to = str(self.cb_game_lang.currentData() or "auto")
+        if hasattr(cfg, "translate"):
+            cfg.translate.hotkey = gm.translate_hotkey
+            cfg.translate.target_lang = gm.translate_to
+        gm.boost = self.chk_game_boost.isChecked()
+        gm.stop_avatar = self.chk_game_avatar.isChecked()
+        gm.live_translate = self.chk_game_live.isChecked()
+        gm.ai_refine = self.chk_game_refine.isChecked()
         cfg.tools.permission_mode = self.cb_perm.currentText()
         auto = [w.strip() for w in self.edit_auto_allow.text().split(",") if w.strip()]
         cfg.tools.auto_allow = auto
@@ -3452,7 +4376,11 @@ class SettingsDialog(QDialog):
         preview = getattr(self, "_preview_worker", None)
         if preview is not None and preview.isRunning():
             preview.cancel()
+        voiceid = getattr(self, "_voiceid_worker", None)
+        if voiceid is not None and voiceid.isRunning():
+            voiceid.cancel()
         names = (
+            "_voiceid_worker",
             "_voices_worker",
             "_preview_worker",
             "_mcp_probe_worker",

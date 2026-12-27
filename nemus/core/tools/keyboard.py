@@ -139,6 +139,27 @@ class MediaControlTool(Tool):
             return ToolResult.failure(f"Не удалось изменить громкость: {exc}")
 
 
+def risky_reason(
+    key: str = "", keys: list[str] | None = None, text: str = "", **_: object
+) -> str:
+    """Причина спросить подтверждение перед нажатием или пустая строка."""
+    if text:
+        return ""
+    from nemus.core.tools import screen as _screen
+
+    raw = keys if keys else key
+    combo = _screen._normalize_combo(raw)
+    if not combo:
+        return ""
+    if combo in _screen._RISKY_KEYS:
+        return f"нажатие {combo} может закрыть окно или удалить данные"
+    if combo in _screen._SUBMIT_KEYS:
+        why = _screen._enter_would_send()
+        if why:
+            return f"Enter в {why} может отправить или опубликовать набранный текст"
+    return ""
+
+
 class PressKeyTool(Tool):
     name = "press_key"
     description = (
@@ -185,7 +206,24 @@ class PressKeyTool(Tool):
 
             valid = set(pyautogui.KEYBOARD_KEYS)
             if text:
+                from nemus.utils.redact import looks_like_card_number
+
                 value = str(text)
+                try:
+                    from nemus.core import uia as _uia
+
+                    if _uia.focused_is_secret_field():
+                        return ToolResult.failure(
+                            "Фокус в поле пароля, PIN, CVV или номера карты — не ввожу "
+                            "туда текст. Попроси пользователя ввести это самому."
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
+                if looks_like_card_number(value):
+                    return ToolResult.failure(
+                        "Текст похож на номер банковской карты — не ввожу его. "
+                        "Попроси пользователя ввести номер самому."
+                    )
                 # pyautogui.typewrite теряет кириллицу (нет кодов клавиш) —
                 # нелатинский текст вставляем через буфер обмена.
                 if value.isascii():

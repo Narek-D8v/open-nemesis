@@ -15,13 +15,14 @@ from nemus.voice.audio import AudioConfig, EnergyVAD, Recorder, block_rms
 from nemus.voice.audio_dsp import AudioCleaner  # noqa: F401 (реэкспорт)
 from nemus.voice.noise import create_noise_reducer
 from nemus.voice.params import SAMPLE_RATE, VAD_SILENCE_MS, VAD_THRESHOLD
-from nemus.voice.stt import STTEngine, build_hotwords
+from nemus.voice.stt import STTChain
 from nemus.voice.tts import TTSEngine, resolve_openai_key
 from nemus.voice.wakeword import (
     VoskWakeWord,
     download_model,
     model_available,
     normalize_words,
+    strip_wake_prefix,
 )
 
 OnText = Callable[[str], None]
@@ -36,6 +37,8 @@ _BARGE_RMS = 0.12
 _BARGE_HOLD_BLOCKS = 3
 #: сколько секунд после окончания TTS не слушать — дать эху затихнуть
 _TTS_SETTLE_S = 0.3
+#: сколько секунд ждать начала речи после слова активации
+_WAIT_SPEECH_S = 6.0
 
 
 def _tts_busy(tts: Any) -> bool:
@@ -60,6 +63,7 @@ class VoiceManager:
         busy: OnBusy = None,
         owner: str = "",
         respect_manual: bool = False,
+        require_wake: bool = False,
     ) -> None:
         self.config = config
         self.on_text = on_text
@@ -77,6 +81,9 @@ class VoiceManager:
         self._owner = owner or f"voice-{__import__('os').getpid()}"
         #: True у фонового демона: замолкать, пока микрофон занят вручную
         self._respect_manual = respect_manual
+        #: True у демона: команду пишем только после слова активации;
+        #: False — обычный режим «Слушать», где оно необязательно
+        self.require_wake = require_wake
         #: локальный Voice ID: пускает к STT только голос владельца
         self._voiceid: Any = None
         if not wake_only:
@@ -100,13 +107,8 @@ class VoiceManager:
         self.vad = EnergyVAD(threshold=VAD_THRESHOLD, silence_ms=VAD_SILENCE_MS)
         self.stt = None
         if not wake_only:
-            self.stt = STTEngine(
-                model=config.voice.stt.model,
-                language=config.voice.stt.language,
-                device=config.voice.stt.device,
-                beam_size=config.voice.stt.beam_size,
-                hotwords=build_hotwords(config),
-            )
+            self.stt = STTChain(config)
+            logger.info(f"STT: {self.stt.description}")
         self.tts = None
         if not wake_only:
             tts_cfg = config.voice.tts
@@ -122,12 +124,26 @@ class VoiceManager:
         self._thread: threading.Thread | None = None
         self._running = False
         self._wakeword: VoskWakeWord | None = None
+        #: отдельный STT для проверки слабых совпадений в wake_only
+        self._weak_stt: STTChain | None = None
+        #: команда, сказанная в одной фразе с именем (забирает приложение)
+        self.last_wake_command = ""
         self._last_wake = 0.0
+        self._mic_warned = False
+        #: ручной запуск записи (push-to-talk), даже без слова активации
+        self._manual_wake = threading.Event()
 
     @property
     def wake_only(self) -> bool:
         """True — менеджер только слушает слово активации (без записи команд)."""
         return self._wake_only
+
+    def trigger_listen(self) -> bool:
+        """Push-to-talk: начать запись сразу, не дожидаясь слова активации."""
+        if not self._running or self._wake_only:
+            return False
+        self._manual_wake.set()
+        return True
 
     # ------------------------------------------------------------------- state
     def start(self) -> bool:
@@ -138,6 +154,12 @@ class VoiceManager:
             return False
         if self._wake_only and self._wakeword is None:
             logger.warning("Wake-слушатель не нужен: модель слова активации недоступна.")
+            return False
+        if self.require_wake and self._wakeword is None:
+            logger.warning(
+                "Голосовой режим не запущен: нет модели слова активации "
+                "(voice.wake_word)."
+            )
             return False
         self._running = True
         self._thread = threading.Thread(target=self._loop, daemon=True)
@@ -218,8 +240,29 @@ class VoiceManager:
         self.on_state(AssistState.IDLE)
         try:
             while self._running:
+                # push-to-talk: ручной запуск записи в обход слова активации
+                if self._manual_wake.is_set():
+                    self._manual_wake.clear()
+                    if self._running and not self._wake_only:
+                        if self._busy is None or not self._busy():
+                            self._record_command()
+                            continue
                 if self._wakeword is not None:
-                    block = self.recorder.read_block()
+                    try:
+                        block = self.recorder.read_block()
+                    except TimeoutError:
+                        if not self._mic_warned:
+                            self._mic_warned = True
+                            logger.warning(
+                                "Микрофон не отдаёт звук — wake word не слышит."
+                            )
+                        continue
+                    except RuntimeError:
+                        # Поток закрыли при остановке/перезапуске — штатный выход.
+                        if not self._running:
+                            break
+                        raise
+                    self._mic_warned = False
                     # правило «один активный слушатель»: пока микрофон включён
                     # вручную (или идёт пауза после него), фон молчит
                     if self._wake_only or self._respect_manual:
@@ -228,24 +271,115 @@ class VoiceManager:
                         if not mic_guard.wake_allowed(self._owner):
                             continue
                     self._report_amplitude(block)
+                    # ответ ещё готовится/звучит: не слушаем собственный голос
+                    if not self._wake_only and (
+                        (self._busy is not None and self._busy())
+                        or (self.tts is not None and _tts_busy(self.tts))
+                    ):
+                        continue
                     clean = self.cleaner.clean(block)
                     pcm = clean.astype(np.int16).tobytes()
-                    if self._wakeword.feed(pcm):
-                        self._handle_wake()
-                    # В режиме wake_only после срабатывания не нужно сразу
-                    # запускать запись команды — app сам запустит Realtime.
+                    triggered = self._wakeword.feed(pcm)
+                    weak_text = ""
+                    if not triggered:
+                        weak_pcm = b""
+                        take_weak = getattr(
+                            self._wakeword, "take_weak_utterance", None
+                        )
+                        if callable(take_weak):
+                            try:
+                                weak_pcm = take_weak() or b""
+                            except Exception:  # noqa: BLE001
+                                weak_pcm = b""
+                        if weak_pcm:
+                            weak_text = self._verify_weak_wake(weak_pcm) or ""
+                            triggered = bool(weak_text)
                     if self._wake_only:
+                        # в wake_only после срабатывания app сам запустит Realtime
+                        if triggered:
+                            command = ""
+                            if weak_text:
+                                command = strip_wake_prefix(
+                                    weak_text, self._wake_words()
+                                ).strip()
+                            else:
+                                wake = self._wakeword
+                                if not bool(
+                                    getattr(wake, "last_wake_only", False)
+                                ):
+                                    command = self._transcribe_wake_utterance(wake)
+                            self.last_wake_command = command
+                            if not self._handle_wake():
+                                self.last_wake_command = ""
                         continue
+                    if self.require_wake:
+                        # фоновая служба: без слова активации команду не пишем
+                        if triggered:
+                            # «Немуся, сверни окна» одной фразой: звук фразы
+                            # уже сохранён, распознаем его точным STT
+                            wake = self._wakeword
+                            command = ""
+                            wake_only = False
+                            pcm = b""
+                            if weak_text:
+                                command = strip_wake_prefix(
+                                    weak_text, self._wake_words()
+                                ).strip()
+                                wake_only = not command
+                            else:
+                                command = str(
+                                    getattr(wake, "last_command", "") or ""
+                                ).strip()
+                                wake_only = bool(
+                                    getattr(wake, "last_wake_only", False)
+                                )
+                                take = getattr(wake, "take_utterance", None)
+                                if (
+                                    not command
+                                    and not wake_only
+                                    and callable(take)
+                                ):
+                                    try:
+                                        pcm = take() or b""
+                                    except Exception:  # noqa: BLE001
+                                        pcm = b""
+                            if command or pcm:
+                                # команда уже есть или её надо распознать из
+                                # той же фразы — подтверждение не нужно
+                                if not self._handle_wake(ack=False) or not self._running:
+                                    continue
+                                if command:
+                                    self._dispatch_command(command)
+                                else:
+                                    self._dispatch_audio(
+                                        pcm, ack_if_wake_only=True
+                                    )
+                            else:
+                                # только слово активации: отвечаем случайным
+                                # «Слушаю» и затем записываем команду
+                                if self._handle_wake(ack=True) and self._running:
+                                    self._record_command()
+                        continue
+                    # обычный режим «Слушать»: слово активации необязательно
+                    if triggered:
+                        self._handle_wake()
+                    self._record_command()
                 # В wake_only режиме без wakeword нечего делать — просто ждём
                 if self._wake_only:
                     continue
                 # ответ ещё готовится/звучит: не записываем собственный голос
-                if self._busy is not None and self._busy():
+                if (self._busy is not None and self._busy()) or (
+                    self.tts is not None and _tts_busy(self.tts)
+                ):
                     time.sleep(0.1)
                     continue
                 self._record_command()
-        except Exception:  # noqa: BLE001
-            logger.exception("Сбой голосового цикла")
+        except Exception as exc:  # noqa: BLE001
+            # закрытие потока при остановке — не авария
+            if self._running:
+                logger.exception("Сбой голосового цикла")
+            else:
+                logger.debug(f"Голосовой цикл завершён: {exc}")
         finally:
             self.recorder.close()
             try:
@@ -254,59 +388,267 @@ class VoiceManager:
                 pass
             self._running = False
 
-    def _handle_wake(self) -> None:
-        """Реакция на слово активации: либо диалог (on_wake), либо запись команды."""
+    def _handle_wake(self, ack: bool = True) -> bool:
+        """Реакция на слово активации. True — сработало (не дребезг).
+
+        ``ack=False`` — команда уже сказана вместе со словом активации,
+        лишнее «Слушаю» не нужно.
+        """
         now = time.monotonic()
         if now - self._last_wake < 1.5:  # антидребезг
-            return
+            return False
         self._last_wake = now
+        logger.info("Wake word: сработало слово активации")
         if self._wakeword is not None:
             self._wakeword.reset()
-        if self.on_wake is not None:
+        if ack and self.on_wake is not None:
             # приложение само решит: облачный Realtime или локальный диалог
             try:
                 self.on_wake()
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"Ошибка обработки слова активации: {exc}")
-        else:
+        return True
+
+    def _dispatch_command(self, text: str) -> None:
+        """Отдаёт команду, распознанную вместе со словом активации."""
+        text = (text or "").strip()
+        if not text:
+            return
+        self.on_state(AssistState.THINKING)
+        logger.info(f"Команда вместе со словом активации: {text}")
+        try:
+            self.on_text(text)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Ошибка обработки голосовой команды: {exc}")
+        finally:
+            self.on_state(AssistState.IDLE)
+
+    def _wake_words(self) -> list[str]:
+        return list(
+            getattr(getattr(self.config.voice, "wake_word", None), "words", None)
+            or []
+        )
+
+    def take_wake_command(self) -> str:
+        """Забирает команду, сказанную вместе с именем (для приложения)."""
+        command = self.last_wake_command
+        self.last_wake_command = ""
+        return command
+
+    def _stt_for_wake_check(self) -> STTChain | None:
+        """STT для проверки слабого совпадения и команды в одной фразе."""
+        if self.stt is not None:
+            return self.stt
+        if self._weak_stt is None:
+            try:
+                self._weak_stt = STTChain(self.config)
+                logger.info(
+                    f"Wake word: STT для проверки: {self._weak_stt.description}"
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Wake word: STT для проверки недоступен: {exc}")
+                return None
+        return self._weak_stt
+
+    def _verify_weak_wake(self, pcm: bytes) -> str | None:
+        """Подтверждает шёпот/слабое совпадение точным STT.
+
+        Грамматика Vosk ловит шёпот, но полная расшифровка Vosk часто пишет
+        «у себя» вместо «Немуся». Тогда звук уходит в STT: если текст
+        начинается с имени активации, срабатывание принято.
+        """
+        if not pcm or len(pcm) < SAMPLE_RATE * 2 * 0.25:
+            return None
+        stt = self._stt_for_wake_check()
+        if stt is None:
+            return None
+        try:
+            audio = np.frombuffer(pcm, dtype=np.int16)
+            raw = (stt.transcribe(audio) or "").strip()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Wake word: проверка STT не удалась: {exc}")
+            return None
+        cleaned = strip_wake_prefix(raw, self._wake_words()).strip() if raw else ""
+        if raw and cleaned != raw:
+            logger.info(
+                f"Wake word: слабое совпадение подтверждено STT: «{raw}»"
+            )
+            return raw
+        logger.info(
+            f"Wake word: слабое совпадение отклонено STT: «{raw or '—'}»"
+        )
+        return None
+
+    def _transcribe_wake_utterance(self, wake: Any) -> str:
+        """Распознаёт команду, сказанную в одной фразе с именем."""
+        take = getattr(wake, "take_utterance", None)
+        if not callable(take):
+            return ""
+        try:
+            pcm = take() or b""
+        except Exception:  # noqa: BLE001
+            pcm = b""
+        if not pcm:
+            return ""
+        stt = self._stt_for_wake_check()
+        if stt is None:
+            return ""
+        try:
+            audio = np.frombuffer(pcm, dtype=np.int16)
+            raw = (stt.transcribe(audio) or "").strip()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Wake word: команда не распознана: {exc}")
+            return ""
+        if not raw:
+            return ""
+        cleaned = strip_wake_prefix(raw, self._wake_words()).strip()
+        if cleaned == raw:
+            return ""
+        logger.info(f"Wake word: команда вместе с именем: «{raw}»")
+        return cleaned
+
+    def _clean_command(self, text: str) -> str:
+        """Снимает слово активации с начала фразы."""
+        from nemus.voice.wakeword import strip_wake_prefix
+
+        raw = (text or "").strip()
+        if not raw:
+            return ""
+        cleaned = strip_wake_prefix(raw, self._wake_words()).strip()
+        return cleaned if cleaned != raw else raw
+
+    def _fire_wake_ack(self) -> None:
+        """Сообщает наружу, что прозвучало только слово активации."""
+        if self.on_wake is None:
+            return
+        try:
+            self.on_wake()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Ошибка обработки слова активации: {exc}")
+
+    def _dispatch_audio(
+        self, pcm: bytes, ack_if_wake_only: bool = False
+    ) -> None:
+        """Команда, сказанная вместе со словом активации: точный STT по звуку."""
+        audio = np.frombuffer(pcm, dtype=np.int16)
+        if audio.size < SAMPLE_RATE * 0.3 or self.stt is None:
+            if ack_if_wake_only:
+                self._fire_wake_ack()
             self._record_command()
+            return
+        gate = self._voiceid
+        if gate is not None and not gate.accept(audio):
+            logger.info("Voice ID: голос не владельца — команда пропущена.")
+            return
+        self.on_state(AssistState.LISTENING)
+        started = time.monotonic()
+        text = ""
+        try:
+            text = self.stt.transcribe(audio) or ""
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Ошибка распознавания речи: {exc}")
+        text = self._clean_command(text)
+        if text and not any("а" <= ch.lower() <= "я" or ch.lower() == "ё" for ch in text):
+            # чужой язык (хинди, английский и т.п.) — это не команда, а
+            # случайное срабатывание на чужую речь
+            logger.info(f"Распознано не по-русски: «{text}» — пропускаю.")
+            self.on_state(AssistState.IDLE)
+            return
+        if not text:
+            # услышали только слово активации — отвечаем «Слушаю» и
+            # ждём команду отдельно
+            self.on_state(AssistState.IDLE)
+            logger.info("Слово активации без команды — слушаю дальше.")
+            if ack_if_wake_only:
+                self._fire_wake_ack()
+            self._record_command()
+            return
+        logger.info(
+            f"Распознано за {time.monotonic() - started:.2f} с: {text} (вместе со словом активации)"
+        )
+        self.on_state(AssistState.THINKING)
+        try:
+            self.on_text(text)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Ошибка обработки голосовой команды: {exc}")
+        finally:
+            self.on_state(AssistState.IDLE)
 
     def _record_command(self) -> None:
         """Записывает речь до паузы, распознаёт и отдаёт текст."""
+        # если ассистент ещё говорит, не начинаем запись и не сбрасываем VAD:
+        # иначе начало команды попадёт под эхо озвучки
+        wait_until = time.monotonic() + 20.0
+        while (
+            self._running
+            and self.tts is not None
+            and _tts_busy(self.tts)
+            and time.monotonic() < wait_until
+        ):
+            time.sleep(0.05)
+        if not self._running:
+            return
         self.on_state(AssistState.LISTENING)
         self.vad.reset()
         audio_blocks: list[np.ndarray] = []
         block_ms = self.recorder.config.block_ms
-        max_wait_blocks = max(1, int(3000 / block_ms))  # ждём начала речи до 3 с
+        max_wait_blocks = max(1, int(_WAIT_SPEECH_S * 1000 / block_ms))
+        # общий предел записи: зависший TTS/микрофон не должен навсегда оставить «слушаю»
+        deadline = time.monotonic() + 30.0
         completed = False
         aborted_busy = False
         barge_blocks = 0
+        barge_audio: list[np.ndarray] = []
+        barged_in = False
         seen_tts = False
         settle_until = 0.0
         try:
             while self._running:
+                if time.monotonic() > deadline:
+                    break
                 # ассистент снова занят (или заговорил) — не пишем его голос
                 if self._busy is not None and self._busy():
                     aborted_busy = True
                     audio_blocks = []
                     break
-                block = self.recorder.read_block()
+                try:
+                    block = self.recorder.read_block()
+                except TimeoutError:
+                    continue
+                except RuntimeError:
+                    if not self._running:
+                        break
+                    raise
                 self._report_amplitude(block)
                 block = self.cleaner.clean(block)
                 # пока ассистент говорит — только следим за перебиванием
                 if self.tts is not None and _tts_busy(self.tts):
                     seen_tts = True
                     settle_until = 0.0
-                    if self.barge_in and block_rms(block) >= _BARGE_RMS:
+                    if not barged_in and self.barge_in and block_rms(block) >= _BARGE_RMS:
                         barge_blocks += 1
+                        barge_audio.append(block)
                         if barge_blocks >= _BARGE_HOLD_BLOCKS:
                             self.tts.stop()
                             self.vad.reset()
-                            audio_blocks = []
+                            # не теряем начало команды, которое перебило ответ
+                            audio_blocks = list(barge_audio)
+                            for blk in audio_blocks:
+                                self.vad.feed(blk, block_ms)
+                            barge_audio = []
                             barge_blocks = 0
-                    else:
+                            barged_in = True
+                            seen_tts = False
+                            settle_until = 0.0
+                    elif not barged_in:
                         barge_blocks = 0
+                        barge_audio = []
                     continue
+                # после barge-in эхо не ждём: команда уже пошла
+                if barged_in:
+                    barged_in = False
+                    seen_tts = False
+                    settle_until = 0.0
                 # только что закончили озвучку: хвост эха в STT не берём
                 if seen_tts:
                     if settle_until == 0.0:
@@ -328,7 +670,8 @@ class VoiceManager:
         finally:
             # THINKING ставим только если действительно поймали речь и ещё не остановлены
             if aborted_busy:
-                pass
+                # прервано речью ассистента: «слушаю» не должно залипнуть
+                self.on_state(AssistState.IDLE)
             elif completed and self._running and audio_blocks:
                 self.on_state(AssistState.THINKING)
             else:
@@ -343,14 +686,37 @@ class VoiceManager:
             # чужой голос (ТВ, видео, другой человек) не уходит в STT
             self.on_state(AssistState.IDLE)
             return
+        started = time.monotonic()
         try:
-            # дать STT модели прогрузиться
-            text = self.stt.transcribe(audio)
+            text = self.stt.transcribe(audio) if self.stt is not None else ""
             if text:
-                logger.info(f"Распознано: {text}")
+                # STT иногда повторяет в команде слово активации («Нимус,
+                # сверни окна») — снимаем его, чтобы агент видел чистую команду
+                try:
+                    cleaned = strip_wake_prefix(text, self._wake_words()).strip()
+                    text = cleaned
+                except Exception:  # noqa: BLE001
+                    pass
+            if text:
+                lang = str(getattr(self.stt, "language", "ru") or "").lower()
+                if lang == "ru" and not any(
+                    "а" <= ch.lower() <= "я" or ch.lower() == "ё" for ch in text
+                ):
+                    # облачный STT иногда отвечает чужим алфавитом — не
+                    # отдаём такое агенту
+                    logger.info(
+                        f"Распознано не по-русски: «{text[:60]}» — пропускаю."
+                    )
+                    text = ""
+            if text:
+                logger.info(
+                    f"Распознано за {time.monotonic() - started:.2f} с: {text}"
+                )
                 self.on_text(text)
             else:
                 logger.info("Пустая расшифровка.")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Ошибка распознавания речи: {exc}")
         finally:
             # сбой STT или обработчика текста также снимает «Думаю…»
             self.on_state(AssistState.IDLE)

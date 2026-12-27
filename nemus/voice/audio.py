@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import dataclass
 
 import numpy as np
 import sounddevice as sd
 
+from nemus.utils.logger import logger
 from nemus.voice.params import BLOCK_MS, SAMPLE_RATE
 
 
@@ -104,23 +106,57 @@ class Recorder:
         self._stream: sd.InputStream | None = None
         self._lock = threading.Lock()
 
+    #: сколько секунд ждать звук от микрофона, прежде чем считать поток зависшим
+    READ_TIMEOUT = 5.0
+
     def read_block(self) -> np.ndarray:
-        """Блокирующее чтение одного блока звука."""
+        """Чтение одного блока звука без вечного ожидания.
+
+        Раньше ``stream.read()`` мог заблокироваться навсегда (микрофон
+        отключили/усыпили), и голосовой цикл застревал в состоянии «слушаю».
+        Теперь ждём не дольше READ_TIMEOUT и бросаем TimeoutError.
+        """
         stream = self._stream
         if stream is None:
             raise RuntimeError("Поток не открыт. Используй open().")
-        block, _ = stream.read(self.config.blocksize)
-        return np.asarray(block).reshape(-1)
+        need = self.config.blocksize
+        deadline = time.monotonic() + self.READ_TIMEOUT
+        while True:
+            if self._stream is not stream:
+                raise RuntimeError("Поток закрыт.")
+            try:
+                avail = int(getattr(stream, "read_available", 0) or 0)
+            except Exception:  # noqa: BLE001
+                avail = 0
+            if avail >= need:
+                block, _ = stream.read(need)
+                return np.asarray(block).reshape(-1)
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Микрофон не отдаёт звук")
+            time.sleep(0.004)
 
     def open(self) -> None:
         with self._lock:
             if self._stream is not None:
                 return
+            from nemus.voice.voiceid import pick_input_device
+
+            device = pick_input_device()
+            try:
+                name = (
+                    str(sd.query_devices(device).get("name") or "микрофон")
+                    if device is not None
+                    else "системный ввод"
+                )
+            except Exception:  # noqa: BLE001
+                name = "микрофон"
+            logger.info(f"Микрофон: {name}")
             stream = sd.InputStream(
                 samplerate=self.config.sample_rate,
                 channels=self.config.channels,
                 dtype="int16",
                 blocksize=self.config.blocksize,
+                device=device,
             )
             stream.start()
             self._stream = stream

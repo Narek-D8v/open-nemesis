@@ -121,6 +121,18 @@ class OpenApplicationTool(Tool):
         "explorer": "explorer",
         "notepad": "notepad",
         "calc": "calc",
+        "хром": "chrome",
+        "chrome": "chrome",
+        "гугл хром": "chrome",
+        "google chrome": "chrome",
+        "эдж": "msedge",
+        "edge": "msedge",
+        "microsoft edge": "msedge",
+        "опера": "opera",
+        "opera": "opera",
+        "файрфокс": "firefox",
+        "firefox": "firefox",
+        "яндекс браузер": "browser",
     }
     _COMMON_DIRS = [
         os.path.expandvars(r"%LOCALAPPDATA%\Programs"),
@@ -193,7 +205,10 @@ class OpenApplicationTool(Tool):
         aumid = self._find_uwp(target)
         if aumid:
             try:
-                subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{aumid}"])
+                subprocess.Popen(
+                    ["explorer.exe", f"shell:AppsFolder\\{aumid}"],
+                    creationflags=CREATE_NO_WINDOW,
+                )
                 return ToolResult.success(f"Открываю: {target}")
             except Exception as exc:  # noqa: BLE001
                 tried.append(f"uwp({exc})")
@@ -207,18 +222,46 @@ class OpenApplicationTool(Tool):
             except Exception as exc:  # noqa: BLE001
                 tried.append(f"common({exc})")
 
-        # 7) системная оболочка «start»
-        try:
-            subprocess.Popen(["cmd", "/c", "start", "", target], shell=False)
-            return ToolResult.success(f"Открываю: {target}")
-        except Exception as exc:  # noqa: BLE001
-            tried.append(f"start({exc})")
+        # 7) запись из реестра App Paths (например, «winword»)
+        reg = self._find_app_paths(target)
+        if reg:
+            try:
+                os.startfile(reg)  # type: ignore[attr-defined]  # noqa: S606
+                return ToolResult.success(f"Открываю: {reg}")
+            except Exception as exc:  # noqa: BLE001
+                tried.append(f"app_paths({exc})")
 
+        # «cmd /c start» для неизвестного имени не используем: он всегда
+        # возвращает «успех», а Windows показывает окно «Не удалось найти…»
         detail = "; ".join(tried) if tried else "стратегии не сработали"
         return ToolResult.failure(
             f"Не удалось открыть «{target}». Пробовал: {detail}. "
             f"Проверьте точное имя приложения или укажите полный путь к .exe/.lnk."
         )
+
+    @staticmethod
+    def _find_app_paths(name: str) -> str | None:
+        """Ищет приложение в реестре Windows (App Paths)."""
+        if sys.platform != "win32":
+            return None
+        try:
+            import winreg  # noqa: PLC0415
+
+            for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                key_path = (
+                    r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\\"
+                    f"{name}.exe"
+                )
+                try:
+                    with winreg.OpenKey(root, key_path) as key:
+                        value, _ = winreg.QueryValueEx(key, "")
+                        if value and os.path.exists(str(value)):
+                            return str(value)
+                except OSError:
+                    continue
+        except Exception:  # noqa: BLE001
+            return None
+        return None
 
     @staticmethod
     def _looks_like_uri(t: str) -> bool:
@@ -251,7 +294,12 @@ class OpenApplicationTool(Tool):
         for root in roots:
             if not os.path.isdir(root):
                 continue
-            for dirpath, _dirs, files in os.walk(root):
+            for dirpath, dirs, files in os.walk(root):
+                # ярлыки из «Автозагрузки» не открывают приложение по просьбе:
+                # там могут быть чужие скрипты запуска (например, Немуси)
+                dirs[:] = [
+                    d for d in dirs if d.lower() not in ("startup", "автозагрузка")
+                ]
                 for fname in files:
                     if not fname.lower().endswith((".lnk", ".appref-ms")):
                         continue

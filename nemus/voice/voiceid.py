@@ -5,13 +5,13 @@
 fbank, Hamming, CMN), модель даёт 256-мерный вектор; голоса сравниваются по
 косинусной близости.
 
-Во время настройки владелец произносит 3 фразы — сохраняется средний
+Во время настройки владелец произносит 8 фраз — сохраняется средний
 отпечаток и порог, откалиброванный по сходству этих фраз. Если профиль есть,
 команды с чужим голосом (телевизор, видео, другой человек) не уходят в STT.
 
 Команды::
 
-    python -m nemus.voice.voiceid enroll          # записать 3 фразы с микрофона
+    python -m nemus.voice.voiceid enroll          # записать 8 фраз с микрофона
     python -m nemus.voice.voiceid test file.wav   # проверить запись
     python -m nemus.voice.voiceid status
     python -m nemus.voice.voiceid remove
@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -57,6 +58,59 @@ def _resolve(path: str | Path) -> Path:
         p = PROJECT_ROOT / p
     return p
 
+
+def pick_input_device() -> int | None:
+    """Выбирает настоящий микрофон для записи.
+
+    В Windows устройством ввода по умолчанию часто оказывается «Стерео микшер»
+    или другой виртуальный драйвер: он отдаёт тишину, пока играет звук.
+    Ищем реальный микрофон (Realtek, USB-микрофон и т. п.), а если не нашли —
+    возвращаем None, чтобы sounddevice использовал системный ввод.
+    """
+    try:
+        import sounddevice as sd
+
+        devices = sd.query_devices()
+        hostapis = sd.query_hostapis()
+        default = sd.default.device
+        default_in = int(default[0]) if isinstance(default, (list, tuple)) and default else -1
+    except Exception:  # noqa: BLE001
+        return None
+    bad_words = (
+        "стерео микшер", "stereo mix", "микшер", "mix", "loopback", "переназнач",
+        "what u hear", "virtual", "cable", "wave", "первичный драйвер",
+    )
+    best: tuple[int, int] | None = None
+    for index, dev in enumerate(devices):
+        try:
+            if int(dev.get("max_input_channels") or 0) <= 0:
+                continue
+            name = str(dev.get("name") or "").lower()
+            if any(word in name for word in bad_words):
+                continue
+            host = str(hostapis[int(dev.get("hostapi") or 0)].get("name") or "")
+            # MME и DirectSound сами переводят частоту в 16 кГц; WASAPI
+            # на части устройств не открывается с нужной частотой
+            if host not in ("MME", "Windows DirectSound"):
+                continue
+            score = 0
+            if any(key in name for key in ("микрофон", "microphone", "набор микрофонов", "mic")):
+                score += 10
+            if "realtek" in name:
+                score += 5
+            if "steam" in name:
+                score -= 8  # виртуальный, молчит без стрима
+            if host == "MME":
+                score += 4  # через InputStream надёжнее DirectSound
+            if index == default_in:
+                score += 3
+            if best is None or score > best[0]:
+                best = (score, index)
+        except Exception:  # noqa: BLE001
+            continue
+    if best is None or best[0] < 0:
+        return None
+    return int(best[1])
 
 # ------------------------------------------------------------- fbank (Kaldi)
 def _hz_to_mel(freq: np.ndarray | float) -> np.ndarray | float:
@@ -209,10 +263,24 @@ def build_profile(
     engine: VoiceIdEngine,
     threshold: float | None = None,
 ) -> dict[str, Any]:
-    """Строит профиль по 2–5 записям голоса (обычно 3 фразы)."""
+    """Строит профиль по 2–12 записям голоса (обычно 8 фраз)."""
     if len(samples) < 2:
-        raise ValueError("Нужно минимум 2 записи голоса (лучше 3).")
+        raise ValueError("Нужно минимум 2 записи голоса (лучше 8).")
+    recorded = len(samples)
     vectors = [engine.embedding(s) for s in samples]
+    if len(vectors) >= 4:
+        # одна неудачная или шумная фраза не должна портить средний отпечаток
+        # и занижать порог: отбрасываем явные выбросы по среднему сходству
+        means = [
+            float(
+                np.mean([cosine(vectors[i], vectors[j]) for j in range(len(vectors)) if j != i])
+            )
+            for i in range(len(vectors))
+        ]
+        med = float(np.median(means))
+        keep = [i for i, value in enumerate(means) if value >= med - 0.12]
+        if 2 <= len(keep) < len(vectors):
+            vectors = [vectors[i] for i in keep]
     mean = np.mean(np.stack(vectors), axis=0)
     mean = mean / max(float(np.linalg.norm(mean)), 1e-9)
     similarities = [
@@ -229,6 +297,7 @@ def build_profile(
         "threshold": float(threshold) if threshold else round(auto_threshold, 3),
         "calibration": {
             "samples": len(vectors),
+            "recorded": recorded,
             "min_similarity": round(float(min_sim), 4),
             "mean_similarity": round(float(np.mean(similarities)), 4),
         },
@@ -250,7 +319,113 @@ def enroll_from_audio(
     return profile
 
 
+# --------------------------------------------------- распознавание слов фразы
+_PHRASE_WORD_RE = re.compile(r"[а-яёa-z]+", re.IGNORECASE)
+
+
+def phrase_words(phrase: str) -> list[str]:
+    """Слова фразы для записи (без знаков препинания)."""
+    return _PHRASE_WORD_RE.findall((phrase or "").lower())
+
+
+def _word_matches(heard: str, expected: str) -> bool:
+    """Похоже ли услышанное слово на слово фразы."""
+    from nemus.voice.wakeword import phonetic_distance, phonetic_key
+
+    hk = phonetic_key(heard)
+    ek = phonetic_key(expected)
+    if not hk or not ek:
+        return False
+    if hk == ek:
+        return True
+    limit = 1 if max(len(hk), len(ek)) < 7 else 2
+    if phonetic_distance(hk, ek) <= limit:
+        return True
+    # недописанное слово в промежуточном результате распознавания
+    if len(hk) >= 3 and len(ek) >= 3:
+        return ek.startswith(hk) or hk.startswith(ek)
+    return False
+
+
+class PhraseTracker:
+    """Считает, сколько слов фразы уже распознано во время записи.
+
+    Используется для подсветки слов в окне записи голоса: слова
+    загораются по очереди, когда локальное распознавание их услышало.
+    """
+
+    def __init__(self, phrase: str) -> None:
+        self.words = phrase_words(phrase)
+        self.matched = 0
+
+    @property
+    def total(self) -> int:
+        return len(self.words)
+
+    @property
+    def done(self) -> bool:
+        return self.total > 0 and self.matched >= self.total
+
+    def reset(self) -> None:
+        self.matched = 0
+
+    def update(self, heard: str) -> int:
+        """Обновляет прогресс по распознанному тексту, возвращает число слов."""
+        tokens = phrase_words(heard)
+        matched = 0
+        cursor = 0
+        for word in self.words:
+            found = -1
+            for index in range(cursor, len(tokens)):
+                if _word_matches(tokens[index], word):
+                    found = index
+                    break
+            if found < 0:
+                break
+            matched += 1
+            cursor = found + 1
+        self.matched = max(self.matched, matched)
+        return self.matched
+
+
 # --------------------------------------------------------------------- гейт
+#: короткие записи («да», «стоп», «Немуся») не годятся для отпечатка — пропускаем
+MIN_SPEECH_SECONDS = 1.0
+#: максимальный порог после смягчения: чужие голоса дают ~0.03–0.09,
+#: поэтому 0.25 не пропускает чужих, но надёжнее пускает владельца
+SOFTENED_MAX_THRESHOLD = 0.25
+
+
+def speech_bounds(
+    audio: np.ndarray, sample_rate: int = SAMPLE_RATE, frame_s: float = 0.02
+) -> tuple[int, int, float]:
+    """Находит речь в записи: (начало, конец, длительность речи в секундах).
+
+    Нужно, чтобы отпечаток голоса считался только по голосу, без длинной
+    тишины до и после фразы, и чтобы короткое «Немуся» не проверялось вовсе.
+    """
+    arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        return 0, 0, 0.0
+    if float(np.max(np.abs(arr))) > 1.5:
+        arr = arr / 32768.0
+    frame = max(1, int(frame_s * sample_rate))
+    count = arr.size // frame
+    if count <= 0:
+        return 0, arr.size, 0.0
+    frames = arr[: count * frame].reshape(count, frame)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    top = float(np.percentile(rms, 95))
+    if top <= 1e-5:
+        return 0, arr.size, 0.0
+    active = np.flatnonzero(rms >= max(top * 0.12, 0.002))
+    if active.size == 0:
+        return 0, arr.size, 0.0
+    start = int(active[0]) * frame
+    end = int(active[-1] + 1) * frame
+    return start, end, float(active.size) * frame_s
+
+
 class VoiceIdGate:
     """Проверка «говорит ли владелец» для потока распознавания."""
 
@@ -267,15 +442,21 @@ class VoiceIdGate:
             self.active = False
         else:
             self.active = True
-        self.threshold = cfg_threshold or float(
+        base_threshold = cfg_threshold or float(
             (self.profile or {}).get("threshold", DEFAULT_THRESHOLD)
         )
+        # смягчаем порог: не выше 0.30, чтобы владелец не переспрашивал имя
+        self.threshold = min(base_threshold, SOFTENED_MAX_THRESHOLD)
 
     def score(self, audio: np.ndarray) -> float | None:
         if not self.active or self.engine is None or self.profile is None:
             return None
         try:
-            vector = self.engine.embedding(audio)
+            start, end, _ = speech_bounds(audio)
+            clip = np.asarray(audio, dtype=np.float32).reshape(-1)[start:end]
+            if clip.size == 0:
+                clip = np.asarray(audio, dtype=np.float32).reshape(-1)
+            vector = self.engine.embedding(clip)
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"Voice ID: не удалось вычислить отпечаток: {exc}")
             return None
@@ -285,15 +466,31 @@ class VoiceIdGate:
         """True — голос владельца (или проверка недоступна)."""
         if not self.active:
             return True
+        # одно короткое слово активации («Немуся») — слишком мало речи для
+        # отпечатка голоса: модель выдаёт случайный вектор и ошибочно
+        # отбрасывает владельца. Короткую запись пропускаем к STT.
+        _, _, speech = speech_bounds(audio)
+        if speech < MIN_SPEECH_SECONDS:
+            logger.debug(
+                f"Voice ID: речи {speech:.2f} с — слишком короткая запись, не проверяю."
+            )
+            return True
         score = self.score(audio)
         if score is None:
             return True  # сбой модели не должен блокировать голосовой ввод
-        if score < self.threshold:
+        threshold = self.threshold
+        if speech < 4.0:
+            # короткая команда даёт менее устойчивый отпечаток — сильно
+            # смягчаем порог, чтобы владелец не переспрашивал по несколько раз
+            threshold = min(threshold, max(0.10, threshold * 0.5))
+        if score < threshold:
             logger.info(
-                f"Voice ID: чужой голос (сходство {score:.2f} < {self.threshold:.2f}) — команда пропущена."
+                f"Voice ID: чужой голос (сходство {score:.2f} < {threshold:.2f}, речи {speech:.1f} с) — команда пропущена."
             )
             return False
-        logger.debug(f"Voice ID: голос владельца (сходство {score:.2f}).")
+        logger.info(
+            f"Voice ID: голос владельца (сходство {score:.2f}, порог {threshold:.2f}, речи {speech:.1f} с)."
+        )
         return True
 
 
@@ -302,6 +499,11 @@ _ENROLL_PHRASES = (
     "Немуся, это мой голос. Запомни меня.",
     "Сегодня хорошая погода, и я рад тебя слышать.",
     "Открой блокнот и запиши список дел на завтра.",
+    "Пожалуйста, поставь тихую музыку для работы.",
+    "Напомни мне позвонить маме в шесть часов вечера.",
+    "Расскажи короткую новость и включи любимую песню.",
+    "Сколько времени осталось до конца рабочего дня?",
+    "Спасибо, что помогаешь мне каждый день.",
 )
 
 
@@ -327,6 +529,7 @@ def _record(seconds: float = 4.0) -> np.ndarray:
         samplerate=SAMPLE_RATE,
         channels=1,
         dtype="float32",
+        device=pick_input_device(),
     )
     sd.wait()
     return np.asarray(audio, dtype=np.float32).reshape(-1)
@@ -343,9 +546,12 @@ def _enroll_cli(args: argparse.Namespace) -> int:
             data, _ = _read_wav(path)
             samples.append(data)
     else:
-        print("Запись голоса: 3 фразы по 4 секунды. Говорите спокойно, близко к микрофону.")
+        print(
+            f"Запись голоса: {len(_ENROLL_PHRASES)} фраз по 4 секунды. "
+            "Говорите спокойно, близко к микрофону."
+        )
         for i, phrase in enumerate(_ENROLL_PHRASES, 1):
-            print(f"\nФраза {i}/3: «{phrase}»")
+            print(f"\nФраза {i}/{len(_ENROLL_PHRASES)}: «{phrase}»")
             input("Нажмите Enter и произнесите фразу… ")
             audio = _record(4.0)
             if float(np.max(np.abs(audio))) < 1e-4:
@@ -404,7 +610,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--profile", default=DEFAULT_PROFILE_PATH, help="путь к профилю голоса")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_enroll = sub.add_parser("enroll", help="записать 3 фразы и сохранить отпечаток")
+    p_enroll = sub.add_parser("enroll", help="записать 8 фраз и сохранить отпечаток")
     p_enroll.add_argument("--wav", nargs="+", default=None, help="готовые wav-файлы вместо микрофона")
     p_enroll.add_argument("--threshold", type=float, default=0.0, help="порог вручную (0 — авто)")
     p_enroll.set_defaults(func=_enroll_cli)

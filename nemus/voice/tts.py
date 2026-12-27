@@ -272,6 +272,11 @@ def _concat_mp3(parts: list[Path], out: Path, gap: float = 0.14) -> Path | None:
         return None
     silence = out.with_name(f"{out.stem}_gap.mp3")
     listing = out.with_name(f"{out.stem}_list.txt")
+    no_window: dict[str, Any] = (
+        {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+        if sys.platform.startswith("win")
+        else {}
+    )
     try:
         subprocess.run(
             [
@@ -282,6 +287,7 @@ def _concat_mp3(parts: list[Path], out: Path, gap: float = 0.14) -> Path | None:
             check=True,
             capture_output=True,
             timeout=30,
+            **no_window,
         )
         lines: list[str] = []
         for index, part in enumerate(parts):
@@ -297,6 +303,7 @@ def _concat_mp3(parts: list[Path], out: Path, gap: float = 0.14) -> Path | None:
             check=True,
             capture_output=True,
             timeout=60,
+            **no_window,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         logger.debug(f"Склейка речи не удалась: {exc}")
@@ -437,6 +444,11 @@ class TTSEngine:
         self._stop_flag = threading.Event()
         self._speaking = threading.Event()
         self._play_lock = threading.Lock()
+        #: сколько фраз в работе (в очереди + синтезируется/звучит): без этого
+        #: busy на миг становился False между взятием фразы из очереди и
+        #: началом синтеза, и состояние «говорит» у аватара пропадало
+        self._pending = 0
+        self._pending_lock = threading.Lock()
 
     def apply_emotion(self, *, mood: int = 0, energy: int = 65, hurt: int = 0) -> None:
         """Меняет скорость и громкость речи под текущее состояние.
@@ -525,6 +537,9 @@ class TTSEngine:
                     self._play_text(text)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"TTS сбой: {exc}")
+            finally:
+                with self._pending_lock:
+                    self._pending = max(0, self._pending - 1)
 
     # --------------------------------------------------------------- speaking
     def _play_text(self, text: str) -> None:
@@ -571,7 +586,11 @@ class TTSEngine:
     @property
     def busy(self) -> bool:
         """Есть текущая или ожидающая озвучка (включая синтез)."""
-        return self._speaking.is_set() or not self._queue.empty()
+        return (
+            self._speaking.is_set()
+            or self._pending > 0
+            or not self._queue.empty()
+        )
 
     # ------------------------------------------------------------------ speak
     def speak(self, text: str, block: bool = False) -> None:
@@ -579,20 +598,33 @@ class TTSEngine:
         if not text.strip():
             return
         if block:
-            with self._play_lock:
-                self._play_text(text)
+            with self._pending_lock:
+                self._pending += 1
+            try:
+                with self._play_lock:
+                    self._play_text(text)
+            finally:
+                with self._pending_lock:
+                    self._pending = max(0, self._pending - 1)
             return
         self._ensure_worker()
+        with self._pending_lock:
+            self._pending += 1
         self._queue.put(text)
 
     def stop(self) -> None:
         """Обрывает текущую речь и очищает очередь (barge-in)."""
         self._stop_flag.set()
-        try:
-            while True:
+        dropped = 0
+        while True:
+            try:
                 self._queue.get_nowait()
-        except queue.Empty:
-            pass
+                dropped += 1
+            except queue.Empty:
+                break
+        if dropped:
+            with self._pending_lock:
+                self._pending = max(0, self._pending - dropped)
         try:
             import sounddevice as sd
 

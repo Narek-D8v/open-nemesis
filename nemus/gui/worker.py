@@ -72,9 +72,17 @@ class AgentWorker(QThread):
     def run(self) -> None:  # noqa: D102
         self.agent.confirm = self._request_confirmation
         self.agent.ask = self._request_question
+        stop_event = None
+        try:
+            from nemus.core import shortcut_actions
+
+            shortcut_actions.reset_stop()
+            stop_event = shortcut_actions._stop_event
+        except Exception:  # noqa: BLE001
+            stop_event = None
         try:
             for agent_event in self.agent.run(
-                self.text, images=self.images or None
+                self.text, images=self.images or None, stop=stop_event
             ):
                 self.event.emit(agent_event)
         except Exception as exc:  # noqa: BLE001

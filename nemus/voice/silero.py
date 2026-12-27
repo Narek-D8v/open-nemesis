@@ -16,6 +16,7 @@ Silero звучит заметно теплее облачных голосов 
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -301,6 +302,11 @@ def _shape(src: Path, out: Path, tempo: float, pitch: float) -> bool:
         filters.append(f"aresample={SAMPLE_RATE}")
         tempo /= factor
     filters.append(f"atempo={max(0.5, min(2.0, tempo)):.3f}")
+    no_window: dict[str, Any] = (
+        {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+        if os.name == "nt"
+        else {}
+    )
     try:
         subprocess.run(
             [
@@ -311,11 +317,30 @@ def _shape(src: Path, out: Path, tempo: float, pitch: float) -> bool:
             check=True,
             capture_output=True,
             timeout=60,
+            **no_window,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         logger.debug(f"Silero: обработка фразы не удалась ({exc})")
         return False
     return out.is_file() and out.stat().st_size > 0
+
+
+#: слова, которые Silero читает неправильно (put_yo превращает «е» в «ё»),
+#: и их запись для верного произношения
+_PRONUNCIATION: tuple[tuple[str, str], ...] = (
+    ("Нарека", "Нарэка"),
+    ("Нареку", "Нарэку"),
+    ("Нареком", "Нарэком"),
+    ("Нареке", "Нарэке"),
+    ("Нарек", "Нарэк"),
+)
+
+
+def _fix_pronunciation(text: str) -> str:
+    """Подменяет слова, которые синтезатор читает с лишним «ё»."""
+    for word, spoken in _PRONUNCIATION:
+        text = re.sub(word, spoken, text, flags=re.IGNORECASE)
+    return text
 
 
 def synthesize(
@@ -330,6 +355,7 @@ def synthesize(
     import soundfile as sf
 
     model = _load_model()
+    text = _fix_pronunciation(text)
     speaker = speaker_name(voice)
     base_rate = _percent(rate)
     mood_shift = mood_pitch(pitch)

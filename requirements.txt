@@ -57,6 +57,10 @@ mcp>=2.0,<3
 # --- Telegram-бот: управление Немучей из чата ---
 python-telegram-bot>=21.0,<23
 
+# --- Перевод: локальный OPUS-MT (CTranslate2 + SentencePiece) ---
+ctranslate2>=4.0,<5
+sentencepiece>=0.2,<1
+
 # --- Экран: cv2 + локальный OCR для текстовых моделей ---
 opencv-python-headless>=4.9,<5
 # Windows OCR (только Windows; пакеты вместо winrt/winsdk для Python 3.13)

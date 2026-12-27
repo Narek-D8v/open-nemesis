@@ -206,6 +206,7 @@ voice:
     engine: "auto"            # auto | gemini | openai | faster-whisper
     model: "small"            # tiny | base | small | medium | large-v3
     cloud_model: "gpt-4o-mini-transcribe"  # модель OpenAI при engine=auto/openai
+    groq_model: "whisper-large-v3"  # модель Groq при engine=auto/groq
     gemini_model: "gemini-3.5-transcribe"  # модель Gemini при engine=auto/gemini
     language: "ru"
     device: "auto"            # auto | cpu | cuda
@@ -620,6 +621,8 @@ gui:
   theme: "dark"
   # Язык интерфейса: ru | en (применяется после перезапуска)
   language: "ru"
+  # Обои по темам: имя темы → путь к картинке (PNG/JPG/WebP)
+  wallpapers: {}
   # Держать окно поверх других окон
   always_on_top: false
   start_minimized: false
@@ -640,6 +643,55 @@ avatar:
   opacity: 1.0
   model_path: "data/avatar/models/Nemesis.vrm"
   sprites_dir: "data/avatar/sprites"
+  autonomy: true
+
+# --- Игровой режим: тишина, ничего лишнего в фоне, буст игры, переводчик ---
+game_mode:
+  toggle_hotkey: "ctrl+alt+g"
+  translate_hotkey: "ctrl+alt+t"
+  translate_to: "auto"
+  boost: true
+  stop_avatar: true
+  live_translate: true
+  ai_refine: true
+
+# --- Переводчик: карточка выделения и оверлей поверх окна ---
+translate:
+  hotkey: "ctrl+alt+t"
+  game_mode: true
+  poll_interval_sec: 1.2
+  target_lang: "auto"
+  ocr_langs: ["rus", "eng", "hye"]
+  refine_with_llm: true
+  max_card_height_ratio: 0.45
+
+# --- Быстрые глобальные горячие клавиши (Ctrl+Alt+...) ---
+# stop — стоп-кран агента/макроса; look — взгляд на экран и вопрос;
+# repeat_macro — повтор последнего макроса; ptt — запись речи без wake word;
+# speak_selection — озвучить выделение; note_selection — заметка в notes.md;
+# explain_code — объяснить выделенный код; scan_file — проверить файл;
+# copy_clean — скопировать чистый путь/команду; palette — палитра команд.
+hotkeys:
+  enabled: true
+  look: "ctrl+alt+s"
+  stop: "ctrl+alt+x"
+  repeat_macro: "ctrl+alt+r"
+  ptt: "ctrl+alt+space"
+  speak_selection: "ctrl+alt+v"
+  note_selection: "ctrl+alt+n"
+  explain_code: "ctrl+alt+e"
+  scan_file: "ctrl+alt+d"
+  copy_clean: "ctrl+alt+c"
+  palette: "ctrl+alt+k"
+
+anti_afk:
+  enabled: true
+  hotkey: "ctrl+alt+a"
+  # display | input | both
+  mode: "both"
+  interval_sec: 60
+  jitter_sec: 20
+  target_window_substring: ""
 
 # --- Модули ---
 # Тяжёлые опциональные подсистемы: modules/<id>/module.yaml. Отличаются от

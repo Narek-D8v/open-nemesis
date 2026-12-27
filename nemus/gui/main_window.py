@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
@@ -23,6 +24,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QInputDialog,
@@ -339,7 +341,11 @@ class MainWindow(QMainWindow):
         self.setStyleSheet(qss())
         self.setWindowIcon(self._make_app_icon())
 
+        self._wallpaper: QPixmap | None = None
+        self._wallpaper_scaled: QPixmap | None = None
+        self._wallpaper_key = ""
         root = QWidget()
+        root.setObjectName("RootHost")
         self.setCentralWidget(root)
         layout = QHBoxLayout(root)
         layout.setContentsMargins(20, 20, 20, 20)
@@ -372,11 +378,14 @@ class MainWindow(QMainWindow):
         self._install_shortcuts()
         QTimer.singleShot(0, self._install_scenario_shortcuts)
         self._refresh_status()
-        if self._sync_acrylic():
-            app = QApplication.instance()
-            if app is not None:
-                app.setStyleSheet(qss())
-            self.setStyleSheet(qss())
+        self._load_wallpaper()
+        self._sync_acrylic()
+        sheet = qss()
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(sheet)
+        self.setStyleSheet(sheet)
+        self._theme_picker.set_has_wallpaper(self._wallpaper is not None)
 
     # ---------------------------------------------------------------- brand
     @staticmethod
@@ -557,6 +566,8 @@ class MainWindow(QMainWindow):
         self._theme_picker = ThemePicker(self)
         self._theme_picker.chosen.connect(self._apply_theme)
         self._theme_picker.opacity_changed.connect(self._on_acrylic_transparency)
+        self._theme_picker.wallpaper_requested.connect(self._choose_wallpaper)
+        self._theme_picker.wallpaper_removed.connect(self._clear_wallpaper)
         # при перетаскивании ползунка не перестраиваем QSS на каждый пиксель
         self._acrylic_timer = QTimer(self)
         self._acrylic_timer.setSingleShot(True)
@@ -1526,10 +1537,13 @@ class MainWindow(QMainWindow):
             except Exception as exc:  # noqa: BLE001 — тема важнее записи в файл
                 self.chat.add_error(i18n.tr("app.settings_failed", msg=str(exc)))
         self._sync_acrylic()
+        self._load_wallpaper()
+        self._theme_picker.set_has_wallpaper(self._wallpaper is not None)
         app = QApplication.instance()
         if app is not None:
             app.setStyleSheet(qss())
         self.setStyleSheet(qss())
+        self.update()
         self._apply_state_label(self.orb.state)
         label = dict(theme.available_themes()).get(resolved, resolved)
         memory = self._memory
@@ -1564,7 +1578,131 @@ class MainWindow(QMainWindow):
 
     def _open_theme_picker(self) -> None:
         """Показывает сетку тем над кнопкой «Тема»."""
+        self._theme_picker.set_has_wallpaper(self._wallpaper is not None)
         self._theme_picker.open_near(self._theme_btn)
+
+    # ------------------------------------------------------------- обои
+    def _load_wallpaper(self) -> None:
+        """Загружает обои текущей темы (у каждой темы свой путь)."""
+        cfg = getattr(self.core, "config", None)
+        gui = getattr(cfg, "gui", None)
+        mapping = getattr(gui, "wallpapers", None) or {}
+        raw = str(mapping.get(theme.current_theme(), "") or "").strip()
+        pix = QPixmap()
+        if raw:
+            path = Path(raw)
+            if not path.is_absolute():
+                path = PROJECT_ROOT / path
+            if path.is_file():
+                pix = QPixmap(str(path))
+        self._wallpaper = pix if not pix.isNull() else None
+        self._wallpaper_scaled = None
+        self._wallpaper_key = ""
+        theme.set_wallpaper_active(self._wallpaper is not None)
+
+    def _reload_wallpaper_style(self) -> None:
+        """Пересобирает QSS и перерисовывает окно после смены обоев."""
+        self._load_wallpaper()
+        sheet = qss()
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(sheet)
+        self.setStyleSheet(sheet)
+        self.update()
+
+    def _choose_wallpaper(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            i18n.tr("theme.wallpaper_title"),
+            "",
+            i18n.tr("theme.wallpaper_filter"),
+        )
+        if not path:
+            return
+        cfg = getattr(self.core, "config", None)
+        if cfg is None:
+            return
+        try:
+            wallpapers = dict(getattr(cfg.gui, "wallpapers", {}) or {})
+            wallpapers[theme.current_theme()] = path
+            cfg.gui.wallpapers = wallpapers
+            save_config(cfg)
+        except Exception as exc:  # noqa: BLE001
+            self.chat.add_error(i18n.tr("app.settings_failed", msg=str(exc)))
+            return
+        self._reload_wallpaper_style()
+        self.chat.add_system(i18n.tr("theme.wallpaper_applied"))
+
+    def _clear_wallpaper(self) -> None:
+        cfg = getattr(self.core, "config", None)
+        if cfg is None:
+            return
+        try:
+            wallpapers = dict(getattr(cfg.gui, "wallpapers", {}) or {})
+            if wallpapers.pop(theme.current_theme(), None) is not None:
+                cfg.gui.wallpapers = wallpapers
+                save_config(cfg)
+        except Exception as exc:  # noqa: BLE001
+            self.chat.add_error(i18n.tr("app.settings_failed", msg=str(exc)))
+            return
+        self._reload_wallpaper_style()
+        self.chat.add_system(i18n.tr("theme.wallpaper_removed"))
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        self._wallpaper_scaled = None
+        super().resizeEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        self._paint_wallpaper()
+
+    def _paint_wallpaper(self) -> None:
+        """Рисует обои под виджетами окна (в акриле — чуть размытые)."""
+        pix = self._wallpaper
+        if pix is None or pix.isNull():
+            return
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return
+        acrylic_on = theme.is_acrylic() and theme.ACRYLIC_BLUR
+        key = f"{w}x{h}"
+        if self._wallpaper_scaled is None or self._wallpaper_key != key:
+            # обои всегда чёткие: без размытия и без потери деталей
+            self._wallpaper_scaled = self._cover_pixmap(pix, w, h)
+            self._wallpaper_key = key
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        if acrylic_on:
+            # обои прозрачные на ту же величину, что и фон акрила (0% — плотно,
+            # 95% — почти прозрачно, сквозь них видно системное размытие)
+            opacity = max(0.03, 1.0 - theme.ACRYLIC_TRANSPARENCY / 100.0)
+            painter.setOpacity(opacity)
+        else:
+            opacity = 1.0
+        painter.drawPixmap(0, 0, self._wallpaper_scaled)
+        painter.setOpacity(1.0)
+        if acrylic_on:
+            # тот же тёмный слой, что у QMainWindow в теме «Акрил»
+            share = theme.acrylic_bg_alpha()
+            if share > 0:
+                tint = QColor(BG)
+                tint.setAlpha(int(255 * share))
+                painter.fillRect(self.rect(), tint)
+        painter.end()
+
+    @staticmethod
+    def _cover_pixmap(pix: QPixmap, width: int, height: int) -> QPixmap:
+        """Масштабирует картинку с сохранением пропорций и обрезает по центру."""
+        scaled = pix.scaled(
+            width, height,
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        if scaled.width() != width or scaled.height() != height:
+            x = max(0, (scaled.width() - width) // 2)
+            y = max(0, (scaled.height() - height) // 2)
+            scaled = scaled.copy(x, y, width, height)
+        return scaled
 
     def _cycle_theme(self) -> None:
         names = [name for name, _ in theme.available_themes()]
@@ -1648,6 +1786,51 @@ class MainWindow(QMainWindow):
         if action is not None:
             action.run()
 
+    def _open_radial_palette(self, extra_actions: list | None = None) -> None:
+        """Круговая палитра (Ctrl+Alt+K): колесо действий вокруг курсора."""
+        from pathlib import Path
+
+        from nemus.gui.radial_palette import RadialAction, RadialPalette
+        from nemus.gui.radial_palette import load_macro_actions
+
+        actions: list[RadialAction] = [
+            a for a in (extra_actions or []) if isinstance(a, RadialAction)
+        ]
+        for item in self._palette_actions():
+            actions.append(
+                RadialAction(
+                    title=item.title,
+                    hint=item.hint,
+                    keywords=item.keywords,
+                    run=item.run,
+                )
+            )
+        # макросы из рабочей папки
+        try:
+            registry = getattr(self.core, "registry", None)
+            tool = registry.get("run_macro") if registry is not None else None
+            workspace = Path(getattr(tool, "workspace", "data/workspace") or "data/workspace")
+            actions.extend(
+                load_macro_actions(
+                    workspace / "macros",
+                    run_factory=lambda name: (
+                        lambda n=name: registry.execute(
+                            "run_macro", {"action": "run", "name": n}
+                        )
+                    ),
+                )
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        chosen = RadialPalette.choose(actions, self)
+        if chosen is not None:
+            try:
+                chosen.run()
+            except Exception:  # noqa: BLE001
+                from nemus.utils.logger import logger
+
+                logger.exception("Круговая палитра: действие не выполнено")
+
     def _on_restart(self) -> None:
         """Подтверждает и просит приложение перезапуститься."""
         answer = QMessageBox.question(
@@ -1729,19 +1912,80 @@ class MainWindow(QMainWindow):
             )
 
     def run_scenario_text(self, text: str) -> bool:
-        """Запускает сценарии по фразе; True — фраза совпала с командой."""
+        """Быстрый путь сценариев до LLM.
+
+        True — фраза совпала с командой (в том числе на паузе cooldown):
+        тогда в LLM её не отдаём. После запуска в чат придёт короткая квитанция.
+        """
         engine = self._scenario_engine()
         if engine is None or not getattr(engine, "enabled", True):
             return False
         try:
-            names = engine.handle_text(text)
+            routed = engine.route_text(text)
         except Exception as exc:  # noqa: BLE001
             self.chat.add_error(f"Команда: {exc}")
             return False
-        if not names:
+        matched = routed.get("matched") or []
+        if not matched:
             return False
-        self.chat.add_system(i18n.tr("scenario.triggered", names=", ".join(names)))
+        launched = routed.get("launched") or []
+        suppressed = routed.get("suppressed") or []
+        if launched:
+            self.chat.add_system(
+                i18n.tr("scenario.triggered", names=", ".join(launched))
+            )
+            pending = getattr(self, "_pending_scenario_runs", None)
+            if pending is None:
+                pending = self._pending_scenario_runs = []
+            pending.extend(routed.get("runs") or [])
+            if pending:
+                QTimer.singleShot(150, self._poll_scenario_receipts)
+        if suppressed:
+            self.chat.add_system(
+                i18n.tr("scenario.cooldown", names=", ".join(suppressed))
+            )
         return True
+
+    def _poll_scenario_receipts(self) -> None:
+        """Короткие квитанции о завершении команд из быстрого пути."""
+        pending = getattr(self, "_pending_scenario_runs", None) or []
+        keep: list[dict[str, Any]] = []
+        for run in pending:
+            result = run.get("result")
+            future = run.get("future")
+            if result is None and future is not None:
+                if not future.done():
+                    keep.append(run)
+                    continue
+                try:
+                    result = future.result()
+                except Exception as exc:  # noqa: BLE001
+                    try:
+                        self.chat.add_error(
+                            f"Команда «{run.get('name')}»: {exc}"
+                        )
+                    except RuntimeError:
+                        # окно уже закрыто — квитанцию показать некуда
+                        self._pending_scenario_runs = []
+                        return
+                    continue
+            if result is not None:
+                receipt = getattr(result, "receipt", None)
+                text = receipt() if callable(receipt) else str(result)
+                try:
+                    if getattr(result, "ok", True):
+                        self.chat.add_system(text)
+                    else:
+                        self.chat.add_error(text)
+                except RuntimeError:
+                    self._pending_scenario_runs = []
+                    return
+        self._pending_scenario_runs = keep
+        if keep:
+            try:
+                QTimer.singleShot(200, self._poll_scenario_receipts)
+            except RuntimeError:
+                self._pending_scenario_runs = []
 
     def _on_tool_confirm_requested(self, name: str, args: Any) -> None:
         """Подтверждение инструмента из сценария (вызывается в главном потоке)."""

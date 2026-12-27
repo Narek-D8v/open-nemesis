@@ -78,6 +78,17 @@ class ReminderBridge(QObject):
     fired = Signal(str)
 
 
+class HotkeyBridge(QObject):
+    """Потокобезопасные вызовы из обработчиков горячих клавиш в Qt."""
+
+    ask = Signal(str)
+    speak = Signal(str)
+    notify = Signal(str, str)
+    ptt = Signal()
+    palette = Signal()
+    stop_ui = Signal()
+
+
 class AutopilotBridge(QObject):
     """Мост событий автопилота (фоновый поток → главный поток Qt)."""
 
@@ -296,6 +307,16 @@ class NemusApp:
         self.tray: Tray | None = None
         self._setup_tray()
 
+        # --- игровой режим: тишина, ничего лишнего, буст игры
+        self._game_applied: bool | None = None
+        self._game_suspended: dict[str, bool] = {
+            "voice": False, "avatar": False, "services": False,
+        }
+        self._game_timer = QTimer(self.window)
+        self._game_timer.setInterval(500)
+        self._game_timer.timeout.connect(self._check_game_mode)
+        self._game_boost_stop: threading.Event | None = None
+
         # --- Telegram-бот (запускается после показа окна) ---
         self.telegram: Any = None
         self._setup_telegram()
@@ -330,9 +351,16 @@ class NemusApp:
         bot = self.telegram
         if bot is not None and not bot.running:
             try:
-                bot.start(wait=False)
+                started = bot.start(wait=False)
             except Exception:  # noqa: BLE001
                 logger.exception("Telegram: не удалось запустить бота")
+                return
+            # headless-демон может ещё завершаться (он уступает открытому
+            # GUI) — повторим запуск через пару секунд
+            from nemus.core.telegram_bot import state as tg_state
+
+            if not started and "другом процессе" in (tg_state._last_error or ""):
+                QTimer.singleShot(3000, self._start_telegram)
 
     def _restart_telegram(self) -> None:
         """Пересоздаёт бота после смены токена/ID в настройках."""
@@ -547,6 +575,26 @@ class NemusApp:
             model=vc.openai_model,
             api_key=resolve_openai_key(self.config.llm.providers),
         )
+        self._hook_tts_level(self.tts)
+
+    def _hook_tts_level(self, tts: Any) -> None:
+        """Если TTS умеет отдавать громкость воспроизведения, рот персонажа двигается по ней.
+
+        Движок вызывает колбэк ~20 раз в секунду со значением 0..1
+        (``nemus.utils.avatar_state.rms_level`` считает его из блока PCM).
+        Без этого губы идут по буквам произносимого текста.
+        """
+        avatar = getattr(self, "avatar", None)
+        if tts is None or avatar is None:
+            return
+        for name in ("set_level_callback", "set_audio_level_callback"):
+            setter = getattr(tts, name, None)
+            if callable(setter):
+                try:
+                    setter(avatar.set_speech_level)
+                except Exception:  # noqa: BLE001
+                    pass
+                return
 
     def _active_tts(self) -> Any:
         """TTS, который сейчас озвучивает ответы GUI.
@@ -565,6 +613,13 @@ class NemusApp:
         tts = self._active_tts()
         if tts is None:
             return
+        # персонаж двигает губами по буквам этого текста (и по громкости, если она есть)
+        avatar = getattr(self, "avatar", None)
+        if avatar is not None:
+            try:
+                avatar.say(text)
+            except Exception:  # noqa: BLE001
+                pass
         # голос тоже живой: обида и усталость звучат иначе, чем радость
         try:
             from nemus.core.emotions import EmotionStore
@@ -709,6 +764,13 @@ class NemusApp:
         tts = self._active_tts()
         if tts is not None:
             tts.stop()
+        avatar = getattr(self, "avatar", None)
+        if avatar is not None:
+            try:
+                avatar.say("")
+                avatar.set_speech_level(0.0)
+            except Exception:  # noqa: BLE001
+                pass
         # если остановили речь, микрофон Realtime больше не нужно глушить;
         # смена поколения не даст старым watchdog-потокам снять mute позже
         with self._tts_guard_lock:
@@ -717,6 +779,12 @@ class NemusApp:
             self._set_realtime_mic_muted(False)
 
     # ------------------------------------------------------------------ tray
+    def _toggle_game_mode(self) -> None:
+        """Переключает игровой режим из меню в трее."""
+        from nemus.core import game_mode
+
+        game_mode.toggle("tray")
+
     def _setup_tray(self) -> None:
         from PySide6.QtWidgets import QSystemTrayIcon
 
@@ -728,6 +796,7 @@ class NemusApp:
         self.window._tray_available = True
         self.tray = Tray(self.window)
         self.tray.show_window.connect(self._show_window)
+        self.tray.toggle_game_mode.connect(self._toggle_game_mode)
         self.tray.quit_requested.connect(self._quit)
         self.tray.show()
 
@@ -735,6 +804,113 @@ class NemusApp:
         self.window.show()
         self.window.raise_()
         self.window.activateWindow()
+
+    # ------------------------------------------------------- горячие клавиши
+    def _hotkey_notify(self, title: str, message: str) -> None:
+        """Короткий ответ на действие горячей клавиши: трей и чат."""
+        try:
+            self.window.chat.add_system(f"{title}: {message}")
+        except Exception:  # noqa: BLE001
+            pass
+        if self.tray is not None:
+            try:
+                from PySide6.QtWidgets import QSystemTrayIcon
+
+                self.tray.showMessage(
+                    title,
+                    message[:400],
+                    QSystemTrayIcon.MessageIcon.Information,
+                    4000,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _hotkey_ptt(self) -> None:
+        """Push-to-talk: запись речи сразу, без слова активации."""
+        voice = self.voice
+        if voice is not None and not getattr(voice, "wake_only", True):
+            if voice.trigger_listen():
+                return
+        try:
+            self._stop_realtime(rearm=False)
+        except Exception:  # noqa: BLE001
+            pass
+        self._start_voice()
+
+    def _hotkey_palette(self) -> None:
+        """Круговая палитра поверх всего, без перехода в главное окно."""
+        from nemus.gui.radial_palette import RadialAction
+
+        extra: list[RadialAction] = []
+        # первые два сектора заняты тем, что нужно чаще всего: игра и перевод
+        try:
+            from nemus.core import game_mode
+            from nemus.core import translator as _translator
+
+            extra.append(
+                RadialAction(
+                    title="Игровой режим",
+                    hint="включить или выключить",
+                    keywords="игра game",
+                    run=lambda: game_mode.toggle("palette"),
+                )
+            )
+            tcfg = getattr(self.config, "translate", None)
+            target = getattr(tcfg, "target_lang", "auto") if tcfg is not None else "auto"
+
+            def _translate() -> None:
+                if not _translator.translate_selection_or_window(target):
+                    _translator.open_translator_popup("", target)
+
+            extra.append(
+                RadialAction(
+                    title="Переводчик",
+                    hint="перевести выделенное или окно",
+                    keywords="перевод translate",
+                    run=_translate,
+                )
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        sc = getattr(self, "_shortcut_actions", None)
+        if sc is not None:
+            handlers = sc.handlers()
+            # анти-АФК — в первых секторах, пока в колесе всего 8 мест
+            afk_fn = handlers.get("anti_afk")
+            if afk_fn is not None:
+                extra.append(
+                    RadialAction(
+                        title="Анти-АФК",
+                        hint="не давать ПК уснуть и шевелить мышь",
+                        keywords="анти-афк afk sleep",
+                        run=afk_fn,
+                    )
+                )
+            labels = (
+                ("look", "Взгляд", "спросить агента, что на экране", "экран see_screen look"),
+                ("stop", "Стоп-кран", "прервать действие и отпустить клавиши", "стоп отмена"),
+                ("repeat_macro", "Повтор макроса", "запустить последний макрос", "макрос repeat"),
+                ("explain_code", "Объяснить код", "причина бага и правка", "код explain"),
+                ("scan_file", "Проверить файл", "Windows Defender", "проверка скан scan"),
+                ("copy_clean", "Чистый путь", "скопировать путь или команду", "копировать copy"),
+                ("speak_selection", "Озвучить", "прочитать выделенное", "озвучка speak"),
+                ("note_selection", "В заметки", "сохранить выделенное", "заметка note"),
+            )
+            for key, title, hint, kw in labels:
+                fn = handlers.get(key)
+                if fn is not None:
+                    extra.append(
+                        RadialAction(title=title, hint=hint, keywords=kw, run=fn)
+                    )
+        self.window._open_radial_palette(extra)
+
+    def _hotkey_stop_ui(self) -> None:
+        self._handle_stop_speech()
+        if self.realtime is not None:
+            try:
+                self._set_realtime_mic_muted(False)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _quit(self) -> None:
         self._shutdown()
@@ -883,6 +1059,18 @@ class NemusApp:
         timer = getattr(self, "_config_timer", None)
         if timer is not None:
             timer.stop()
+        game_timer = getattr(self, "_game_timer", None)
+        if game_timer is not None:
+            game_timer.stop()
+        live_stop = getattr(self, "_live_stop", None)
+        if live_stop is not None:
+            live_stop.set()
+        try:
+            from nemus.core import anti_afk
+
+            anti_afk.stop("выход из приложения")
+        except Exception:  # noqa: BLE001
+            logger.debug("Анти-АФК: не удалось остановить при выходе")
         if self.core is not None and self.core.reminder is not None:
             try:
                 self.core.reminder.clear()
@@ -1181,13 +1369,19 @@ class NemusApp:
             self.window.set_state(AssistState.IDLE)
             self._maybe_rearm_after_fail()
 
-    def _start_local_live(self) -> None:
+    def _start_local_live(self, ack: str | None = None) -> None:
         """Запускает локальный аналог Realtime (офлайн-диалог)."""
         if self.realtime is not None:
             return
         self._claim_mic()
         from nemus.voice.local_live import LocalLiveSession
 
+        if ack is None:
+            ack = (
+                self.config.voice.companion.wake_ack
+                if self.config.voice.companion.enabled
+                else ""
+            )
         try:
             self.realtime = LocalLiveSession(
                 config=self.config,
@@ -1204,16 +1398,10 @@ class NemusApp:
                 llm=self.core.llm,
                 memory=self.core.memory,
                 modules=self.core.modules,
-                ack=(
-                    self.config.voice.companion.wake_ack
-                    if self.config.voice.companion.enabled
-                    else ""
-                ),
-                idle_timeout=(
-                    self.config.voice.companion.follow_up_seconds
-                    if self.config.voice.companion.enabled
-                    else 0
-                ),
+                ack=ack,
+                # диалог после пробуждения всегда возвращается к слову
+                # активации по паузе, даже если companionship выключен
+                idle_timeout=self.config.voice.companion.follow_up_seconds,
             )
             self.window.set_realtime(True)
             self.window.chat.add_system(i18n.tr("app.local_mode"))
@@ -1260,6 +1448,14 @@ class NemusApp:
         """Слово активации: облачный Realtime, иначе локальный аналог."""
         if self.realtime is not None:
             return
+        pending_command = ""
+        if self.voice is not None:
+            take_command = getattr(self.voice, "take_wake_command", None)
+            if callable(take_command):
+                try:
+                    pending_command = str(take_command() or "")
+                except Exception:  # noqa: BLE001
+                    pending_command = ""
         wake_only = self.voice is not None and self.voice.wake_only
         if self.voice is not None and not wake_only:
             # Уже идёт обычное прослушивание команд — не переключаем режим.
@@ -1276,8 +1472,16 @@ class NemusApp:
         logger.info("Слово активации: запускаю режим диалога.")
         self._stop_wake_only()
         self._session_from_wake = True
+        # если вместе с именем уже сказана команда, сразу выполняем её;
+        # на само имя отвечаем случайным коротким «Слушаю»
+        ack = ""
+        if not pending_command:
+            from nemus.voice.ack import pick_wake_ack
+
+            ack = pick_wake_ack()
         if rc.provider == "local":
-            self._start_local_live()
+            self._start_local_live(ack=ack)
+            self._send_wake_command(pending_command)
             self._start_companion_watch()
             return
         if self._realtime_available():
@@ -1285,12 +1489,26 @@ class NemusApp:
             self._start_companion_watch()
         elif rc.offline_fallback:
             self.window.chat.add_system(i18n.tr("app.local_no_net"))
-            self._start_local_live()
+            self._start_local_live(ack=ack)
+            self._send_wake_command(pending_command)
             self._start_companion_watch()
         else:
             self.window.chat.add_error(i18n.tr("app.realtime_off_local"))
             self._session_from_wake = False
             self._rearm_voice()
+
+    def _send_wake_command(self, command: str) -> None:
+        """Отдаёт в только что запущенный диалог команду из фразы с именем."""
+        command = (command or "").strip()
+        if not command or self.realtime is None:
+            return
+        send = getattr(self.realtime, "send_text", None)
+        if not callable(send):
+            return
+        try:
+            send(command)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Не удалось отдать команду после пробуждения: {exc}")
 
     def _realtime_available(self) -> bool:
         rc = self.config.voice.realtime
@@ -1390,7 +1608,11 @@ class NemusApp:
         self.window.core = self.core
         self.window.model_label.setText(self.window._model_text())
         self._apply_window_flags()
-        self.avatar.restart(self.config.avatar)
+        # в игровом режиме аватар не поднимаем: он стартует при выключении режима
+        from nemus.core import game_mode
+
+        if not game_mode.is_active():
+            self.avatar.restart(self.config.avatar)
         self._restart_telegram()
         if self.realtime is not None:
             self._stop_realtime(rearm=False)
@@ -1404,6 +1626,161 @@ class NemusApp:
             self._ui_language = new_language
             self.window.chat.add_system(i18n.tr("app.lang_restart"))
         logger.info("Настройки обновлены; ядро пересобрано.")
+
+    # ------------------------------------------------------------ игровой режим
+    def _check_game_mode(self) -> None:
+        """Следит за файлом состояния игрового режима."""
+        from nemus.core import game_mode
+
+        active = game_mode.is_active()
+        if active == self._game_applied:
+            return
+        first = self._game_applied is None
+        self._game_applied = active
+        self._apply_game_mode(active, notify=not first)
+
+    def _apply_game_mode(self, enabled: bool, notify: bool = False) -> None:
+        """Включает/выключает игровой режим в GUI-процессе."""
+        from nemus.core import game_mode
+
+        cfg = self.config.game_mode
+        suspended = self._game_suspended
+        if self.tray is not None:
+            try:
+                self.tray.set_game_mode(
+                    enabled, notify=notify, hotkey=cfg.translate_hotkey
+                )
+            except Exception:  # noqa: BLE001
+                logger.exception("Игровой режим: трей не обновлён")
+        if enabled:
+            from nemus.utils.avatar_state import lock_pid
+
+            suspended["voice"] = self.voice is not None or self.realtime is not None
+            suspended["avatar"] = bool(
+                cfg.stop_avatar
+                and (
+                    self.avatar.active
+                    or self.avatar.paused_by_game
+                    or lock_pid() is not None
+                )
+            )
+            suspended["services"] = (
+                self.autopilot is not None or self.emotions is not None
+                or self.telegram is not None
+            )
+            if self.realtime is not None:
+                try:
+                    self._stop_realtime(rearm=False)
+                except Exception:  # noqa: BLE001
+                    logger.exception("Игровой режим: realtime не остановлен")
+            self._stop_voice()
+            if suspended["avatar"]:
+                try:
+                    self.avatar.stop()
+                except Exception:  # noqa: BLE001
+                    logger.exception("Игровой режим: аватар не остановлен")
+            self._stop_autopilot()
+            self._stop_emotions()
+            if self.telegram is not None:
+                try:
+                    self.telegram.stop()
+                except Exception:  # noqa: BLE001
+                    logger.exception("Игровой режим: Telegram не остановлен")
+            logger.info("GUI: игровой режим включён.")
+        else:
+            if suspended["avatar"]:
+                self.avatar.start(self.config.avatar)
+            if suspended["voice"]:
+                QTimer.singleShot(0, self._start_wake_only)
+            if suspended["services"]:
+                self._start_autopilot()
+                self._start_emotions()
+                self._start_telegram()
+                self._start_scenarios()
+            suspended.update(voice=False, avatar=False, services=False)
+            logger.info("GUI: игровой режим выключен.")
+        if cfg.boost:
+            try:
+                game_mode.apply_boost(enabled)
+            except Exception:  # noqa: BLE001
+                logger.exception("Игровой режим: буст не сработал")
+
+    def _start_hotkeys(self) -> None:
+        """Глобальные клавиши: игровой режим и переводчик."""
+        from nemus.core import game_mode, hotkeys, translator
+
+        cfg = self.config.game_mode
+        tcfg = getattr(self.config, "translate", None)
+        hotkey_translate = (
+            getattr(tcfg, "hotkey", "") or cfg.translate_hotkey
+            if tcfg is not None
+            else cfg.translate_hotkey
+        )
+        target_lang = cfg.translate_to
+        if target_lang == "auto" and tcfg is not None:
+            target_lang = getattr(tcfg, "target_lang", "auto") or "auto"
+
+        def _toggle() -> None:
+            game_mode.toggle("hotkey")
+
+        def _translate() -> None:
+            if not translator.translate_selection_or_window(target_lang):
+                translator.open_translator_popup("", target_lang)
+
+        bindings: dict[str, str] = {
+            "game_mode": cfg.toggle_hotkey,
+            "translate": hotkey_translate,
+        }
+        handlers: dict[str, Any] = {"game_mode": _toggle, "translate": _translate}
+        hcfg = getattr(self.config, "hotkeys", None)
+        if hcfg is not None and getattr(hcfg, "enabled", True):
+            from nemus.core.shortcut_actions import ShortcutActions
+
+            bridge = HotkeyBridge()
+            self._hotkey_bridge = bridge
+            bridge.ask.connect(self.window.submit_text)
+            bridge.speak.connect(self._handle_speak_request)
+            bridge.notify.connect(self._hotkey_notify)
+            bridge.ptt.connect(self._hotkey_ptt)
+            bridge.palette.connect(self._hotkey_palette)
+            bridge.stop_ui.connect(self._hotkey_stop_ui)
+            actions = ShortcutActions(
+                self.core,
+                notify=lambda title, msg: bridge.notify.emit(title, msg),
+                ask=lambda prompt: bridge.ask.emit(prompt),
+                speak=lambda text: bridge.speak.emit(text),
+                ptt=lambda: bridge.ptt.emit(),
+                palette=lambda: bridge.palette.emit(),
+                stop_agent=lambda: bridge.stop_ui.emit(),
+            )
+            self._shortcut_actions = actions
+            shortcut_handlers = actions.handlers()
+            for name, handler in shortcut_handlers.items():
+                combo = str(getattr(hcfg, name, "") or "").strip()
+                if combo:
+                    bindings[name] = combo
+                    handlers[name] = handler
+            afk_cfg = getattr(self.config, "anti_afk", None)
+            if afk_cfg is not None and getattr(afk_cfg, "enabled", True):
+                combo = str(getattr(afk_cfg, "hotkey", "") or "").strip()
+                if combo and "anti_afk" in shortcut_handlers:
+                    bindings["anti_afk"] = combo
+                    handlers["anti_afk"] = shortcut_handlers["anti_afk"]
+        hotkeys.start_hotkeys(bindings, handlers)
+
+        if getattr(cfg, "live_translate", True):
+            try:
+                from nemus.core import live_translate
+
+                if getattr(self, "_live_stop", None) is None:
+                    self._live_stop = threading.Event()
+                live_translate.run_watcher(self._live_stop, target_lang)
+            except Exception:  # noqa: BLE001
+                logger.exception("Живой перевод не запущен")
+
+        if self._game_boost_stop is None:
+            self._game_boost_stop = threading.Event()
+            game_mode.run_boost_keeper(self._game_boost_stop)
 
     # ------------------------------------------------------------------ run
     def run(self) -> int:
@@ -1422,6 +1799,8 @@ class NemusApp:
         QTimer.singleShot(200, self._start_emotions)
         # Telegram-бот стартует после окна: сеть не должна задерживать запуск
         QTimer.singleShot(300, self._start_telegram)
+        self._game_timer.start()
+        self._start_hotkeys()
         logger.info(f"Немуся v{__version__} запущена.")
         return self.qapp.exec()
 

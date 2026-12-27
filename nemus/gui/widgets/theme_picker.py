@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QSlider,
     QVBoxLayout,
     QWidget,
@@ -28,6 +29,7 @@ from nemus.gui.theme import (
     BORDER_LIGHT,
     FONT_FAMILY,
     TEXT,
+    TEXT_DIM,
     TEXT_DIMMER,
 )
 
@@ -126,6 +128,29 @@ def _shell_qss() -> str:
         background: transparent;
         border: none;
     }}
+    QLabel#ThemeWallLabel {{
+        color: {TEXT_DIM};
+        font-family: {FONT_FAMILY};
+        font-size: {theme.FONT_SM}px;
+        background: transparent;
+        border: none;
+    }}
+    QPushButton#ThemeWallBtn {{
+        background: {BG};
+        color: {TEXT};
+        font-family: {FONT_FAMILY};
+        font-size: {theme.FONT_SM}px;
+        border: 1px solid {BORDER};
+        border-radius: 8px;
+        padding: 6px 12px;
+    }}
+    QPushButton#ThemeWallBtn:hover {{
+        background: {BG_HOVER};
+        border-color: {BORDER_LIGHT};
+    }}
+    QPushButton#ThemeWallBtn:disabled {{
+        color: {TEXT_DIMMER};
+    }}
     """
 
 
@@ -201,6 +226,8 @@ class ThemePicker(QWidget):
 
     chosen = Signal(str)
     opacity_changed = Signal(int)
+    wallpaper_requested = Signal()
+    wallpaper_removed = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent, Qt.WindowType.Popup)
@@ -252,6 +279,30 @@ class ThemePicker(QWidget):
         self._opacity_row.setVisible(False)
         self._box.addWidget(self._opacity_row)
 
+        # обои: свои для каждой темы, меняются вместе с темой
+        self._has_wallpaper = False
+        wall_row = QHBoxLayout()
+        wall_row.setContentsMargins(0, 0, 0, 0)
+        wall_row.setSpacing(8)
+        self._wall_label = QLabel(i18n.tr("theme.wallpaper_none"))
+        self._wall_label.setObjectName("ThemeWallLabel")
+        wall_row.addWidget(self._wall_label, 1)
+        self._wall_choose = QPushButton(i18n.tr("theme.wallpaper_choose"))
+        self._wall_choose.setObjectName("ThemeWallBtn")
+        self._wall_choose.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._wall_choose.clicked.connect(self._request_wallpaper)
+        wall_row.addWidget(self._wall_choose)
+        self._wall_remove = QPushButton(i18n.tr("theme.wallpaper_clear"))
+        self._wall_remove.setObjectName("ThemeWallBtn")
+        self._wall_remove.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._wall_remove.clicked.connect(self._remove_wallpaper)
+        wall_row.addWidget(self._wall_remove)
+        self._wall_row = QWidget(self.panel)
+        self._wall_row.setObjectName("ThemeOpacityRow")
+        self._wall_row.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._wall_row.setLayout(wall_row)
+        self._box.addWidget(self._wall_row)
+
         self.hint = QLabel(i18n.tr("theme.picker_hint"))
         self.hint.setObjectName("ThemeHint")
         self.hint.setWordWrap(True)
@@ -288,6 +339,12 @@ class ThemePicker(QWidget):
             self.grid.addWidget(card, index // COLUMNS, index % COLUMNS)
         for column in range(COLUMNS):
             self.grid.setColumnStretch(column, 1)
+        self._wall_label.setText(
+            i18n.tr("theme.wallpaper_on")
+            if self._has_wallpaper
+            else i18n.tr("theme.wallpaper_none")
+        )
+        self._wall_remove.setEnabled(self._has_wallpaper)
         is_acrylic = current == "acrylic"
         self._opacity_row.setVisible(is_acrylic)
         if is_acrylic:
@@ -327,6 +384,18 @@ class ThemePicker(QWidget):
     def _choose(self, name: str) -> None:
         self.hide()
         self.chosen.emit(name)
+
+    def set_has_wallpaper(self, value: bool) -> None:
+        """Запомнить, заданы ли обои у текущей темы (для подписи и кнопки)."""
+        self._has_wallpaper = bool(value)
+
+    def _request_wallpaper(self) -> None:
+        self.hide()
+        self.wallpaper_requested.emit()
+
+    def _remove_wallpaper(self) -> None:
+        self.hide()
+        self.wallpaper_removed.emit()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         if event.key() == Qt.Key.Key_Escape:

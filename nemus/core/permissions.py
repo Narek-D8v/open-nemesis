@@ -38,6 +38,28 @@ _FORCED_ASK_TOOLS = frozenset(
 )
 
 
+def risky_screen_reason(tool_name: str, args: dict[str, Any] | None) -> str:
+    """Причина спросить перед опасным кликом/клавишей или пустая строка."""
+    if not args:
+        return ""
+    try:
+        if tool_name == "control_screen":
+            from nemus.core.tools import screen
+
+            return screen.risky_reason(str(args.get("action") or ""), args)
+        if tool_name == "press_key":
+            from nemus.core.tools import keyboard
+
+            return keyboard.risky_reason(
+                key=str(args.get("key") or ""),
+                keys=args.get("keys"),
+                text=str(args.get("text") or ""),
+            )
+    except Exception:  # noqa: BLE001
+        return ""
+    return ""
+
+
 def is_install_command(args: dict[str, Any] | None) -> bool:
     """True, если аргументы вызова содержат реальную установку/удаление."""
     if not args:
@@ -67,6 +89,11 @@ class PermissionManager:
                 return Decision.ASK
             if tool.name in _COMMAND_TOOLS and is_install_command(args):
                 return Decision.ASK
+        # Опасный клик (удалить/отправить/купить/…) и опасные клавиши
+        # (Alt+F4, Shift+Delete, Enter в поле ввода) подтверждаются каждый раз,
+        # даже в full-auto и даже если похожее действие уже разрешали.
+        if risky_screen_reason(tool.name, args):
+            return Decision.ASK
         # Однажды выданное согласие действует на то же действие до истечения
         # TTL: повтор того же вызова в пределах срока не спрашивает заново.
         args = args or {}

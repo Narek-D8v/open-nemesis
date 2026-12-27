@@ -9,8 +9,10 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import platform
 import re
+import threading
 from datetime import datetime
 from typing import Any
 
@@ -159,8 +161,34 @@ def _media_command(text: str) -> str | None:
 _LOCK_PHRASES = {
     "заблокируй компьютер", "заблокируй экран", "заблокируй пк",
     "блокировка", "заблокируй", "запри компьютер", "запри экран",
-    "заблокируй систему",
+    "заблокируй систему", "заблокируй ноут", "заблокируй ноутбук",
+    "запри ноут", "запри ноутбук", "залочь ноут",
+    "заблокируй рабочий стол",
 }
+
+
+def _lock_nemoguard() -> str | None:
+    """Замок NemoGuard с паролем Немуси, если он настроен.
+
+    Работает и на ноутбуке без пароля Windows. Если NemoGuard не
+    настроен — возвращает None, и срабатывает системная блокировка.
+    """
+    try:
+        from nemoguard import client as guard
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        if not guard.is_configured():
+            return None
+        ok, message = guard.request_lock("nemus", "голос или команда")
+    except Exception as exc:  # noqa: BLE001
+        from nemus.utils.logger import logger
+
+        logger.warning(f"NemoGuard: заявка на блокировку не ушла: {exc}")
+        return f"Не получилось включить NemoGuard: {exc}"
+    if ok:
+        return "Блокирую экран NemoGuard."
+    return f"Не получилось включить NemoGuard: {message}"
 
 
 def _lock_command(text: str) -> str | None:
@@ -168,14 +196,39 @@ def _lock_command(text: str) -> str | None:
         return None
     if not _WINDOWS:
         return None
+    guard_reply = _lock_nemoguard()
+    if guard_reply:
+        return guard_reply
     try:
         ctypes.windll.user32.LockWorkStation()
     except Exception as exc:  # noqa: BLE001
         return f"Не получилось заблокировать экран: {exc}"
-    return "Экран заблокирован."
+    from nemus.utils.logger import logger
+
+    logger.warning(
+        "NemoGuard не настроен: сработала системная блокировка Windows. "
+        "Если в Windows нет пароля, она ничего не защищает — "
+        "задай пароль NemoGuard: python -m nemoguard set-password."
+    )
+    return "Экран заблокирован средствами Windows."
 
 
 # ---------------------------------------------------------- запуск программ
+#: частые сайты: открываем сразу в браузере, без LLM и поиска приложений
+_SITE_URLS: dict[str, tuple[str, str]] = {
+    "гугл": ("https://www.google.com", "Google"),
+    "google": ("https://www.google.com", "Google"),
+    "ютуб": ("https://www.youtube.com", "YouTube"),
+    "youtube": ("https://www.youtube.com", "YouTube"),
+    "яндекс": ("https://ya.ru", "Яндекс"),
+    "yandex": ("https://ya.ru", "Яндекс"),
+    "вк": ("https://vk.com", "ВК"),
+    "vk": ("https://vk.com", "ВК"),
+    "вконтакте": ("https://vk.com", "ВК"),
+    "почта": ("https://mail.google.com", "почту"),
+    "gmail": ("https://mail.google.com", "Gmail"),
+}
+
 _OPEN_RE = re.compile(r"^(?:открой|запусти|включи|стартуй)\s+(.+)$")
 _OPEN_SKIP = re.compile(
     r"(?i)(файл|папк|директор|сайт|ссылк|вкладк|музык|видео|фото|документ|"
@@ -183,12 +236,80 @@ _OPEN_SKIP = re.compile(
 )
 
 
+_WINDOW_MIN_RE = re.compile(
+    r"^(?:"
+    r"(?:сверн\w*|убери)(?:\s+(?:все|всё|свои))?\s+окн\w*"
+    r"|сверни(?:\s+(?:все|всё))?"
+    r"|свернуть(?:\s+(?:все|всё))?"
+    r"|покажи рабочий стол"
+    r")$"
+)
+
+
+def _window_command(text: str) -> str | None:
+    """«Сверни все окна» — горячая клавиша Win+D, без LLM."""
+    if not _WINDOWS or not _WINDOW_MIN_RE.fullmatch(text):
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        vk_lwin, vk_d = 0x5B, 0x44
+        user32.keybd_event(vk_lwin, 0, 0, 0)
+        user32.keybd_event(vk_d, 0, 0, 0)
+        user32.keybd_event(vk_d, 0, 2, 0)
+        user32.keybd_event(vk_lwin, 0, 2, 0)
+    except Exception as exc:  # noqa: BLE001
+        return f"Не получилось свернуть окна: {exc}"
+    return "Свернула все окна."
+
+
+#: для этих слов сначала пробуем открыть приложение на компьютере,
+#: а сайт открываем только если приложение не найдено
+_APP_FIRST: dict[str, tuple[str, str, str]] = {
+    "телеграм": ("telegram", "https://web.telegram.org", "Telegram"),
+    "телеграмм": ("telegram", "https://web.telegram.org", "Telegram"),
+    "telegram": ("telegram", "https://web.telegram.org", "Telegram"),
+}
+
+
+def _open_app(name: str) -> bool:
+    """Пробует запустить установленное приложение по имени."""
+    try:
+        from nemus.core.tools.system import OpenApplicationTool
+
+        result: Any = OpenApplicationTool().execute(path=name)
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(getattr(result, "ok", False))
+
+
 def _open_command(text: str) -> str | None:
     m = _OPEN_RE.fullmatch(text)
     if not m:
         return None
     target = m.group(1).strip().strip("«»\"'")
-    if not target or len(target) > 40 or _OPEN_SKIP.search(target):
+    if not target or len(target) > 40:
+        return None
+    app = _APP_FIRST.get(target)
+    if app is not None:
+        app_name, url, label = app
+        if _open_app(app_name):
+            return f"Открываю приложение {label}."
+        site = (url, label)
+    else:
+        site = _SITE_URLS.get(target)
+    if site is not None:
+        url, label = site
+        try:
+            if _WINDOWS:
+                os.startfile(url)  # type: ignore[attr-defined]  # noqa: S606
+            else:
+                import webbrowser
+
+                webbrowser.open(url)
+        except Exception:  # noqa: BLE001
+            return None
+        return f"Открываю {label}."
+    if _OPEN_SKIP.search(target):
         return None
     if len(target.split()) > 3:
         return None
@@ -200,6 +321,40 @@ def _open_command(text: str) -> str | None:
         return None
     if getattr(result, "ok", False):
         return f"Открываю: {target}."
+    return f"Не нашла приложение «{target}»."
+
+
+def _game_mode_command(norm: str) -> str | None:
+    """Игровой режим голосом: «включи игровой режим» и т.п."""
+    if norm in (
+        "игровой режим", "режим игры", "включи игровой режим",
+        "включи режим игры", "вруби игровой режим",
+    ):
+        from nemus.core import game_mode
+
+        if game_mode.is_active():
+            return "Игровой режим уже включён."
+        # даём договорить ответ, потом выключаем микрофон и всё лишнее
+        threading.Timer(
+            1.6, lambda: game_mode.set_active(True, "voice")
+        ).start()
+        return "Включаю игровой режим. Переводчик — Control Alt T."
+    if norm in (
+        "выключи игровой режим", "выключи режим игры",
+        "отключи игровой режим", "отключи режим игры",
+    ):
+        from nemus.core import game_mode
+
+        game_mode.set_active(False, "voice")
+        return "Игровой режим выключен."
+    if norm in ("игровой режим включён", "статус игрового режима"):
+        from nemus.core import game_mode
+
+        return (
+            "Игровой режим включён."
+            if game_mode.is_active()
+            else "Игровой режим выключен."
+        )
     return None
 
 
@@ -208,6 +363,18 @@ def try_fast_command(text: str) -> str | None:
     raw = (text or "").strip()
     if not raw or len(raw) > 80:
         return None
+    # STT часто оставляет в начале «Нимус, открой Google» — снимаем слово
+    # активации, иначе быстрая команда не совпадает и уходит в агента
+    try:
+        from nemus.config import get_config
+        from nemus.voice.wakeword import strip_wake_prefix
+
+        words = get_config().voice.wake_word.words or []
+        stripped = strip_wake_prefix(raw, words)
+        if stripped:
+            raw = stripped
+    except Exception:  # noqa: BLE001
+        pass
     norm = _norm(raw)
     if norm in _TIME_EXACT:
         return _time_reply()
@@ -217,6 +384,8 @@ def try_fast_command(text: str) -> str | None:
         _volume_command,
         _media_command,
         _lock_command,
+        _game_mode_command,
+        _window_command,
         _open_command,
     ):
         try:
