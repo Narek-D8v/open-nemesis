@@ -621,7 +621,7 @@ class MessagingMixin:
         return int(allowed[0]) if allowed else None
 
     async def _maybe_lock_command(self, update: Any, text: str) -> bool:
-        """«Заблокируй ноут» из Telegram — NemoGuard без модели.
+        """«Заблокируй ноут» и «разблокируй ноут» из Telegram — без модели.
 
         Защищённый сценарий, а не «есть слово заблокируй»:
         * только владелец (админ или первый allowed_users);
@@ -634,8 +634,12 @@ class MessagingMixin:
             from nemoguard import store as guard_store
         except Exception:  # noqa: BLE001
             return False
-        if not guard.is_lock_phrase(text):
+        unlock = guard.is_unlock_phrase(text)
+        lock = guard.is_lock_phrase(text) if not unlock else False
+        if not lock and not unlock:
             return False
+        action = "unlock" if unlock else "lock"
+        verb = "разблокировать" if unlock else "заблокировать"
         message = getattr(update, "message", None)
         reply = getattr(update, "effective_message", None)
 
@@ -651,9 +655,11 @@ class MessagingMixin:
         owner = self._lock_owner_id()
         if owner is None or user_id != owner:
             guard_store.audit(
-                "lock_denied", source=f"telegram:{user_id}", reason="не владелец"
+                f"{action}_denied",
+                source=f"telegram:{user_id}",
+                reason="не владелец",
             )
-            await _answer("Блокировать экран может только владелец.")
+            await _answer(f"{verb.capitalize()} экран может только владелец.")
             return True
         forwarded = (
             getattr(message, "forward_date", None)
@@ -662,11 +668,14 @@ class MessagingMixin:
         )
         if forwarded:
             guard_store.audit(
-                "lock_rejected",
+                f"{action}_rejected",
                 source=f"telegram:{user_id}",
                 reason="пересланное сообщение",
             )
-            await _answer("Пересланное сообщение экран не блокирует. Напиши команду сама.")
+            await _answer(
+                f"Пересланное сообщение экран не {('разблокирует' if unlock else 'блокирует')}. "
+                "Напиши команду сама."
+            )
             return True
         date = getattr(message, "date", None)
         if date is not None:
@@ -674,27 +683,48 @@ class MessagingMixin:
             sent = date if date.tzinfo else date.replace(tzinfo=timezone.utc)
             if (now - sent).total_seconds() > self.LOCK_MSG_MAX_AGE:
                 guard_store.audit(
-                    "lock_rejected",
+                    f"{action}_rejected",
                     source=f"telegram:{user_id}",
                     reason="старое сообщение",
                 )
-                await _answer("Сообщение старое — не блокирую. Напиши команду заново.")
+                await _answer(
+                    f"Сообщение старое — не {('разблокирую' if unlock else 'блокирую')}. "
+                    "Напиши команду заново."
+                )
                 return True
         now_mono = time.monotonic()
         last_map = getattr(self, "_lock_request_at", None)
         if last_map is None:
             last_map = self._lock_request_at = {}
-        if now_mono - last_map.get(user_id, 0.0) < self.LOCK_REQUEST_INTERVAL:
-            guard_store.audit("lock_rate_limited", source=f"telegram:{user_id}")
+        rate_key = f"{user_id}:{action}"
+        if now_mono - last_map.get(rate_key, 0.0) < self.LOCK_REQUEST_INTERVAL:
+            guard_store.audit(
+                f"{action}_rate_limited", source=f"telegram:{user_id}"
+            )
             return True
-        last_map[user_id] = now_mono
-        ok, result = await asyncio.to_thread(
-            guard.request_lock, f"telegram:{user_id}", "команда из Telegram"
-        )
-        if ok:
-            await _answer("🔒 Блокирую экран NemoGuard.")
+        last_map[rate_key] = now_mono
+        if unlock:
+            ok, result = await asyncio.to_thread(
+                guard.request_unlock,
+                f"telegram:{user_id}",
+                "команда из Telegram",
+            )
         else:
-            await _answer(f"Не смогла заблокировать: {result}")
+            ok, result = await asyncio.to_thread(
+                guard.request_lock,
+                f"telegram:{user_id}",
+                "команда из Telegram",
+            )
+        if ok:
+            await _answer(
+                "🔓 Разблокировала экран NemoGuard."
+                if unlock
+                else "🔒 Блокирую экран NemoGuard."
+            )
+        else:
+            await _answer(
+                f"Не смогла {verb}: {result}"
+            )
         return True
 
     #: пересланное/старое сообщение не запускает сценарий, сек

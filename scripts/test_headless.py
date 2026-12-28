@@ -251,6 +251,102 @@ def test_telegram_autostart_commands() -> None:
     print("ok  автозапуск: установка, удаление и отсутствие задачи")
 
 
+def test_supervise_revives_crashed_daemon() -> None:
+    """Надзиратель перезапускает демон, а не оставляет его лежать."""
+    calls: list[list[str]] = []
+
+    class _Stop:
+        waits = 0
+
+        def is_set(self) -> bool:
+            return self.waits >= 2
+
+        def wait(self, timeout: float) -> bool:
+            self.waits += 1
+            return self.is_set()
+
+    old_delays = telegram_main.SUPERVISE_DELAYS
+    old_main = telegram_main.main
+    old_gui = telegram_main.gui_running
+    old_headless = telegram_main.headless_running
+    try:
+        telegram_main.SUPERVISE_DELAYS = (2.0,)
+        telegram_main.gui_running = lambda: None
+        telegram_main.headless_running = lambda: None
+        telegram_main.main = lambda argv: calls.append(argv) or (1 if len(calls) == 1 else 0)
+        assert telegram_main.supervise([], stop=_Stop()) == 0  # type: ignore[arg-type]
+        assert len(calls) == 2, "после падения демон поднялся заново"
+    finally:
+        telegram_main.SUPERVISE_DELAYS = old_delays
+        telegram_main.main = old_main
+        telegram_main.gui_running = old_gui
+        telegram_main.headless_running = old_headless
+    print("ok  надзиратель: упавший демон поднимается заново")
+
+
+def test_supervise_waits_for_gui_and_takes_over() -> None:
+    """Пока открыт GUI, надзиратель не spawned второй бот, но вернёт его после закрытия."""
+    calls: list[str] = []
+
+    class _Stop:
+        waits = 0
+
+        def is_set(self) -> bool:
+            return False
+
+        def wait(self, timeout: float) -> bool:
+            self.waits += 1
+            # 3 ожидания GUI + 1 после возврата demona
+            return self.waits >= 4
+
+    stop = _Stop()
+    old_main = telegram_main.main
+    old_gui = telegram_main.gui_running
+    old_headless = telegram_main.headless_running
+    try:
+        telegram_main.headless_running = lambda: None
+        telegram_main.gui_running = lambda: 123 if stop.waits < 3 else None
+        telegram_main.main = (
+            lambda argv: calls.append("yield") or telegram_main.EXIT_YIELD_TO_GUI
+            if len(calls) == 0
+            else calls.append("run") or 0
+        )
+        assert telegram_main.supervise([], stop=stop) == 0  # type: ignore[arg-type]
+        assert calls == ["yield", "run"], calls
+    finally:
+        telegram_main.main = old_main
+        telegram_main.gui_running = old_gui
+        telegram_main.headless_running = old_headless
+    print("ok  надзиратель: уступает GUI и возвращает демона после закрытия")
+
+
+def test_autostart_start_now() -> None:
+    """GUI может поднять headless-демона по требованию, не меняя автозапуск."""
+    original_supported = telegram_autostart.supported
+    original_run_schtasks = telegram_autostart._run_schtasks
+    calls: list[list[str]] = []
+
+    class Result:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    try:
+        telegram_autostart.supported = lambda: True
+        telegram_autostart._run_schtasks = lambda args: calls.append(args) or Result()
+        assert telegram_autostart.start_now() == (True, "")
+        assert calls == [["/Run", "/TN", "NemusTelegram"]], calls
+        Result.returncode = 1
+        ok, msg = telegram_autostart.start_now()
+        assert not ok and "кодом 1" in msg, msg
+        telegram_autostart.supported = lambda: False
+        assert not telegram_autostart.start_now()[0]
+    finally:
+        telegram_autostart.supported = original_supported
+        telegram_autostart._run_schtasks = original_run_schtasks
+    print("ok  запуск задачи NemusTelegram по требованию")
+
+
 def test_stdlib_log_bridge() -> None:
     """Ошибки python-telegram-bot не должны теряться без консоли."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -307,6 +403,9 @@ def main() -> int:
     test_ping_detects_dead_api()
     test_start_resets_old_error()
     test_telegram_autostart_commands()
+    test_autostart_start_now()
+    test_supervise_revives_crashed_daemon()
+    test_supervise_waits_for_gui_and_takes_over()
     test_stdlib_log_bridge()
     test_no_gui_import()
     print("\nHEADLESS TESTS PASSED")

@@ -314,8 +314,8 @@ _STRINGS: dict[str, dict[str, str]] = {
         "guard.err_mismatch": "Пароли не совпадают.",
         "guard.err_set": "Не получилось сохранить пароль: {msg}",
         "guard.replace_confirm": (
-            "Пароль уже задан. Заменить его? Ключ Google Authenticator и код "
-            "восстановления станут новыми — старый код в приложении перестанет работать."
+            "Пароль уже задан. Заменить его? Ключ Google Authenticator "
+            "останется прежним, а код восстановления станет новым."
         ),
         "guard.saved_ok": (
             "Пароль сохранён. Сохрани код восстановления и ключ Google Authenticator — "
@@ -326,6 +326,10 @@ _STRINGS: dict[str, dict[str, str]] = {
             "Отсканируй QR-код, введи 6-значный код из Google Authenticator в поле "
             "«6-значный код» и нажми «Подтвердить код». Без этого пароль не сохранится."
         ),
+        "guard.confirm_step_keep": (
+            "Ключ Google Authenticator не меняется: введи текущий 6-значный код "
+            "из приложения в поле «6-значный код» и нажми «Подтвердить код»."
+        ),
         "guard.err_code": "Код не подошёл: {msg}",
         "guard.totp_confirmed": "Код верный — Google Authenticator подключён, пароль сохранён.",
         "guard.recovery": "Код восстановления (показывается один раз): {code}",
@@ -333,11 +337,12 @@ _STRINGS: dict[str, dict[str, str]] = {
         "guard.totp_hint": (
             "Отсканируй QR-код: Google Authenticator → «+» → «Сканировать QR-код». "
             "Если камера не читает, добавь ключ вручную: «+» → «Ввести ключ настройки». "
-            "На экране блокировки вводи пароль и 6-значный код из приложения."
+            "На экране блокировки введи пароль или 6-значный код из приложения (любой один)."
         ),
         "guard.show_totp": "Показать QR и ключ",
         "guard.totp_key": "Ключ для ручного ввода: {secret}",
-        "guard.totp_now": "Код сейчас: {code}",
+        "guard.totp_now": "Код сейчас: {code} (меняется каждые 30 с)",
+        "guard.totp_left": "обновится через {seconds} с",
         "guard.qr_error": "Не получилось нарисовать QR-код: {msg}",
         "guard.totp_missing": (
             "Для этого пароля Google Authenticator не задан. Задай пароль заново."
@@ -349,13 +354,112 @@ _STRINGS: dict[str, dict[str, str]] = {
         "guard.lock_now": "Заблокировать экран сейчас",
         "guard.lock_title": "NemoGuard",
         "guard.lock_confirm": (
-            "Заблокировать экран сейчас? Понадобятся пароль и код Google Authenticator "
-            "или код восстановления."
+            "Заблокировать экран сейчас? Для входа понадобится пароль или код Google "
+            "Authenticator (или код восстановления)."
         ),
         "guard.note": (
-            "Забыл пароль — войди по коду Google Authenticator или коду восстановления. "
-            "Если потерял всё — удали data/nemoguard/secret.bin из консоли. Это может "
-            "сделать любой, у кого есть доступ к твоей учётной записи Windows."
+            "Код восстановления показывается только один раз при задании пароля и не "
+            "хранится в настройках (в файле лежит только его хеш) — повторно посмотреть "
+            "его нельзя; чтобы получить новый, задай пароль заново. Забыл пароль — войди "
+            "по коду Google Authenticator или коду восстановления. Если потерял всё — "
+            "удали data/nemoguard/secret.bin из консоли. Это может сделать любой, у кого "
+            "есть доступ к твоей учётной записи Windows."
+        ),
+        "guard.watch_box": "Наблюдение за ПК",
+        "guard.watch_hint": (
+            "Сторож следит за автозагрузкой и задачами планировщика, съёмными дисками, "
+            "Wi-Fi и DNS, камерой, микрофоном и экраном. Автозапуск с USB отключён. "
+            "Данные обновляет сторож; если он не запущен, список может быть старым."
+        ),
+        "guard.watch_refresh": "Обновить журнал",
+        "guard.watch_baseline": "Запомнить файлы",
+        "guard.watch_trap_reset": "Восстановить приманки",
+        "guard.watch_trap_confirm": (
+            "Пересоздать файлы-приманки? Старые файлы будут заменены новыми."
+        ),
+        "guard.watch.trap_reset_ok": "Приманки восстановлены: {count} файлов.",
+        "guard.watch.baseline_ok": "Эталон файлов обновлён: {count} файлов.",
+        "guard.watch.selfdefense_on": "Самозащита: хранитель сторожа работает",
+        "guard.watch.selfdefense_off": "Самозащита: хранитель сторожа не запущен",
+        "guard.watch.honeypot_ready": "Ловушка для шифровальщика: готова ({count} файлов)",
+        "guard.watch.honeypot_triggered": "Ловушка для шифровальщика: сработала",
+        "guard.watch.honeypot_none": "Ловушка для шифровальщика: не создана",
+        "guard.watch.integrity": "Эталон целостности: {count} файлов",
+        "guard.watch.integrity_none": "Эталон целостности: не задан",
+        "guard.watch.reason_changed": "изменён",
+        "guard.watch.reason_missing": "пропал",
+        "guard.watch.reason_extra": "лишний файл",
+        "guard.watch.suspects_none": "не определены",
+        "guard.watch.empty": "Событий безопасности пока нет.",
+        "guard.watch.autostart": "Автозагрузка: {count}",
+        "guard.watch.tasks": "Задачи планировщика: {count}",
+        "guard.watch.drives": "Съёмные диски: {drives}",
+        "guard.watch.drives_none": "нет",
+        "guard.watch.network": "Wi-Fi: {ssid}; DNS: {dns}",
+        "guard.watch.network_none": "Wi-Fi: нет; DNS: нет",
+        "guard.watch.access": "Сейчас используют: {items}",
+        "guard.watch.access_none": "Камера, микрофон и экран не используются.",
+        "guard.watch.kind_camera": "камера",
+        "guard.watch.kind_microphone": "микрофон",
+        "guard.watch.kind_screen": "экран",
+        "guard.watch.ev.autostart_added": "Новая автозагрузка: {name} ({source})",
+        "guard.watch.ev.autostart_changed": "Изменена автозагрузка: {name} ({source})",
+        "guard.watch.ev.autostart_removed": "Удалена автозагрузка: {name} ({source})",
+        "guard.watch.ev.scheduled_task_added": "Новая задача планировщика: {name}",
+        "guard.watch.ev.scheduled_task_removed": "Удалена задача планировщика: {name}",
+        "guard.watch.ev.usb_connected": "Подключён съёмный диск: {drive} {label}",
+        "guard.watch.ev.usb_disconnected": "Отключён съёмный диск: {drive} {label}",
+        "guard.watch.ev.usb_autorun_blocked": "Автозапуск с USB отключён",
+        "guard.watch.ev.wifi_connected": "Подключение к Wi-Fi: {ssid} (было: {previous})",
+        "guard.watch.ev.wifi_disconnected": "Wi-Fi отключён (было: {previous})",
+        "guard.watch.ev.dns_changed": "Сменились DNS: {servers} (было: {previous})",
+        "guard.watch.ev.access_started": "{kind}: {app} — используется",
+        "guard.watch.ev.access_stopped": "{kind}: {app} — больше не используется",
+        "guard.watch.ev.monitor_error": "Ошибка наблюдения ({check}): {error}",
+        "guard.watch.ev.file_changed": "Изменён файл: {file}",
+        "guard.watch.ev.file_missing": "Пропал файл: {file}",
+        "guard.watch.ev.file_added": "Появился новый файл: {file}",
+        "guard.watch.ev.file_restored": "Файл восстановлен: {file}",
+        "guard.watch.ev.integrity_baseline_created": (
+            "Создан эталон целостности: {count} файлов"
+        ),
+        "guard.watch.ev.integrity_baseline_updated": (
+            "Эталон целостности обновлён: {count} файлов"
+        ),
+        "guard.watch.ev.honeypot_created": (
+            "Создана ловушка для шифровальщика: {count} файлов"
+        ),
+        "guard.watch.ev.honeypot_reset": (
+            "Приманки ловушки восстановлены: {count} файлов"
+        ),
+        "guard.watch.ev.ransomware_detected": (
+            "Ловушка сработала: {reason} — {file}. Экран заблокирован. "
+            "Процессы: {suspects}"
+        ),
+        "guard.watch.ev.selfdefense_task_installed": (
+            "Самозащита: задача планировщика создана"
+        ),
+        "guard.watch.ev.selfdefense_failed": (
+            "Самозащита: не удалось создать задачу ({error})"
+        ),
+        "guard.watch.ev.watchdog_started": "Хранитель сторожа запущен",
+        "guard.watch.ev.watchdog_error": "Ошибка хранителя: {error}",
+        "guard.watch.ev.unlock_request": "Запрошена разблокировка: {source}",
+        "guard.watch.ev.remote_unlock": "Экран разблокирован удалённо: {source} {reason}",
+        "guard.watch.ev.remote_unlock_failed": (
+            "Удалённая разблокировка не удалась: {source}"
+        ),
+        "guard.watch.ev.unlock_request_ignored": (
+            "Заявка на разблокировку отклонена: {reason}"
+        ),
+        "guard.watch.ev.unlock_denied": (
+            "Разблокировка запрещена: {source} ({reason})"
+        ),
+        "guard.watch.ev.unlock_rejected": (
+            "Разблокировка отклонена: {source} ({reason})"
+        ),
+        "guard.watch.ev.unlock_rate_limited": (
+            "Разблокировка: слишком часто ({source})"
         ),
         "modules.enable": "Включить модули",
         "modules.enable_tip": (
@@ -444,8 +548,15 @@ _STRINGS: dict[str, dict[str, str]] = {
         "tg.autostart_tip": (
             "В автозагрузке Windows появится ярлык «Немуся Telegram». Он "
             "запускает бота после входа в систему даже с закрытым "
-            "приложением, а задача NemusTelegram перезапускает его при падении."
+            "приложением; надзиратель в задаче NemusTelegram сам поднимает "
+            "бота после сбоя и возвращает его после закрытия GUI."
         ),
+        "tg.daemon_start": "Запустить демона «Немуся Telegram» сейчас",
+        "tg.daemon_start_ok": (
+            "Задача запущена: пока открыто GUI, бота держит приложение, "
+            "а после закрытия подхватит демон."
+        ),
+        "tg.daemon_start_fail": "Не удалось запустить демона: {msg}",
         "tg.autostart_on": (
             "Автозапуск включён: ярлык «Немуся Telegram» и задача "
             "NemusTelegram активны."
@@ -1689,8 +1800,8 @@ _STRINGS: dict[str, dict[str, str]] = {
         "guard.err_mismatch": "Passwords do not match.",
         "guard.err_set": "Could not save the password: {msg}",
         "guard.replace_confirm": (
-            "A password is already set. Replace it? The Google Authenticator key and "
-            "the recovery code will change — the old code in the app will stop working."
+            "A password is already set. Replace it? The Google Authenticator key "
+            "stays the same, and the recovery code will be new."
         ),
         "guard.saved_ok": (
             "Password saved. Keep the recovery code and the Google Authenticator key — "
@@ -1702,6 +1813,10 @@ _STRINGS: dict[str, dict[str, str]] = {
             "“6-digit code” field and press “Confirm code”. The password is not saved "
             "until the code matches."
         ),
+        "guard.confirm_step_keep": (
+            "The Google Authenticator key stays the same: enter your current 6-digit "
+            "code into the “6-digit code” field and press “Confirm code”."
+        ),
         "guard.err_code": "Code did not match: {msg}",
         "guard.totp_confirmed": "Code is correct — Google Authenticator is connected, password saved.",
         "guard.recovery": "Recovery code (shown only once): {code}",
@@ -1709,11 +1824,12 @@ _STRINGS: dict[str, dict[str, str]] = {
         "guard.totp_hint": (
             "Scan the QR code: Google Authenticator → “+” → “Scan a QR code”. "
             "If the camera cannot read it, add the key manually: “+” → “Enter a setup key”. "
-            "On the lock screen enter the password and the 6-digit code from the app."
+            "On the lock screen enter the password or the 6-digit code from the app (any one)."
         ),
         "guard.show_totp": "Show QR and key",
         "guard.totp_key": "Key for manual entry: {secret}",
-        "guard.totp_now": "Current code: {code}",
+        "guard.totp_now": "Current code: {code} (changes every 30 s)",
+        "guard.totp_left": "refreshes in {seconds} s",
         "guard.qr_error": "Could not draw the QR code: {msg}",
         "guard.totp_missing": (
             "Google Authenticator is not set for this password. Set the password again."
@@ -1725,13 +1841,112 @@ _STRINGS: dict[str, dict[str, str]] = {
         "guard.lock_now": "Lock the screen now",
         "guard.lock_title": "NemoGuard",
         "guard.lock_confirm": (
-            "Lock the screen now? You will need the password and a Google Authenticator "
-            "code, or the recovery code."
+            "Lock the screen now? To unlock you need the password or a Google "
+            "Authenticator code (or the recovery code)."
         ),
         "guard.note": (
-            "Forgot the password — unlock with a Google Authenticator code or the recovery "
-            "code. If you lost everything, delete data/nemoguard/secret.bin in a terminal. "
-            "Anyone with access to your Windows account can do the same."
+            "The recovery code is shown only once when you set the password and is not "
+            "stored in settings (only its hash is kept) — it cannot be shown again; set "
+            "a new password to get a new code. Forgot the password — unlock with a Google "
+            "Authenticator code or the recovery code. If you lost everything, delete "
+            "data/nemoguard/secret.bin in a terminal. Anyone with access to your Windows "
+            "account can do the same."
+        ),
+        "guard.watch_box": "PC monitoring",
+        "guard.watch_hint": (
+            "The watcher tracks autostart and scheduled tasks, removable drives, "
+            "Wi-Fi and DNS, camera, microphone and screen. USB autorun is disabled. "
+            "The watcher updates the data; if it is not running, the list may be stale."
+        ),
+        "guard.watch_refresh": "Refresh log",
+        "guard.watch_baseline": "Remember files",
+        "guard.watch_trap_reset": "Restore decoys",
+        "guard.watch_trap_confirm": (
+            "Recreate the decoy files? The old files will be replaced with new ones."
+        ),
+        "guard.watch.trap_reset_ok": "Decoys restored: {count} files.",
+        "guard.watch.baseline_ok": "File baseline updated: {count} files.",
+        "guard.watch.selfdefense_on": "Self-defense: the watchdog is running",
+        "guard.watch.selfdefense_off": "Self-defense: the watchdog is not running",
+        "guard.watch.honeypot_ready": "Ransomware trap: ready ({count} files)",
+        "guard.watch.honeypot_triggered": "Ransomware trap: triggered",
+        "guard.watch.honeypot_none": "Ransomware trap: not created",
+        "guard.watch.integrity": "Integrity baseline: {count} files",
+        "guard.watch.integrity_none": "Integrity baseline: not set",
+        "guard.watch.reason_changed": "changed",
+        "guard.watch.reason_missing": "missing",
+        "guard.watch.reason_extra": "extra file",
+        "guard.watch.suspects_none": "not identified",
+        "guard.watch.empty": "No security events yet.",
+        "guard.watch.autostart": "Autostart: {count}",
+        "guard.watch.tasks": "Scheduled tasks: {count}",
+        "guard.watch.drives": "Removable drives: {drives}",
+        "guard.watch.drives_none": "none",
+        "guard.watch.network": "Wi-Fi: {ssid}; DNS: {dns}",
+        "guard.watch.network_none": "Wi-Fi: none; DNS: none",
+        "guard.watch.access": "In use now: {items}",
+        "guard.watch.access_none": "Camera, microphone and screen are not in use.",
+        "guard.watch.kind_camera": "camera",
+        "guard.watch.kind_microphone": "microphone",
+        "guard.watch.kind_screen": "screen",
+        "guard.watch.ev.autostart_added": "New autostart entry: {name} ({source})",
+        "guard.watch.ev.autostart_changed": "Autostart entry changed: {name} ({source})",
+        "guard.watch.ev.autostart_removed": "Autostart entry removed: {name} ({source})",
+        "guard.watch.ev.scheduled_task_added": "New scheduled task: {name}",
+        "guard.watch.ev.scheduled_task_removed": "Scheduled task removed: {name}",
+        "guard.watch.ev.usb_connected": "Removable drive connected: {drive} {label}",
+        "guard.watch.ev.usb_disconnected": "Removable drive disconnected: {drive} {label}",
+        "guard.watch.ev.usb_autorun_blocked": "USB autorun is disabled",
+        "guard.watch.ev.wifi_connected": "Wi-Fi connected: {ssid} (was: {previous})",
+        "guard.watch.ev.wifi_disconnected": "Wi-Fi disconnected (was: {previous})",
+        "guard.watch.ev.dns_changed": "DNS changed: {servers} (was: {previous})",
+        "guard.watch.ev.access_started": "{kind}: {app} — in use",
+        "guard.watch.ev.access_stopped": "{kind}: {app} — no longer in use",
+        "guard.watch.ev.monitor_error": "Monitoring error ({check}): {error}",
+        "guard.watch.ev.file_changed": "File changed: {file}",
+        "guard.watch.ev.file_missing": "File missing: {file}",
+        "guard.watch.ev.file_added": "New file: {file}",
+        "guard.watch.ev.file_restored": "File restored: {file}",
+        "guard.watch.ev.integrity_baseline_created": (
+            "Integrity baseline created: {count} files"
+        ),
+        "guard.watch.ev.integrity_baseline_updated": (
+            "Integrity baseline updated: {count} files"
+        ),
+        "guard.watch.ev.honeypot_created": (
+            "Ransomware trap created: {count} files"
+        ),
+        "guard.watch.ev.honeypot_reset": (
+            "Trap decoys restored: {count} files"
+        ),
+        "guard.watch.ev.ransomware_detected": (
+            "Trap triggered: {reason} — {file}. The screen is locked. "
+            "Processes: {suspects}"
+        ),
+        "guard.watch.ev.selfdefense_task_installed": (
+            "Self-defense: scheduled task created"
+        ),
+        "guard.watch.ev.selfdefense_failed": (
+            "Self-defense: could not create the task ({error})"
+        ),
+        "guard.watch.ev.watchdog_started": "Watcher watchdog started",
+        "guard.watch.ev.watchdog_error": "Watchdog error: {error}",
+        "guard.watch.ev.unlock_request": "Unlock requested: {source}",
+        "guard.watch.ev.remote_unlock": "Screen unlocked remotely: {source} {reason}",
+        "guard.watch.ev.remote_unlock_failed": (
+            "Remote unlock failed: {source}"
+        ),
+        "guard.watch.ev.unlock_request_ignored": (
+            "Unlock request ignored: {reason}"
+        ),
+        "guard.watch.ev.unlock_denied": (
+            "Unlock denied: {source} ({reason})"
+        ),
+        "guard.watch.ev.unlock_rejected": (
+            "Unlock rejected: {source} ({reason})"
+        ),
+        "guard.watch.ev.unlock_rate_limited": (
+            "Unlock: too often ({source})"
         ),
         "modules.enable": "Enable modules",
         "modules.enable_tip": (
@@ -1816,9 +2031,16 @@ _STRINGS: dict[str, dict[str, str]] = {
         "tg.autostart": "Start the Telegram bot at Windows sign-in",
         "tg.autostart_tip": (
             "A “Немуся Telegram” shortcut appears in Windows Startup. It starts "
-            "the bot after sign-in even when the app is closed, and the "
-            "NemusTelegram task restarts it if it crashes."
+            "the bot after sign-in even when the app is closed; the supervisor "
+            "in the NemusTelegram task restarts the bot after a crash and takes "
+            "it back when the GUI closes."
         ),
+        "tg.daemon_start": "Start the “Немуся Telegram” daemon now",
+        "tg.daemon_start_ok": (
+            "Task started: while the GUI is open the app holds the bot, and "
+            "the daemon takes over after the GUI closes."
+        ),
+        "tg.daemon_start_fail": "Could not start the daemon: {msg}",
         "tg.autostart_on": (
             "Autostart is on: the “Немуся Telegram” shortcut and the "
             "NemusTelegram task are active."

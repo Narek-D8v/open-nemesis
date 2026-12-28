@@ -14,7 +14,7 @@ import math
 import time
 from typing import Any, Callable
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QGraphicsEllipseItem,
     QGraphicsItem,
     QGraphicsPathItem,
@@ -52,7 +53,9 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
@@ -67,9 +70,11 @@ from nemus.core.scenarios import (
     ScenarioImportError,
     new_node,
     node_category_color_key,
+    node_summary,
     node_outputs,
     validate_scenario,
 )
+from nemus.gui.widgets import command_guide as guide
 from nemus.gui import i18n
 from nemus.gui.theme import (
     ACCENT_DANGER,
@@ -129,7 +134,7 @@ def _field_label(kind: str, field: str) -> str:
 
 
 def _option_label(field: str, value: str) -> str:
-    return _tr_or(f"commands.opt.{field}.{value}", str(value))
+    return _tr_or(f"commands.opt.{field}.{value}", guide.OPTION_LABELS.get(value, str(value)))
 
 
 def _category_label(category: str, fallback: str) -> str:
@@ -277,7 +282,158 @@ def _summary(kind: str, params: dict[str, Any]) -> str:
             "записать в {path}",
             path=p.get("path") or "—",
         )
-    return ""
+    return node_summary(kind, p)
+
+
+#: какие поля нужны правилу в зависимости от типа проверки
+_RULE_FIELDS = {
+    "process_running": ("value",),
+    "file_exists": ("value",),
+    "window_title": ("value",),
+    "weekday": ("value",),
+    "file_contains": ("value", "expected"),
+    "variable_equals": ("value", "expected"),
+    "variable_contains": ("value", "expected"),
+    "number_greater": ("value", "expected"),
+    "number_less": ("value", "expected"),
+    "time_between": ("start", "end"),
+}
+
+
+def _compact_combo(combo: QComboBox) -> QComboBox:
+    """Длинные варианты не должны распирать узкую панель."""
+    combo.setSizeAdjustPolicy(
+        QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+    )
+    combo.setMinimumContentsLength(8)
+    return combo
+
+
+class _InspectorLayout(QVBoxLayout):
+    """Колонка «подпись над полем» с тем же addRow, что у QFormLayout."""
+
+    def addRow(self, first: QWidget | str, field: QWidget | None = None) -> None:  # noqa: N802
+        if isinstance(first, str):
+            first = QLabel(first)
+        if isinstance(first, QLabel):
+            first.setWordWrap(True)
+        self.addWidget(first)
+        if field is not None:
+            if isinstance(field, QComboBox):
+                _compact_combo(field)
+            self.addWidget(field)
+
+
+_STYLE = f"""
+QDialog {{ background: {BG}; color: {TEXT}; }}
+QLabel, QCheckBox {{ color: {TEXT}; background: transparent; }}
+QLabel#HeaderLabel {{ font-size: 18px; font-weight: 700; }}
+QLabel#SectionLabel {{ font-size: 14px; font-weight: 700; }}
+QLabel#SubLabel {{ color: {TEXT_DIM}; }}
+QWidget#InspectorBody, QScrollArea, QScrollArea > QWidget > QWidget {{ background: transparent; }}
+QFrame#Card {{ background: {BG_ELEVATED}; border: 1px solid {BORDER}; border-radius: 10px; }}
+QLineEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
+    background: {BG}; color: {TEXT}; border: 1px solid {BORDER_LIGHT};
+    border-radius: 8px; padding: 5px 8px; selection-background-color: {ACCENT_PRIMARY}; }}
+QLineEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{
+    border-color: {ACCENT_PRIMARY}; }}
+QComboBox QAbstractItemView, QMenu {{
+    background: {BG_ELEVATED}; color: {TEXT}; border: 1px solid {BORDER_STRONG}; padding: 4px; }}
+QMenu::item {{ padding: 6px 22px; border-radius: 6px; }}
+QMenu::item:selected {{ background: {BORDER_STRONG}; }}
+QPushButton {{ background: {BG_ELEVATED}; color: {TEXT}; border: 1px solid {BORDER_LIGHT};
+    border-radius: 8px; padding: 6px 12px; }}
+QPushButton:hover {{ border-color: {ACCENT_PRIMARY}; }}
+QPushButton:pressed {{ background: {BORDER}; }}
+QPushButton:disabled {{ color: {TEXT_DIMMER}; border-color: {BORDER}; }}
+QPushButton[variant="primary"] {{ background: {ACCENT_PRIMARY}; color: {BG};
+    border-color: {ACCENT_PRIMARY}; font-weight: 700; padding: 6px 20px; }}
+QListWidget {{ background: {BG_ELEVATED}; color: {TEXT}; border: 1px solid {BORDER};
+    border-radius: 10px; padding: 4px; outline: 0; }}
+QListWidget::item {{ padding: 7px 6px; border-radius: 6px; }}
+QListWidget::item:hover {{ background: {BORDER}; }}
+QListWidget::item:selected {{ background: {BORDER_STRONG}; color: {TEXT}; }}
+QSplitter::handle {{ background: transparent; }}
+QCheckBox::indicator {{ width: 14px; height: 14px; border: 1px solid {BORDER_STRONG};
+    border-radius: 4px; background: {BG}; }}
+QCheckBox::indicator:checked {{ background: {ACCENT_PRIMARY}; border-color: {ACCENT_PRIMARY}; }}
+QAbstractScrollArea::corner {{ background: transparent; border: none; }}
+QScrollBar:vertical {{ background: transparent; width: 10px; }}
+QScrollBar:horizontal {{ background: transparent; height: 10px; }}
+QScrollBar::handle {{ background: {BORDER_STRONG}; border-radius: 4px; min-height: 30px; min-width: 30px; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
+QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
+"""
+
+
+class _NodePalette(QDialog):
+    """Быстрое добавление узла: набрал часть названия, нажал Enter."""
+
+    def __init__(self, parent: QWidget, kinds: list[str]) -> None:
+        super().__init__(parent, Qt.WindowType.Popup)
+        self.kind: str | None = None
+        self.resize(280, 320)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        self.edit = QLineEdit()
+        self.edit.setPlaceholderText(_tr_or("commands.palette_search", "Найти узел…"))
+        self.list = QListWidget()
+        layout.addWidget(self.edit)
+        layout.addWidget(self.list, 1)
+        self.about = QLabel()
+        self.about.setWordWrap(True)
+        self.about.setObjectName("SubLabel")
+        self.about.setMinimumHeight(48)
+        layout.addWidget(self.about)
+        self.list.currentItemChanged.connect(
+            lambda item, _old: self.about.setText(
+                guide.NODE_HELP.get(item.data(Qt.ItemDataRole.UserRole), "") if item else ""
+            )
+        )
+        for kind in kinds:
+            item = QListWidgetItem(_node_title(kind))
+            item.setData(Qt.ItemDataRole.UserRole, kind)
+            item.setForeground(QColor(_category_color(kind)))
+            self.list.addItem(item)
+        self.list.setCurrentRow(0)
+        self.edit.textChanged.connect(self._filter)
+        self.edit.installEventFilter(self)
+        self.list.itemClicked.connect(self._choose)
+        self.list.itemActivated.connect(self._choose)
+        self.edit.setFocus()
+
+    def _filter(self, text: str) -> None:
+        query = text.strip().casefold()
+        first = None
+        for row in range(self.list.count()):
+            item = self.list.item(row)
+            help_text = guide.NODE_HELP.get(item.data(Qt.ItemDataRole.UserRole), "")
+            hidden = query not in f"{item.text()} {help_text}".casefold()
+            item.setHidden(hidden)
+            if not hidden and first is None:
+                first = item
+        self.list.setCurrentItem(first)
+
+    def _choose(self, item: QListWidgetItem | None) -> None:
+        if item is not None and not item.isHidden():
+            self.kind = item.data(Qt.ItemDataRole.UserRole)
+            self.accept()
+
+    def eventFilter(self, obj: Any, event: Any) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.KeyPress:
+            key = event.key()
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self._choose(self.list.currentItem())
+                return True
+            if key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+                rows = [r for r in range(self.list.count()) if not self.list.item(r).isHidden()]
+                if rows:
+                    now = self.list.currentRow()
+                    index = rows.index(now) if now in rows else 0
+                    step = 1 if key == Qt.Key.Key_Down else -1
+                    self.list.setCurrentRow(rows[(index + step) % len(rows)])
+                return True
+        return super().eventFilter(obj, event)
 
 
 class PortItem(QGraphicsEllipseItem):
@@ -331,6 +487,7 @@ class NodeItem(QGraphicsItem):
             | QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges
         )
         self.setZValue(2)
+        self.setCursor(Qt.CursorShape.SizeAllCursor)
         self.has_error = False
         self.active = False
         self.drop_target = False
@@ -370,7 +527,7 @@ class NodeItem(QGraphicsItem):
         self.scene_ref.refresh_edges()
 
     def boundingRect(self) -> QRectF:  # noqa: N802
-        return QRectF(-PORT_R - 1, -1, NODE_W + (PORT_R + 1) * 2, self.card_h + 2)
+        return QRectF(-PORT_R - 1, -1, NODE_W + (PORT_R + 1) * 2, self.card_h + 7)
 
     def paint(self, painter: QPainter, option: Any, widget: Any = None) -> None:
         kind = self.node["kind"]
@@ -380,7 +537,11 @@ class NodeItem(QGraphicsItem):
         card = QPainterPath()
         card.addRoundedRect(rect, 12, 12)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        shadow = QPainterPath()
+        shadow.addRoundedRect(rect.translated(0, 4), 12, 12)
+        painter.fillPath(shadow, QColor(0, 0, 0, 70))
         painter.fillPath(card, QColor(BG_ELEVATED))
+        self.setToolTip(f"{_node_title(kind)}\n{_summary(kind, params)}".strip())
         # шапка в цвете категории
         painter.save()
         painter.setClipPath(card)
@@ -415,7 +576,7 @@ class NodeItem(QGraphicsItem):
         painter.save()
         painter.setClipPath(card)
         font = QFont(painter.font())
-        font.setPointSizeF(9.5)
+        font.setPixelSize(13)
         font.setBold(True)
         painter.setFont(font)
         painter.setPen(QColor(TEXT))
@@ -430,7 +591,7 @@ class NodeItem(QGraphicsItem):
             ),
         )
         font.setBold(False)
-        font.setPointSizeF(8.5)
+        font.setPixelSize(12)
         painter.setFont(font)
         painter.setPen(QColor(TEXT_DIM))
         multi = len(self.output_ports) > 1
@@ -448,7 +609,7 @@ class NodeItem(QGraphicsItem):
         )
         if multi:
             small = QFont(font)
-            small.setPointSizeF(7.0)
+            small.setPixelSize(10)
             painter.setFont(small)
             for name, port in self.output_ports.items():
                 if name in ("true", "false"):
@@ -469,6 +630,12 @@ class NodeItem(QGraphicsItem):
         painter.restore()
 
     def itemChange(self, change: QGraphicsItem.GraphicsItemChange, value: Any) -> Any:
+        if (
+            change == QGraphicsItem.GraphicsItemChange.ItemPositionChange
+            and self.scene_ref.mouseGrabberItem() is not None
+        ):
+            step = GRID_STEP / 2
+            return QPointF(round(value.x() / step) * step, round(value.y() / step) * step)
         if change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged:
             self.node["x"] = round(float(self.pos().x()), 1)
             self.node["y"] = round(float(self.pos().y()), 1)
@@ -892,6 +1059,16 @@ class NodeScene(QGraphicsScene):
             conn = self._connecting
             target = self._node_at(event.scenePos())
             self._cancel_connection()
+            drop = event.scenePos()
+            if (
+                target is None
+                and self.scenario is not None
+                and (drop - conn["origin"]).manhattanLength() > 40
+            ):
+                QTimer.singleShot(
+                    0,
+                    lambda: self.dialog._open_palette(drop, (conn["src"], conn["port"])),
+                )
             if self.scenario is not None and target is not None and target.node["id"] != conn["src"]:
                 port = "" if conn["port"] == "out" else conn["port"]
                 edge: dict[str, str] = {
@@ -924,6 +1101,18 @@ class NodeScene(QGraphicsScene):
             if snapshot is not None and self.scenario is not None and snapshot != self.scenario:
                 self.dialog._push_undo(snapshot)
             self.dialog._schedule_persist()
+
+    def mouseDoubleClickEvent(self, event: Any) -> None:  # noqa: N802
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and self.scenario is not None
+            and not self.items(event.scenePos())
+        ):
+            pos = event.scenePos()
+            QTimer.singleShot(0, lambda: self.dialog._open_palette(pos))
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def keyPressEvent(self, event: Any) -> None:  # noqa: N802
         mods = event.modifiers()
@@ -961,6 +1150,22 @@ class NodeScene(QGraphicsScene):
             self.duplicate_selected()
             event.accept()
             return
+        arrows = {
+            Qt.Key.Key_Left: (-1, 0),
+            Qt.Key.Key_Right: (1, 0),
+            Qt.Key.Key_Up: (0, -1),
+            Qt.Key.Key_Down: (0, 1),
+        }
+        moving = [i for i in self.selectedItems() if isinstance(i, NodeItem)]
+        if key in arrows and moving:
+            step = GRID_STEP if shift else GRID_STEP / 2
+            if not event.isAutoRepeat():
+                self.dialog._push_undo()
+            for item in moving:
+                item.moveBy(arrows[key][0] * step, arrows[key][1] * step)
+            self.dialog._schedule_persist()
+            event.accept()
+            return
         if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
             self.delete_selected()
             event.accept()
@@ -987,9 +1192,8 @@ class NodeView(QGraphicsView):
         self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
         self.setBackgroundBrush(QColor(BG))
         self.setFrameShape(QFrame.Shape.NoFrame)
-        self.setMinimumSize(460, 400)
+        self.setMinimumSize(320, 240)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setToolTip(i18n.tr("commands.canvas_tip"))
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._on_context_menu)
         self._panning = False
@@ -1032,8 +1236,15 @@ class NodeView(QGraphicsView):
         painter.drawPoints(points)
 
     def wheelEvent(self, event: Any) -> None:  # noqa: N802
-        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            self.zoom_by(1.15 if event.angleDelta().y() > 0 else 1 / 1.15)
+        # колесо — масштаб, Shift+колесо — прокрутка вбок
+        delta = event.angleDelta().y()
+        if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            bar = self.horizontalScrollBar()
+            bar.setValue(bar.value() - (delta or event.angleDelta().x()))
+            event.accept()
+            return
+        if delta:
+            self.zoom_by(1.0015 ** delta)
             event.accept()
             return
         super().wheelEvent(event)
@@ -1098,9 +1309,9 @@ class NodeView(QGraphicsView):
 
     def zoom_by(self, factor: float) -> None:
         current = self.transform().m11()
-        target = current * factor
-        if 0.35 <= target <= 2.5:
-            self.scale(factor, factor)
+        target = min(2.5, max(0.35, current * factor))
+        if abs(target - current) > 1e-6:
+            self.scale(target / current, target / current)
             self.zoomChanged.emit(target)
 
     def reset_zoom(self) -> None:
@@ -1231,7 +1442,14 @@ class CommandEditorDialog(QDialog):
         self._poll_timer.timeout.connect(self._poll_runs)
 
         self.setWindowTitle(i18n.tr("commands.window"))
-        self.resize(1320, 800)
+        self.setWindowFlag(Qt.WindowType.WindowMinimizeButtonHint, True)
+        self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
+        self.setSizeGripEnabled(True)
+        self.setStyleSheet(_STYLE)
+        area = self.screen().availableGeometry()
+        self.resize(
+            min(1320, int(area.width() * 0.92)), min(800, int(area.height() * 0.9))
+        )
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
@@ -1256,18 +1474,22 @@ class CommandEditorDialog(QDialog):
         top.addWidget(self.redo_btn)
         top.addStretch(1)
 
+        tools = QHBoxLayout()
+        tools.setSpacing(6)
+
         self.add_btn = QPushButton(i18n.tr("commands.add_node"))
         self.add_btn.setProperty("variant", "ghost")
         self.add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._add_menu = QMenu(self)
         self._fill_add_menu(self._add_menu, lambda kind: self._add_node(kind))
         self.add_btn.setMenu(self._add_menu)
-        top.addWidget(self.add_btn)
+        tools.addWidget(self.add_btn)
 
         self.layout_btn = QPushButton(i18n.tr("commands.auto_layout"))
         self.layout_btn.setProperty("variant", "ghost")
         self.layout_btn.clicked.connect(self._auto_layout)
-        top.addWidget(self.layout_btn)
+        tools.addWidget(self.layout_btn)
+        tools.addStretch(1)
 
         self.zoom_out_btn = QPushButton(i18n.tr("commands.zoom_out"))
         self.zoom_out_btn.setProperty("variant", "ghost")
@@ -1285,14 +1507,22 @@ class CommandEditorDialog(QDialog):
         self.fit_btn.setProperty("variant", "ghost")
         self.fit_btn.setToolTip(i18n.tr("commands.zoom_fit_tip"))
         self.fit_btn.clicked.connect(lambda: self.view.fit_contents())
-        top.addWidget(self.zoom_out_btn)
-        top.addWidget(self.zoom_reset_btn)
-        top.addWidget(self.zoom_in_btn)
-        top.addWidget(self.fit_btn)
+        tools.addWidget(self.zoom_out_btn)
+        tools.addWidget(self.zoom_reset_btn)
+        tools.addWidget(self.zoom_in_btn)
+        tools.addWidget(self.fit_btn)
 
         self.run_btn = QPushButton(i18n.tr("commands.run"))
         self.run_btn.setProperty("variant", "primary")
         self.run_btn.clicked.connect(self._run_current)
+        help_btn = QPushButton("?")
+        help_btn.setToolTip(_tr_or("commands.help_tip", "Горячие клавиши (F1)"))
+        help_btn.clicked.connect(self._show_help)
+        guide_btn = QPushButton("Гайд")
+        guide_btn.setToolTip("Как собирать команды: анимации, все узлы и примеры")
+        guide_btn.clicked.connect(self._show_guide)
+        top.addWidget(guide_btn)
+        top.addWidget(help_btn)
         top.addWidget(self.run_btn)
 
         self.stop_btn = QPushButton(i18n.tr("commands.stop"))
@@ -1302,13 +1532,15 @@ class CommandEditorDialog(QDialog):
         self.stop_btn.clicked.connect(self._stop_current)
         top.addWidget(self.stop_btn)
         root.addLayout(top)
+        root.addLayout(tools)
 
-        body = QHBoxLayout()
-        body.setSpacing(12)
+        body = QSplitter(Qt.Orientation.Horizontal)
+        body.setChildrenCollapsible(False)
+        body.setHandleWidth(10)
 
         # --- левая панель: список команд
         left = QWidget()
-        left.setFixedWidth(250)
+        left.setMinimumWidth(210)
         left_box = QVBoxLayout(left)
         left_box.setContentsMargins(0, 0, 0, 0)
         left_box.setSpacing(8)
@@ -1319,11 +1551,13 @@ class CommandEditorDialog(QDialog):
         left_box.addWidget(self.search_edit)
         self.list = QListWidget()
         self.list.setObjectName("CommandList")
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.list.currentItemChanged.connect(self._on_item_changed)
         self.list.itemChanged.connect(self._on_item_check)
         self.list.itemDoubleClicked.connect(self._on_item_double_clicked)
         left_box.addWidget(self.list, 1)
-        list_buttons = QHBoxLayout()
+        list_buttons = QGridLayout()
         new_btn = QPushButton(i18n.tr("commands.new"))
         new_btn.setProperty("variant", "ghost")
         new_btn.clicked.connect(self._new_scenario)
@@ -1334,11 +1568,6 @@ class CommandEditorDialog(QDialog):
         self.delete_btn = QPushButton(i18n.tr("commands.delete"))
         self.delete_btn.setProperty("variant", "ghost")
         self.delete_btn.clicked.connect(self._delete_scenario)
-        list_buttons.addWidget(new_btn, 1)
-        list_buttons.addWidget(rename_btn)
-        list_buttons.addWidget(self.delete_btn, 1)
-        left_box.addLayout(list_buttons)
-        io_buttons = QHBoxLayout()
         export_btn = QPushButton(i18n.tr("commands.export"))
         export_btn.setProperty("variant", "ghost")
         export_btn.setToolTip(i18n.tr("commands.export_tip"))
@@ -1347,20 +1576,23 @@ class CommandEditorDialog(QDialog):
         import_btn.setProperty("variant", "ghost")
         import_btn.setToolTip(i18n.tr("commands.import_tip"))
         import_btn.clicked.connect(self._import_scenario)
-        io_buttons.addWidget(export_btn, 1)
-        io_buttons.addWidget(import_btn, 1)
-        left_box.addLayout(io_buttons)
+        list_buttons.addWidget(new_btn, 0, 0, 1, 2)
+        list_buttons.addWidget(rename_btn, 1, 0)
+        list_buttons.addWidget(self.delete_btn, 1, 1)
+        list_buttons.addWidget(export_btn, 2, 0)
+        list_buttons.addWidget(import_btn, 2, 1)
+        left_box.addLayout(list_buttons)
         body.addWidget(left)
 
         # --- центр: холст
         self.scene = NodeScene(self)
         self.view = NodeView(self.scene, self)
         self.view.zoomChanged.connect(self._on_zoom_changed)
-        body.addWidget(self.view, 1)
+        body.addWidget(self.view)
 
         # --- правая панель: свойства узла
         right = QFrame()
-        right.setFixedWidth(290)
+        right.setMinimumWidth(250)
         right.setObjectName("Card")
         right_box = QVBoxLayout(right)
         right_box.setContentsMargins(12, 12, 12, 12)
@@ -1373,14 +1605,11 @@ class CommandEditorDialog(QDialog):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.inspector_body = QWidget()
         self.inspector_body.setObjectName("InspectorBody")
-        self.inspector_form = QFormLayout(self.inspector_body)
-        self.inspector_form.setContentsMargins(0, 0, 0, 0)
-        self.inspector_form.setSpacing(8)
-        # узкая панель: подпись над полем, поле на всю ширину
-        self.inspector_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
-        self.inspector_form.setFieldGrowthPolicy(
-            QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow
-        )
+        self.inspector_form = _InspectorLayout(self.inspector_body)
+        self.inspector_form.setContentsMargins(0, 0, 12, 0)
+        self.inspector_form.setSpacing(6)
+        self.inspector_form.setAlignment(Qt.AlignmentFlag.AlignTop)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidget(self.inspector_body)
         right_box.addWidget(scroll, 1)
         self.node_delete_btn = QPushButton(i18n.tr("commands.node_delete"))
@@ -1390,34 +1619,139 @@ class CommandEditorDialog(QDialog):
         right_box.addWidget(self.node_delete_btn)
         body.addWidget(right)
 
-        root.addLayout(body, 1)
+        body.setStretchFactor(0, 0)
+        body.setStretchFactor(1, 1)
+        body.setStretchFactor(2, 0)
+        body.setSizes([250, 720, 300])
+        root.addWidget(body, 1)
         self.validation_label = QLabel("")
         self.validation_label.setWordWrap(True)
         self.validation_label.setVisible(False)
-        root.addWidget(self.validation_label)
+        self.validation_label.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.validation_scroll = QScrollArea()
+        self.validation_scroll.setWidgetResizable(True)
+        self.validation_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.validation_scroll.setMaximumHeight(72)
+        self.validation_scroll.setWidget(self.validation_label)
+        self.validation_scroll.setVisible(False)
+        root.addWidget(self.validation_scroll)
         self.status = QLabel("")
         self.status.setObjectName("SubLabel")
         self.status.setWordWrap(True)
+        self.status.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
         root.addWidget(self.status)
 
         self._save_shortcut = QShortcut(QKeySequence.StandardKey.Save, self)
         self._save_shortcut.activated.connect(self._on_save_shortcut)
+        for keys, action in (
+            ("Ctrl++", lambda: self.view.zoom_by(1.2)),
+            ("Ctrl+=", lambda: self.view.zoom_by(1.2)),
+            ("Ctrl+-", lambda: self.view.zoom_by(1 / 1.2)),
+            ("Ctrl+0", lambda: self.view.reset_zoom()),
+        ):
+            QShortcut(QKeySequence(keys), self).activated.connect(action)
+        for keys, action in (
+            ("F1", self._show_help),
+            ("F5", self._run_current),
+            ("Shift+F5", self._stop_current),
+            ("Ctrl+F", lambda: (self.search_edit.setFocus(), self.search_edit.selectAll())),
+            ("Ctrl+N", self._new_scenario),
+            ("F2", self._rename_scenario),
+            ("Ctrl+K", lambda: self._open_palette()),
+            ("Ctrl+1", lambda: self.view.fit_contents()),
+        ):
+            QShortcut(QKeySequence(keys), self).activated.connect(action)
         self._update_undo_buttons()
         self._reload_list()
         self._populate_inspector(None)
         self._update_run_button()
+        self._body = body
+        settings = QSettings("Nemusya", "CommandEditor")
+        geometry = settings.value("geometry")
+        if geometry is not None:
+            self.restoreGeometry(geometry)
+        sizes = settings.value("splitter")
+        if sizes is not None:
+            body.restoreState(sizes)
+
+    def _store_layout(self) -> None:
+        settings = QSettings("Nemusya", "CommandEditor")
+        settings.setValue("geometry", self.saveGeometry())
+        settings.setValue("splitter", self._body.saveState())
+
+    def showEvent(self, event: Any) -> None:  # noqa: N802
+        super().showEvent(event)
+        QTimer.singleShot(0, self._center_view)
+        settings = QSettings("Nemusya", "CommandEditor")
+        if not settings.value("guide_seen"):
+            settings.setValue("guide_seen", "1")
+            QTimer.singleShot(200, self._show_guide)
+
+    def _show_help(self) -> None:
+        text = _tr_or(
+            "commands.help_text",
+            "Двойной клик по холсту или Ctrl+K — добавить узел\n"
+            "Потянуть связь в пустое место — новый узел сразу со связью\n"
+            "Колесо — масштаб, Shift+колесо — вбок\n"
+            "Средняя кнопка или Пробел+мышь — двигать холст\n"
+            "Ctrl+1 — показать всё, Ctrl+0 — 100%\n"
+            "Стрелки — сдвинуть узлы (с Shift крупнее)\n"
+            "Ctrl+C / V / D — копировать, вставить, дублировать\n"
+            "Ctrl+Z / Y — отменить, повторить\n"
+            "F5 — запустить, Shift+F5 — остановить\n"
+            "Ctrl+N — новая команда, F2 — переименовать, Ctrl+F — поиск",
+        )
+        QMessageBox.information(self, _tr_or("commands.help_title", "Горячие клавиши"), text)
+
+    def _open_palette(
+        self, scene_pos: QPointF | None = None, source: tuple[str, str] | None = None
+    ) -> None:
+        if self.current is None:
+            return
+        kinds = [k for k in NODE_SPECS if not (source and k.startswith("trigger_"))]
+        palette = _NodePalette(self, kinds)
+        anchor = (
+            self.view.mapFromScene(scene_pos)
+            if scene_pos is not None
+            else self.view.viewport().rect().center() - QPoint(140, 160)
+        )
+        point = self.view.viewport().mapToGlobal(anchor)
+        area = self.screen().availableGeometry()
+        palette.move(
+            max(area.left(), min(point.x(), area.right() - palette.width())),
+            max(area.top(), min(point.y(), area.bottom() - palette.height())),
+        )
+        if palette.exec() != QDialog.DialogCode.Accepted or palette.kind is None:
+            return
+        before = {n["id"] for n in self.current["nodes"]}
+        self._add_node(palette.kind, scene_pos=scene_pos)
+        added = [n for n in self.current["nodes"] if n["id"] not in before]
+        if source and added and source[0] in self.scene.node_items:
+            edge = {"from": source[0], "to": added[0]["id"]}
+            if source[1] != "out":
+                edge["port"] = source[1]
+            self.current["edges"].append(edge)
+            item = EdgeItem(self.scene, edge)
+            self.scene.addItem(item)
+            self.scene.edge_items.append(item)
+            self._schedule_persist()
+            self._refresh_validation()
 
     # ------------------------------------------------------------------ меню
     def _fill_add_menu(self, menu: QMenu, callback: Callable[[str], None]) -> None:
         for category, fallback in CATEGORIES:
             section = menu.addMenu(_category_label(category, fallback))
+            section.setToolTipsVisible(True)
             for kind, spec in NODE_SPECS.items():
                 if spec["category"] != category:
                     continue
-                section.addAction(
+                action = section.addAction(
                     _node_title(kind),
                     lambda checked=False, k=kind: callback(k),
                 )
+                action.setToolTip(guide.NODE_HELP.get(kind, ""))
 
     def _on_zoom_changed(self, scale: float) -> None:
         self.zoom_reset_btn.setText(f"{int(round(scale * 100))}%")
@@ -1508,7 +1842,9 @@ class CommandEditorDialog(QDialog):
         self._loading = False
         if selected_item is not None:
             self.list.setCurrentItem(selected_item)
-            self._open_scenario(selected_item.data(Qt.ItemDataRole.UserRole))
+            scenario_id = selected_item.data(Qt.ItemDataRole.UserRole)
+            if self.scene.scenario is not self.engine.find(scenario_id):
+                self._open_scenario(scenario_id)
         elif not scenarios:
             if query:
                 self.status.setText(i18n.tr("commands.search_empty", query=self._filter_text))
@@ -1639,7 +1975,7 @@ class CommandEditorDialog(QDialog):
         self.engine.delete(scenario_id)
         remaining = self.engine.all()
         self.current = remaining[0] if remaining else None
-        self._reload_list()
+        self._reload_list(select_id=self.current["id"] if self.current else None)
         if self.current is None:
             self._loading = True
             self.scene.load(None)
@@ -1701,8 +2037,15 @@ class CommandEditorDialog(QDialog):
     # ---------------------------------------------------------------- холст
     def _center_view(self) -> None:
         if self.current is None or not self.current["nodes"]:
+            self.view.reset_zoom()
             self.view.centerOn(0, 0)
             return
+        if self.isVisible():
+            self.view.fit_contents()
+            if self.view.transform().m11() > 1.0:
+                self.view.reset_zoom()
+            else:
+                return
         xs = [float(node.get("x", 0.0)) for node in self.current["nodes"]]
         ys = [float(node.get("y", 0.0)) for node in self.current["nodes"]]
         self.view.centerOn(
@@ -1815,7 +2158,7 @@ class CommandEditorDialog(QDialog):
     def _refresh_validation(self) -> list[dict[str, Any]]:
         if self.current is None:
             self._issues = []
-            self.validation_label.setVisible(False)
+            self.validation_scroll.setVisible(False)
             self.validation_label.setText("")
             return []
         try:
@@ -1836,7 +2179,7 @@ class CommandEditorDialog(QDialog):
                 item.has_error = has_error
                 item.update()
         if not issues:
-            self.validation_label.setVisible(False)
+            self.validation_scroll.setVisible(False)
             self.validation_label.setText("")
             return issues
         lines = [f"• {self._issue_text(issue)}" for issue in issues]
@@ -1845,17 +2188,16 @@ class CommandEditorDialog(QDialog):
             f"color: {ACCENT_DANGER};" if has_error else f"color: {TEXT_DIM};"
         )
         self.validation_label.setText("\n".join(lines))
-        self.validation_label.setVisible(True)
+        self.validation_scroll.setVisible(True)
         return issues
 
     # ------------------------------------------------------------ инспектор
     def _clear_inspector(self) -> None:
-        while self.inspector_form.rowCount():
-            row = self.inspector_form.takeRow(0)
-            for layout_item in (row.labelItem, row.fieldItem):
-                widget = layout_item.widget() if layout_item is not None else None
-                if widget is not None:
-                    widget.deleteLater()
+        while self.inspector_form.count():
+            widget = self.inspector_form.takeAt(0).widget()
+            if widget is not None:
+                widget.hide()  # иначе до удаления виден под новыми полями
+                widget.deleteLater()
 
     def _on_selection_changed(self) -> None:
         if self._loading:
@@ -1899,14 +2241,23 @@ class CommandEditorDialog(QDialog):
         title.setStyleSheet(f"color: {ACCENT_PRIMARY}; font-weight: 600;")
         title.setWordWrap(True)
         self.inspector_form.addRow(title)
+        about = QLabel(guide.NODE_HELP.get(kind, ""))
+        about.setObjectName("SubLabel")
+        self.inspector_form.addRow(about)
+        hidden = guide.hidden_fields(kind, params)
         for field_spec in spec["fields"]:
             name = field_spec["name"]
+            if name in hidden:
+                continue
             label = QLabel(_field_label(kind, name))
             label.setObjectName("SubLabel")
             widget = self._make_field_widget(node, field_spec, params.get(name))
             if widget is None:
                 self.inspector_form.addRow(label)
                 continue
+            example = guide.PLACEHOLDERS.get((kind, name))
+            if example and isinstance(widget, QLineEdit):
+                widget.setPlaceholderText(example)
             self.inspector_form.addRow(label, widget)
         hint = QLabel(i18n.tr("commands.vars_hint"))
         hint.setObjectName("SubLabel")
@@ -2052,7 +2403,7 @@ class CommandEditorDialog(QDialog):
         outer.setSpacing(6)
         if depth > 0:
             header = QHBoxLayout()
-            op_combo = QComboBox()
+            op_combo = _compact_combo(QComboBox())
             op_combo.addItem(_tr_or("commands.opt.groupop.all", "Все (И)"), "all")
             op_combo.addItem(_tr_or("commands.opt.groupop.any", "Хотя бы одно (ИЛИ)"), "any")
             op_combo.setCurrentIndex(1 if group.get("op") == "any" else 0)
@@ -2061,7 +2412,7 @@ class CommandEditorDialog(QDialog):
                     g, "op", c.currentData(), n
                 )
             )
-            header.addWidget(op_combo, 1)
+            outer.addWidget(op_combo)
             negate = QCheckBox(i18n.tr("commands.rules_not"))
             negate.setChecked(bool(group.get("negate")))
             negate.toggled.connect(
@@ -2070,8 +2421,10 @@ class CommandEditorDialog(QDialog):
                 )
             )
             header.addWidget(negate)
+            header.addStretch(1)
             del_btn = QPushButton("×")
-            del_btn.setFixedWidth(26)
+            del_btn.setFixedWidth(32)
+            del_btn.setStyleSheet("padding: 2px 0;")
             del_btn.setToolTip(i18n.tr("commands.rules_remove_group"))
             del_btn.clicked.connect(
                 lambda _=False, g=group, n=node, p=parent: self._remove_rule_item(g, n, p)
@@ -2088,7 +2441,7 @@ class CommandEditorDialog(QDialog):
                 outer.addWidget(card)
             elif isinstance(rule, dict):
                 outer.addWidget(self._rule_row(node, group, rule))
-        btn_row = QHBoxLayout()
+        btn_row = QVBoxLayout()
         add_rule = QPushButton(i18n.tr("commands.rules_add"))
         add_rule.setProperty("variant", "ghost")
         add_rule.clicked.connect(
@@ -2113,7 +2466,7 @@ class CommandEditorDialog(QDialog):
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(3)
         top = QHBoxLayout()
-        combo = QComboBox()
+        combo = _compact_combo(QComboBox())
         for check in RULE_CHECKS:
             combo.addItem(_option_label("check", check), check)
         idx = combo.findData(str(rule.get("check") or "process_running"))
@@ -2124,7 +2477,7 @@ class CommandEditorDialog(QDialog):
                 r, "check", c.currentData(), n
             )
         )
-        top.addWidget(combo, 1)
+        layout.addWidget(combo)
         negate = QCheckBox(i18n.tr("commands.rules_not"))
         negate.setChecked(bool(rule.get("negate")))
         negate.toggled.connect(
@@ -2133,15 +2486,18 @@ class CommandEditorDialog(QDialog):
             )
         )
         top.addWidget(negate)
+        top.addStretch(1)
         del_btn = QPushButton("×")
-        del_btn.setFixedWidth(26)
+        del_btn.setFixedWidth(32)
+        del_btn.setStyleSheet("padding: 2px 0;")
         del_btn.setToolTip(i18n.tr("commands.rules_remove"))
         del_btn.clicked.connect(
             lambda _=False, g=group, r=rule, n=node: self._remove_rule(g, r, n)
         )
         top.addWidget(del_btn)
         layout.addLayout(top)
-        for key in ("value", "expected", "start", "end"):
+        check = str(rule.get("check") or "process_running")
+        for key in _RULE_FIELDS.get(check, ("value", "expected", "start", "end")):
             edit = QLineEdit(str(rule.get(key) or ""))
             edit.setPlaceholderText(_field_label("condition", key))
             edit.textEdited.connect(
@@ -2154,7 +2510,10 @@ class CommandEditorDialog(QDialog):
         self, rule: dict[str, Any], key: str, value: Any, node: dict[str, Any]
     ) -> None:
         rule[key] = value
-        self._rules_changed(node)
+        if key == "check":
+            self._reload_node_inspector(node)  # у проверки свой набор полей
+        else:
+            self._rules_changed(node)
 
     def _rule_group_changed(
         self, group: dict[str, Any], key: str, value: Any, node: dict[str, Any]
@@ -2250,7 +2609,48 @@ class CommandEditorDialog(QDialog):
                 item.sync_outputs()
                 self.scene.prune_stale_edges(node["id"], node_outputs(node))
             item.update()
+            if guide.CONTROL_FIELDS.get(node["kind"]) == name:
+                QTimer.singleShot(0, lambda n=node["id"]: self._refresh_fields(n))
         self._schedule_persist()
+
+    def _refresh_fields(self, node_id: str) -> None:
+        item = self.scene.node_items.get(node_id)
+        if item is not None and item.isSelected():
+            self._populate_inspector(item)
+
+    # -------------------------------------------------------------- гайд
+    def _show_guide(self) -> None:
+        dialog = guide.GuideDialog(self, {kind: _node_title(kind) for kind in NODE_SPECS})
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.example:
+            self._create_example(dialog.example)
+
+    def _create_example(self, example: tuple) -> None:
+        name, nodes, edges = example
+        self._save_now()
+        try:
+            names = {scenario["name"] for scenario in self.engine.all()}
+            unique, number = name, 2
+            while unique in names:
+                unique, number = f"{name} {number}", number + 1
+            created = self.engine.create(unique)
+            built = []
+            for kind, x, y, params in nodes:
+                node = new_node(kind, x, y)
+                node["params"].update(params)
+                built.append(node)
+            created["enabled"] = False
+            created["nodes"] = built
+            created["edges"] = [
+                {"from": built[a]["id"], "to": built[b]["id"], **({"port": port} if port else {})}
+                for a, b, port in edges
+            ]
+            self.engine.update(created)
+        except ValueError as exc:
+            QMessageBox.warning(self, i18n.tr("commands.window"), str(exc))
+            return
+        self.search_edit.clear()
+        self.current = self.engine.find(created["id"])
+        self._reload_list(select_id=created["id"])
 
     # -------------------------------------------------------------- сохранение
     def _schedule_persist(self) -> None:
@@ -2412,6 +2812,7 @@ class CommandEditorDialog(QDialog):
         )
 
     def closeEvent(self, event: Any) -> None:  # noqa: N802
+        self._store_layout()
         self._save_now()
         self._poll_timer.stop()
         self._pending_save.stop()
@@ -2420,9 +2821,11 @@ class CommandEditorDialog(QDialog):
         super().closeEvent(event)
 
     def accept(self) -> None:
+        self._store_layout()
         self._save_now()
         super().accept()
 
     def reject(self) -> None:
+        self._store_layout()
         self._save_now()
         super().reject()

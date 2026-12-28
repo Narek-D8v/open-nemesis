@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 import platform
 import threading
+import time
 from typing import Callable
 
 from nemus.utils.logger import logger
@@ -103,33 +104,67 @@ def start_hotkeys(
 
         user32 = ctypes.windll.user32
         registered: dict[int, str] = {}
-        for index, name, mods, vk in entries:
-            if user32.RegisterHotKey(None, index, mods, vk):
-                registered[index] = name
-            else:
-                logger.warning(
-                    f"Не удалось занять горячую клавишу {bindings[name]}."
-                )
-        if not registered:
-            return
-        logger.info(
-            "Горячие клавиши: "
-            + ", ".join(f"{bindings[n]} — {n}" for n in registered.values())
-        )
+        pending = list(entries)
+        # Headless-демон при открытии GUI выходит с задержкой до пары секунд.
+        # Пока он держит клавиши, повторяем попытку, а не сдаёмся навсегда.
+        deadline = time.monotonic() + 120.0
+        next_retry = 0.0
+        reported_success = False
+        reported_fail = False
         msg = wintypes.MSG()
         try:
-            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                if msg.message != WM_HOTKEY:
-                    continue
-                name = registered.get(int(msg.wParam))
-                callback = handlers.get(name) if name else None
-                if callback is not None:
-                    threading.Thread(
-                        target=_safe_call,
-                        args=(callback, name or ""),
-                        daemon=True,
-                        name=f"hotkey-{name}",
-                    ).start()
+            while True:
+                now = time.monotonic()
+                if pending and now >= next_retry:
+                    for entry in list(pending):
+                        index, name, mods, vk = entry
+                        if user32.RegisterHotKey(None, index, mods, vk):
+                            registered[index] = name
+                            pending.remove(entry)
+                    if not pending:
+                        if not reported_success:
+                            reported_success = True
+                            logger.info(
+                                "Горячие клавиши: "
+                                + ", ".join(
+                                    f"{bindings[n]} — {n}"
+                                    for n in registered.values()
+                                )
+                            )
+                        next_retry = 0.0
+                    else:
+                        if now >= deadline and not reported_fail:
+                            reported_fail = True
+                            if registered and not reported_success:
+                                reported_success = True
+                                logger.info(
+                                    "Горячие клавиши: "
+                                    + ", ".join(
+                                        f"{bindings[n]} — {n}"
+                                        for n in registered.values()
+                                    )
+                                )
+                            for entry in pending:
+                                logger.warning(
+                                    "Не удалось занять горячую клавишу "
+                                    f"{bindings[entry[1]]}."
+                                )
+                        next_retry = now + (1.0 if now < deadline else 30.0)
+                while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+                    if msg.message != WM_HOTKEY:
+                        continue
+                    name = registered.get(int(msg.wParam))
+                    callback = handlers.get(name) if name else None
+                    if callback is not None:
+                        threading.Thread(
+                            target=_safe_call,
+                            args=(callback, name or ""),
+                            daemon=True,
+                            name=f"hotkey-{name}",
+                        ).start()
+                if not pending and not registered:
+                    return
+                time.sleep(0.01 if pending else 0.02)
         except Exception:  # noqa: BLE001
             logger.exception("Горячие клавиши: цикл сообщений упал")
         finally:

@@ -97,6 +97,30 @@ def is_enabled() -> bool:
     return status()[0]
 
 
+def daemon_running() -> bool:
+    """Жив ли процесс headless-демона (по метке PID в data/headless.lock)."""
+    try:
+        from nemus.utils.instance_lock import headless_running
+
+        return headless_running() is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def start_now() -> tuple[bool, str]:
+    """Запускает задачу NemusTelegram прямо сейчас, не меняя автозапуск."""
+    if not supported():
+        return False, "Автозапуск доступен только в Windows."
+    try:
+        result = _run_schtasks(["/Run", "/TN", TASK_NAME])
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"Не удалось запустить задачу: {exc}"
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        return False, detail or f"schtasks завершился с кодом {result.returncode}"
+    return True, ""
+
+
 def set_enabled(enabled: bool) -> tuple[bool, str]:
     """Создаёт или удаляет задачу автозапуска. Возвращает (успех, ошибка)."""
     if not supported():

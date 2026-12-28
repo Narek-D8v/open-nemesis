@@ -78,27 +78,32 @@ def is_configured() -> bool:
     return bool(str(block.get("secret") or "").strip())
 
 
-def prepare_setup(password: str) -> dict[str, str]:
+def prepare_setup(password: str, *, keep_totp: bool = False) -> dict[str, str]:
     """Готовит пароль и ключ Google Authenticator, но ещё не сохраняет их.
 
-    Возвращает ``{"recovery": ..., "totp_secret": ...}``. Пароль
-    сохранится только после :func:`confirm_setup` с верным кодом из
-    приложения — без Google Authenticator настройка не завершится.
+    ``keep_totp=True`` при смене пароля оставляет уже привязанный в
+    телефоне ключ (подтвердить его всё равно нужно текущим кодом),
+    чтобы не приходилось заново сканировать QR. Возвращает
+    ``{"recovery": ..., "totp_secret": ...}``. Пароль сохранится только
+    после :func:`confirm_setup` с верным кодом из приложения — без Google
+    Authenticator настройка не завершится.
     """
-    password = (password or "").strip()
-    if len(password) < MIN_PASSWORD_LEN:
+    password = password or ""
+    # пробелы по краям проверяем на длину, но НЕ вырезаем из самого пароля:
+    # экран блокировки сравнивает введённую строку как есть
+    if len(password.strip()) < MIN_PASSWORD_LEN:
         raise ValueError(f"Пароль слишком короткий: нужно минимум {MIN_PASSWORD_LEN} символа.")
     recovery = make_recovery_code()
-    totp_secret = totp.generate_secret()
+    secret = totp_secret() if keep_totp and is_configured() else totp.generate_secret()
     _PENDING.clear()
     _PENDING.update(
         {
             "password": password,
             "recovery": recovery,
-            "totp_secret": totp_secret,
+            "totp_secret": secret,
         }
     )
-    return {"recovery": recovery, "totp_secret": totp_secret}
+    return {"recovery": recovery, "totp_secret": secret}
 
 
 def pending_setup() -> bool:
@@ -123,16 +128,12 @@ def confirm_setup(code: str) -> dict[str, str]:
     if not secret or not password:
         raise ValueError("Сначала начни настройку пароля.")
     if not totp.verify(secret, code):
-        # код мог прийти из уже добавленного в приложение ключа: если он
-        # подходит к сохранённому ключу, оставляем этот ключ, а не новый
-        saved = totp_secret()
-        if saved and totp.verify(saved, code):
-            secret = saved
-        else:
-            raise ValueError(
-                "Код из Google Authenticator не подошёл. Добавь в приложение "
-                "ключ с экрана и проверь время на телефоне."
-            )
+        # молча откатываться на старый ключ нельзя: на экране показывался
+        # новый QR, и тогда приложение и хранилище расходятся навсегда
+        raise ValueError(
+            "Код из Google Authenticator не подошёл. Добавь в приложение "
+            "ключ с экрана и проверь время на телефоне."
+        )
     record = {
         "version": 2,
         "password": _hash_record(password, os.urandom(16)),
@@ -184,26 +185,66 @@ def verify_totp(code: str) -> bool:
     return totp.verify(secret, code)
 
 
-def check_unlock(password: str, code: str = "") -> str:
-    """Проверяет ввод на экране блокировки.
+def check_unlock_details(password: str, code: str = "") -> dict[str, Any]:
+    """Проверяет ввод на экране блокировки с разбором по факторам.
 
-    Google Authenticator обязателен: нужен пароль и 6-значный код из
-    приложения. Код восстановления в поле пароля остаётся запасным путём.
-    Возвращает ``"password+totp"``, ``"recovery"`` или ``""``.
+    Достаточно одного фактора: пароль, или 6-значный код из Google
+    Authenticator, или код восстановления в поле пароля.
+    Возвращает ``method`` (``"password+totp"``, ``"password"``, ``"totp"``,
+    ``"recovery"`` или ``""``) и булевы флаги ``password_ok`` / ``totp_ok`` /
+    ``recovery_ok`` для аудита и подсказки. Никакие секреты или введённые
+    значения не возвращаются.
     """
-    if not password:
-        return ""
-    if verify_recovery(password):
-        return "recovery"
-    if verify_password(password) and verify_totp(code):
-        return "password+totp"
-    return ""
+    record = store.load_secret() or {}
+    pwd = password or ""
+    recovery_ok = False
+    password_ok = False
+    totp_ok = False
+    if pwd:
+        norm = normalize_recovery(pwd)
+        recovery_ok = bool(norm) and _verify_record(norm, record.get("recovery") or {})
+        password_ok = _verify_record(pwd, record.get("password") or {})
+    secret = str((record.get("totp") or {}).get("secret") or "")
+    totp_ok = bool(secret) and totp.verify(secret, code)
+    if recovery_ok:
+        method = "recovery"
+    elif password_ok and totp_ok:
+        method = "password+totp"
+    elif password_ok:
+        method = "password"
+    elif totp_ok:
+        method = "totp"
+    else:
+        method = ""
+    return {
+        "method": method,
+        "password_ok": password_ok,
+        "totp_ok": totp_ok,
+        "recovery_ok": recovery_ok,
+    }
+
+
+def check_unlock(password: str, code: str = "") -> str:
+    """Проверяет ввод на экране блокировки; возвращает метод или ``""``."""
+    return str(check_unlock_details(password, code)["method"])
+
+
+def unlock_error_text(details: dict[str, Any], attempts_left: int | None = None) -> str:
+    """Одинаковое сообщение для любого неверного ввода.
+
+    Не раскрывает, какой фактор подошёл: иначе по экрану блокировки можно
+    отдельно проверять пароль. Разбор по факторам есть в аудите и в
+    ``python -m nemoguard check``.
+    """
+    suffix = f" Осталось попыток: {attempts_left}." if attempts_left is not None else ""
+    return "Неверный пароль или код Google Authenticator." + suffix
 
 
 __all__ = [
     "MIN_PASSWORD_LEN",
     "cancel_setup",
     "check_unlock",
+    "check_unlock_details",
     "confirm_setup",
     "configure",
     "is_configured",
@@ -212,6 +253,7 @@ __all__ = [
     "pending_setup",
     "prepare_setup",
     "totp_secret",
+    "unlock_error_text",
     "verify_password",
     "verify_recovery",
     "verify_totp",

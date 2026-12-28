@@ -23,7 +23,12 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import auth, autostart, store
+from . import auth, store
+
+try:
+    from . import autostart
+except ImportError:  # автозапуск опционален: без него сторож всё работает
+    autostart = None  # type: ignore[assignment]
 
 #: минимальная пауза между заявками на блокировку, сек
 MIN_REQUEST_INTERVAL = 5.0
@@ -52,6 +57,20 @@ def _normalize(text: str) -> str:
 def is_lock_phrase(text: str) -> bool:
     """Проверяет, просит ли фраза заблокировать экран."""
     return bool(_LOCK_RE.fullmatch(_normalize(text)))
+
+
+_UNLOCK_RE = re.compile(
+    r"^(?:немуся[,\s]+)?"
+    r"(?:разблокируй|отопри|разлочь|сними\s+блокировку|убери\s+блокировку|"
+    r"открой\s+(?:экран|ноутбук|ноут|компьютер|комп|пк|систему|рабочий\s+стол))"
+    r"(?:\s+(?:пожалуйста|срочно|сейчас))?"
+    r"(?:\s+(?:ноутбук|ноут|компьютер|комп|экран|пк|систему|рабочий\s+стол))?$"
+)
+
+
+def is_unlock_phrase(text: str) -> bool:
+    """Проверяет, просит ли фраза разблокировать экран NemoGuard."""
+    return bool(_UNLOCK_RE.fullmatch(_normalize(text)))
 
 
 def is_configured() -> bool:
@@ -114,14 +133,20 @@ def ensure_daemon_running() -> bool:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-    except OSError:
+    except OSError as exc:
+        store.audit("daemon_spawn_failed", error=str(exc))
         return False
-    # даём процессу время записать PID
+    # даём процессу время записать PID и убеждаемся, что он не умер сразу
     deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:
         if store.daemon_pid():
-            return True
+            time.sleep(0.4)
+            if store.daemon_pid():
+                return True
+            store.audit("daemon_exited_early")
+            return False
         time.sleep(0.1)
+    store.audit("daemon_spawn_timeout")
     return False
 
 
@@ -163,13 +188,48 @@ def request_lock(
     except OSError as exc:
         return False, f"Не получилось передать заявку NemoGuard: {exc}"
     store.audit("request", source=payload["source"], reason=payload["reason"])
-    try:
-        autostart.install()
-    except Exception:  # noqa: BLE001
-        pass
+    if autostart is not None:
+        try:
+            autostart.install()
+        except Exception:  # noqa: BLE001
+            pass
     if not ensure_daemon_running():
         return False, "Сторож NemoGuard не запустился. Запусти: python -m nemoguard run"
     return True, "Запросила блокировку NemoGuard."
+
+
+def request_unlock(
+    source: str = "cli",
+    reason: str = "",
+    *,
+    min_interval: float = 0.0,
+) -> tuple[bool, str]:
+    """Просит NemoGuard снять замок (только если экран заблокирован)."""
+    if not is_configured():
+        return False, "NemoGuard не настроен."
+    if not store.get_state().get("locked"):
+        return False, "Экран NemoGuard сейчас не заблокирован."
+    now = time.time()
+    payload = {
+        "action": "unlock",
+        "source": str(source or "cli")[:40],
+        "reason": str(reason or "")[:200],
+        "ts": now,
+        "nonce": uuid.uuid4().hex,
+    }
+    doc = {"payload": payload, "sig": sign(payload)}
+    try:
+        folder = store.requests_dir()
+        path = folder / f"{time.time_ns()}-{payload['nonce'][:8]}.json"
+        store.atomic_write_json(path, doc)
+    except OSError as exc:
+        return False, f"Не получилось передать заявку NemoGuard: {exc}"
+    store.audit(
+        "unlock_request", source=payload["source"], reason=payload["reason"]
+    )
+    if not ensure_daemon_running():
+        return False, "Сторож NemoGuard не запустился."
+    return True, "Запросила разблокировку NemoGuard."
 
 
 def cleanup_requests() -> list[Path]:
@@ -218,11 +278,22 @@ def take_request(path: Path) -> dict[str, Any] | None:
 
 def status() -> dict[str, Any]:
     state = store.get_state()
+    record = store.load_secret() or {}
+    pw = record.get("password") if isinstance(record.get("password"), dict) else {}
+    rec = record.get("recovery") if isinstance(record.get("recovery"), dict) else {}
+    totp_block = record.get("totp") if isinstance(record.get("totp"), dict) else {}
     return {
         "configured": is_configured(),
         "locked": state["locked"],
         "locked_at": state.get("locked_at"),
         "daemon_pid": store.daemon_pid(),
+        # только схема полей, никаких хешей и секретов
+        "secret_schema": {
+            "version": record.get("version"),
+            "password_keys": sorted(pw),
+            "recovery_keys": sorted(rec),
+            "totp_present": bool(totp_block.get("secret")),
+        },
     }
 
 
@@ -232,7 +303,9 @@ __all__ = [
     "ensure_daemon_running",
     "is_configured",
     "is_lock_phrase",
+    "is_unlock_phrase",
     "request_lock",
+    "request_unlock",
     "sign",
     "status",
     "take_request",

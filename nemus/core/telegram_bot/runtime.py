@@ -37,6 +37,15 @@ class RuntimeMixin:
 
 
     @property
+    def starting(self) -> bool:
+        """Поток бота жив, но старт ещё не завершён (идёт сборка и сеть)."""
+        thread = self._thread
+        if thread is None or not thread.is_alive() or self._start_error:
+            return False
+        return not self._ready.is_set()
+
+
+    @property
     def healthy(self) -> bool:
         """Живы ли поток бота и polling, а не только объект приложения.
 
@@ -300,6 +309,10 @@ class RuntimeMixin:
         """
         if self.running:
             return True
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            # Прошлый поток ещё поднимается или завершается — второй не нужен.
+            return self.starting
         state._last_error = ""
         # Ошибка прошлой попытки не должна блокировать новую: иначе бот
         # поднимется, но start() сочтёт его сломанным из-за старого текста.
@@ -388,7 +401,14 @@ class RuntimeMixin:
         state._last_error = ""  # старое сообщение об ошибке больше не актуально
         self._stop_webapp()
         if self._loop is None or self._app is None:
+            # Поток мог ещё подниматься (Application не создан). Даём ему
+            # увидеть стоп-сигнал и завершиться, иначе он оживёт зомби и
+            # начнёт polling рядом с новым ботом (конфликт 409).
+            thread = self._thread
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=10)
             state._active_bot = None if state._active_bot is self else state._active_bot
+            self._thread = None
             self._release_lock()
             return
         try:
@@ -646,7 +666,11 @@ class RuntimeMixin:
             self._task_lock = asyncio.Lock()
             self._inbox_lock = asyncio.Lock()
             self._register_handlers()
-
+            if self._stopping.is_set():
+                self._close_loop()
+                self._release_lock()
+                self._ready.set()
+                return
 
             self._loop.run_until_complete(self._app.initialize())
             self._loop.run_until_complete(self._app.start())
@@ -666,6 +690,11 @@ class RuntimeMixin:
             if url:
                 self._schedule_webapp_menu(url)
             state._active_bot = self
+            if self._stopping.is_set():
+                self._ready.set()
+                self._loop.run_until_complete(self._shutdown())
+                self._close_loop()
+                return
             self._start_services()
             self._ready.set()
             if self._stopping.is_set():

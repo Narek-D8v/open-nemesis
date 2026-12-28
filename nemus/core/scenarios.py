@@ -24,9 +24,11 @@ import copy
 import ctypes
 import json
 import os
+import random
 import re
 import threading
 import time
+import urllib.request
 from uuid import uuid4
 import uuid
 import webbrowser
@@ -76,8 +78,14 @@ TRIGGER_KINDS = frozenset(
         "trigger_schedule",
         "trigger_manual",
         "trigger_startup",
+        "trigger_process",
+        "trigger_file",
     }
 )
+#: узлы с двумя выходами true / false
+BRANCH_KINDS = ("condition", "condition_group", "wait_for", "random_branch")
+#: предел длины значения переменной и ответа по сети / из файла
+MAX_VALUE_LEN = 4000
 CATEGORY_TRIGGER = "trigger"
 CATEGORY_FLOW = "flow"
 CATEGORY_ACTION = "action"
@@ -382,6 +390,100 @@ NODE_SPECS: dict[str, dict[str, Any]] = {
     },
 }
 
+def _f(name: str, label: str, type_: str = "text", default: Any = "", **extra: Any) -> dict[str, Any]:
+    return {"name": name, "label": label, "type": type_, "default": default, **extra}
+
+
+def _node(title: str, category: str, *fields: dict[str, Any], outputs: tuple[str, ...] = ("out",)) -> dict[str, Any]:
+    return {"title": title, "category": category, "outputs": list(outputs), "fields": list(fields)}
+
+
+_MEDIA_KEYS = {
+    "play_pause": "playpause",
+    "next": "nexttrack",
+    "previous": "prevtrack",
+    "mute": "volumemute",
+    "volume_up": "volumeup",
+    "volume_down": "volumedown",
+}
+
+NODE_SPECS.update(
+    {
+        "trigger_process": _node(
+            "Процесс запустился / закрылся", CATEGORY_TRIGGER,
+            _f("process", "Имя процесса"),
+            _f("event", "Событие", "choice", "started", options=["started", "stopped"]),
+        ),
+        "trigger_file": _node(
+            "Файл изменился", CATEGORY_TRIGGER,
+            _f("path", "Путь к файлу"),
+        ),
+        "wait_for": _node(
+            "Ждать условие", CATEGORY_FLOW,
+            _f("check", "Проверка", "choice", "process_running",
+               options=["process_running", "file_exists", "window_title"]),
+            _f("value", "Значение"),
+            _f("timeout", "Ждать не дольше, с", "number", 30.0, min=1.0, max=MAX_DELAY_SECONDS),
+            outputs=("true", "false"),
+        ),
+        "random_branch": _node(
+            "Случайная ветка", CATEGORY_FLOW,
+            _f("chance", "Шанс ветки true, %", "number", 50, min=0, max=100),
+            outputs=("true", "false"),
+        ),
+        "action_math": _node(
+            "Посчитать", CATEGORY_ACTION,
+            _f("name", "Результат в переменную", default="result"),
+            _f("a", "Число A", default="0"),
+            _f("op", "Операция", "choice", "+", options=["+", "-", "*", "/", "%"]),
+            _f("b", "Число B", default="1"),
+        ),
+        "action_random": _node(
+            "Случайное значение", CATEGORY_ACTION,
+            _f("name", "Результат в переменную", default="random"),
+            _f("choices", "Варианты (через |), иначе число"),
+            _f("low", "Число от", "number", 1, min=-1000000, max=1000000),
+            _f("high", "Число до", "number", 100, min=-1000000, max=1000000),
+        ),
+        "action_text": _node(
+            "Обработать текст", CATEGORY_ACTION,
+            _f("name", "Результат в переменную", default="text"),
+            _f("source", "Исходный текст", default="{last}"),
+            _f("op", "Операция", "choice", "trim",
+               options=["trim", "upper", "lower", "length", "replace", "regex"]),
+            _f("find", "Найти / шаблон"),
+            _f("replace", "Заменить на"),
+        ),
+        "action_read_file": _node(
+            "Прочитать файл", CATEGORY_ACTION,
+            _f("path", "Файл (из папки сценариев)", default="events.log"),
+            _f("name", "В переменную", default="content"),
+        ),
+        "action_http_get": _node(
+            "Запрос по сети (GET)", CATEGORY_ACTION,
+            _f("url", "Адрес", default="https://"),
+            _f("name", "Ответ в переменную", default="response"),
+        ),
+        "action_clipboard_set": _node(
+            "Скопировать в буфер", CATEGORY_ACTION, _f("text", "Текст")
+        ),
+        "action_clipboard_get": _node(
+            "Взять из буфера", CATEGORY_ACTION, _f("name", "В переменную", default="clipboard")
+        ),
+        "action_media": _node(
+            "Звук и музыка", CATEGORY_ACTION,
+            _f("command", "Команда", "choice", "play_pause", options=list(_MEDIA_KEYS)),
+            _f("times", "Сколько раз", "number", 1, min=1, max=50),
+        ),
+        "action_screenshot": _node("Снимок экрана", CATEGORY_ACTION),
+    }
+)
+NODE_SPECS["action_set_variable"]["fields"].append(
+    _f("scope", "Хранить", "choice", "run", options=["run", "forever"])
+)
+for _spec in (NODE_SPECS["condition"],):
+    _spec["fields"][0]["options"] += ["variable_contains", "number_greater", "number_less"]
+
 #: порядок категорий в меню редактора
 CATEGORIES: tuple[tuple[str, str], ...] = (
     (CATEGORY_TRIGGER, "Триггеры"),
@@ -428,7 +530,14 @@ RULE_CHECKS = (
     "weekday",
     "window_title",
     "variable_equals",
+    "variable_contains",
+    "number_greater",
+    "number_less",
 )
+
+
+def _to_number(value: Any) -> float:
+    return float(str(value).strip().replace(",", "."))
 
 
 def normalize_rules(raw: Any, depth: int = 0) -> list[dict[str, Any]]:
@@ -602,7 +711,7 @@ def normalize_scenario(raw: dict[str, Any] | None) -> dict[str, Any] | None:
             if src_kind == "switch":
                 if not re.fullmatch(r"case_\d+|default", port):
                     continue
-            elif src_kind in ("condition", "condition_group"):
+            elif src_kind in BRANCH_KINDS:
                 if port not in ("true", "false"):
                     continue
             elif src_kind == "loop":
@@ -649,6 +758,34 @@ def new_scenario(name: str = "Новая команда", group: str = "") -> di
 def node_summary(kind: str, params: dict[str, Any]) -> str:
     """Короткая подпись узла на карточке (что он делает)."""
     p = params or {}
+    if kind == "trigger_process":
+        word = "закрылся" if p.get("event") == "stopped" else "запустился"
+        return f"{p.get('process') or '—'} {word}"
+    if kind == "trigger_file":
+        return str(p.get("path") or "—")
+    if kind == "wait_for":
+        return f"ждать: {p.get('value') or '—'} ({p.get('timeout'):g} с)"
+    if kind == "random_branch":
+        return f"шанс {p.get('chance')}%"
+    if kind == "action_math":
+        return f"{p.get('name')} = {p.get('a')} {p.get('op')} {p.get('b')}"
+    if kind == "action_random":
+        source = p.get("choices") or f"{p.get('low')}…{p.get('high')}"
+        return f"{p.get('name')} = {source}"
+    if kind == "action_text":
+        return f"{p.get('name')} = {p.get('op')}({p.get('source')})"
+    if kind == "action_read_file":
+        return f"{p.get('name')} ← {p.get('path') or '—'}"
+    if kind == "action_http_get":
+        return str(p.get("url") or "—")
+    if kind == "action_clipboard_set":
+        return str(p.get("text") or "—")
+    if kind == "action_clipboard_get":
+        return f"буфер → {p.get('name')}"
+    if kind == "action_media":
+        return f"{p.get('command')} × {p.get('times')}"
+    if kind == "action_screenshot":
+        return "сделать снимок экрана"
     if kind == "trigger_phrase":
         return f"«{p.get('text') or '—'}»"
     if kind == "trigger_hotkey":
@@ -675,8 +812,14 @@ def node_summary(kind: str, params: dict[str, Any]) -> str:
             return f"день недели: {p.get('value') or '—'}"
         if check == "window_title":
             return f"окно: {p.get('value') or '—'}"
-        if check == "variable_equals":
-            return f"{p.get('value') or '—'} = {p.get('expected') or '—'}"
+        signs = {
+            "variable_equals": "=",
+            "variable_contains": "содержит",
+            "number_greater": ">",
+            "number_less": "<",
+        }
+        if check in signs:
+            return f"{p.get('value') or '—'} {signs[check]} {p.get('expected') or '—'}"
         return str(check or "—")
     if kind == "condition_group":
         op = "И" if p.get("op") != "any" else "ИЛИ"
@@ -753,6 +896,11 @@ def validate_scenario(
                 check_rule(child, node, depth + 1)
             return
         check = rule.get("check")
+        if check in ("variable_contains", "number_greater", "number_less"):
+            for field in ("value", "expected"):
+                if not str(rule.get(field) or "").strip():
+                    add("commands.err.empty_field", node, field)
+            return
         val = str(rule.get("value") or "").strip()
         exp = str(rule.get("expected") or "").strip()
         if check in ("process_running", "file_exists", "window_title", "variable_equals"):
@@ -776,6 +924,21 @@ def validate_scenario(
         params = node.get("params") or {}
         value = str(params.get("value") or "").strip()
         expected = str(params.get("expected") or "").strip()
+        required = {
+            "trigger_process": ("process",),
+            "trigger_file": ("path",),
+            "wait_for": ("value",),
+            "action_math": ("name", "a", "b"),
+            "action_random": ("name",),
+            "action_text": ("name",),
+            "action_read_file": ("path", "name"),
+            "action_http_get": ("url", "name"),
+            "action_clipboard_set": ("text",),
+            "action_clipboard_get": ("name",),
+        }
+        for field in required.get(kind, ()):
+            if not str(params.get(field) or "").strip():
+                add("commands.err.empty_field", node, field)
         if kind == "trigger_phrase":
             if not str(params.get("text") or "").strip():
                 add("commands.err.empty_field", node, "text")
@@ -1157,12 +1320,9 @@ def _system_values() -> dict[str, str]:
     }
 
 
-def append_log_line(path: str, text: str) -> Path:
-    """Дописывает строку в файл внутри песочницы scenario_logs.
+def _sandbox_path(path: str) -> Path:
+    """Путь внутри scenario_logs; выход за пределы папки запрещён."""
 
-    Выход за пределы папки запрещён. Если файл больше лимита, старый
-    переименовывается в ``*.1`` и запись идёт в новый.
-    """
     def norm(path_obj: Path) -> str:
         # Windows иногда возвращает префикс длинных путей \\?\ — убираем его
         text = os.path.normcase(str(path_obj))
@@ -1185,11 +1345,21 @@ def append_log_line(path: str, text: str) -> Path:
         inside = False
     if not inside:
         raise PermissionError(
-            f"запись запрещена: файл должен лежать в {SCENARIO_LOG_DIR}"
+            f"доступ запрещён: файл должен лежать в {SCENARIO_LOG_DIR}"
         )
     target = resolved
     if target.is_dir():
         raise IsADirectoryError(f"это папка, а не файл: {target.name}")
+    return target
+
+
+def append_log_line(path: str, text: str) -> Path:
+    """Дописывает строку в файл внутри песочницы scenario_logs.
+
+    Выход за пределы папки запрещён. Если файл больше лимита, старый
+    переименовывается в ``*.1`` и запись идёт в новый.
+    """
+    target = _sandbox_path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     line = str(text or "") + "\n"
     data = line.encode("utf-8")
@@ -1311,9 +1481,89 @@ def _eval_rule_tree(
     elif check == "variable_equals":
         name = value.strip()
         result = bool(name) and variables.get(name, "") == expected
+    elif check == "variable_contains":
+        result = bool(expected) and expected.casefold() in variables.get(value.strip(), "").casefold()
+    elif check in ("number_greater", "number_less"):
+        try:
+            left, right = _to_number(variables.get(value.strip(), "")), _to_number(expected)
+            result = left > right if check == "number_greater" else left < right
+        except ValueError:
+            result = False
     else:
         result = False
     return (not result) if negate else result
+
+
+def _value_math(p: dict[str, Any]) -> str:
+    a, b = _to_number(p.get("a")), _to_number(p.get("b"))
+    op = p.get("op")
+    if op == "+":
+        result = a + b
+    elif op == "-":
+        result = a - b
+    elif op == "*":
+        result = a * b
+    elif op == "/":
+        result = a / b
+    else:
+        result = a % b
+    return str(int(result)) if result.is_integer() else f"{result:.10g}"
+
+
+def _value_random(p: dict[str, Any]) -> str:
+    choices = [c.strip() for c in str(p.get("choices") or "").split("|") if c.strip()]
+    if choices:
+        return random.choice(choices)
+    low, high = sorted((int(p.get("low") or 0), int(p.get("high") or 0)))
+    return str(random.randint(low, high))
+
+
+def _value_text(p: dict[str, Any]) -> str:
+    source, find = str(p.get("source") or ""), str(p.get("find") or "")
+    op = p.get("op")
+    if op == "upper":
+        return source.upper()
+    if op == "lower":
+        return source.lower()
+    if op == "length":
+        return str(len(source))
+    if op == "replace":
+        return source.replace(find, str(p.get("replace") or "")) if find else source
+    if op == "regex":
+        match = re.search(find, source) if find else None
+        if match is None:
+            return ""
+        return (match.group(1) if match.groups() else match.group(0)) or ""
+    return source.strip()
+
+
+def _value_read_file(p: dict[str, Any]) -> str:
+    with _sandbox_path(str(p.get("path") or "")).open(encoding="utf-8", errors="ignore") as fh:
+        return fh.read(MAX_VALUE_LEN)
+
+
+def _value_http_get(p: dict[str, Any]) -> str:
+    url = str(p.get("url") or "").strip()
+    if not re.match(r"^https?://", url, re.IGNORECASE):
+        raise ValueError("адрес должен начинаться с http:// или https://")
+    with urllib.request.urlopen(url, timeout=10) as response:  # noqa: S310
+        return response.read(MAX_VALUE_LEN).decode("utf-8", errors="ignore")
+
+
+def _value_clipboard(_p: dict[str, Any]) -> str:
+    import pyperclip  # noqa: PLC0415
+
+    return str(pyperclip.paste() or "")
+
+
+_VALUE_ACTIONS: dict[str, Callable[[dict[str, Any]], str]] = {
+    "action_math": _value_math,
+    "action_random": _value_random,
+    "action_text": _value_text,
+    "action_read_file": _value_read_file,
+    "action_http_get": _value_http_get,
+    "action_clipboard_get": _value_clipboard,
+}
 
 
 class ScenarioImportError(ValueError):
@@ -1374,6 +1624,10 @@ class ScenarioEngine:
         #: колбэк о шагах для пошагового дебага в редакторе
         self.on_node: Callable[[dict[str, Any]], None] | None = None
         self._local = threading.local()
+        #: что в последний раз видели триггеры процесса и файла
+        self._watch: dict[tuple[str, str, str], Any] = {}
+        self.vars_path = self.path.with_name("scenario_vars.json")
+        self._globals = self._load_globals()
         self._load()
 
     # ------------------------------------------------------------- хранилище
@@ -1407,6 +1661,24 @@ class ScenarioEngine:
             os.replace(tmp, self.path)
         except OSError as exc:
             logger.warning(f"Сценарии: не удалось сохранить файл: {exc}")
+
+    def _load_globals(self) -> dict[str, str]:
+        try:
+            raw = json.loads(self.vars_path.read_text(encoding="utf-8"))
+            return {str(k): str(v) for k, v in raw.items()}
+        except (OSError, json.JSONDecodeError, AttributeError):
+            return {}
+
+    def _set_global(self, name: str, value: str) -> None:
+        with self._lock:
+            self._globals[name] = value
+            try:
+                self.vars_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.vars_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(self._globals, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, self.vars_path)
+            except OSError as exc:
+                logger.warning(f"Сценарии: не удалось сохранить переменные: {exc}")
 
     # ---------------------------------------------------------------- CRUD
     def all(self) -> list[dict[str, Any]]:
@@ -1710,7 +1982,9 @@ class ScenarioEngine:
                 if cooldown > 0 and last is not None and now - last < cooldown:
                     out["suppressed"].append(name)
                     break
-                result = self._launch(scenario["id"], start_node=node["id"])
+                result = self._launch(
+                    scenario["id"], start_node=node["id"], variables={"text": str(text)}
+                )
                 if result is not None:
                     self._text_cooldowns[ckey] = now
                     out["launched"].append(name)
@@ -1763,6 +2037,10 @@ class ScenarioEngine:
                             last_runs[node["id"]] = moment
                             due.append((scenario["id"], node["id"]))
                         continue
+                    if node["kind"] in ("trigger_process", "trigger_file"):
+                        if self._watch_fired(scenario["id"], node):
+                            due.append((scenario["id"], node["id"]))
+                        continue
                     if node["kind"] != "trigger_schedule":
                         continue
                     params = node["params"]
@@ -1795,6 +2073,30 @@ class ScenarioEngine:
                 launched.append(scenario_id)
         return launched
 
+    def _watch_fired(self, scenario_id: str, node: dict[str, Any]) -> bool:
+        """Первое наблюдение только запоминается, срабатывает лишь изменение."""
+        params = node["params"]
+        if node["kind"] == "trigger_process":
+            target = str(params.get("process") or "").strip()
+            state: Any = _process_running(target)
+        else:
+            target = str(params.get("path") or "").strip()
+            try:
+                state = os.stat(os.path.expandvars(os.path.expanduser(target))).st_mtime
+            except OSError:
+                state = None
+        if not target:
+            return False
+        key = (scenario_id, node["id"], target)
+        seen = key in self._watch
+        old = self._watch.get(key)
+        self._watch[key] = state
+        if not seen or old == state:
+            return False
+        if node["kind"] == "trigger_process":
+            return state == (params.get("event") != "stopped")
+        return state is not None
+
     # ------------------------------------------------------------ выполнение
     def _concurrency(self, scenario_id: str) -> str:
         scenario = self.find(scenario_id)
@@ -1812,14 +2114,17 @@ class ScenarioEngine:
         return True
 
     def _launch(
-        self, scenario_id: str, start_node: str | None = None
+        self,
+        scenario_id: str,
+        start_node: str | None = None,
+        variables: dict[str, str] | None = None,
     ) -> Future[RunResult] | RunResult | None:
         """Запускает сценарий в пуле; без пула (тесты) — синхронно."""
         mode = self._concurrency(scenario_id)
         if self._pool is None:
             if mode == "skip" and scenario_id in self._running:
                 return None
-            return self.run(scenario_id, start_node=start_node)
+            return self.run(scenario_id, start_node=start_node, variables=variables)
         with self._lock:
             if mode == "skip" and self._run_count.get(scenario_id, 0) > 0:
                 return None
@@ -1831,7 +2136,7 @@ class ScenarioEngine:
             self._run_count[scenario_id] = self._run_count.get(scenario_id, 0) + 1
             self._running.add(scenario_id)
             future = self._pool.submit(
-                self._run_safely, scenario_id, start_node, event
+                self._run_safely, scenario_id, start_node, event, variables
             )
         return future
 
@@ -1840,9 +2145,12 @@ class ScenarioEngine:
         scenario_id: str,
         start_node: str | None,
         event: threading.Event | None = None,
+        variables: dict[str, str] | None = None,
     ) -> RunResult:
         try:
-            return self.run(scenario_id, start_node=start_node, cancel_event=event)
+            return self.run(
+                scenario_id, start_node=start_node, cancel_event=event, variables=variables
+            )
         finally:
             with self._lock:
                 left = self._run_count.get(scenario_id, 1) - 1
@@ -1869,6 +2177,7 @@ class ScenarioEngine:
         scenario_id: str,
         start_node: str | None = None,
         cancel_event: threading.Event | None = None,
+        variables: dict[str, str] | None = None,
     ) -> RunResult:
         """Выполняет сценарий от выбранного триггера (или от всех триггеров)."""
         scenario = self.find(scenario_id)
@@ -1924,6 +2233,7 @@ class ScenarioEngine:
             edges=edges,
             max_steps=int(scenario.get("max_steps") or MAX_STEPS),
             cancel=cancel_event,
+            variables={**self._globals, **(variables or {})},
         )
         timeout = float(scenario.get("timeout_sec") or 0.0)
         if timeout > 0:
@@ -2032,6 +2342,14 @@ class ScenarioEngine:
                     truth = _eval_rule_tree(group, ctx.variables, ctx.last_result)
                     step_text = f"группа условий: {'да' if truth else 'нет'}"
                     ctx.result.steps.append(step_text)
+                elif kind == "random_branch":
+                    truth = random.random() * 100 < float(params.get("chance") or 0)
+                    step_text = f"случайная ветка: {'да' if truth else 'нет'}"
+                    ctx.result.steps.append(step_text)
+                elif kind == "wait_for":
+                    truth = self._wait_for(params, ctx)
+                    step_text = f"ожидание: {'дождались' if truth else 'время вышло'}"
+                    ctx.result.steps.append(step_text)
                 elif kind == "switch":
                     wanted = str(params.get("value") or "")
                     cases = switch_cases(params)
@@ -2132,6 +2450,8 @@ class ScenarioEngine:
                     if not var_name:
                         raise ValueError("не задано имя переменной")
                     ctx.variables[var_name] = str(params.get("value") or "")
+                    if params.get("scope") == "forever":
+                        self._set_global(var_name, ctx.variables[var_name])
                     step_text = f"{var_name} = {ctx.variables[var_name]}"
                     ctx.result.steps.append(step_text)
                 elif kind == "action_run_scenario":
@@ -2143,6 +2463,14 @@ class ScenarioEngine:
                 elif kind == "action_stop":
                     ctx.stop = True
                     step_text = "остановлено по команде"
+                    ctx.result.steps.append(step_text)
+                elif kind in _VALUE_ACTIONS:
+                    var_name = str(params.get("name") or "").strip()
+                    if not var_name:
+                        raise ValueError("не задано имя переменной")
+                    value = _VALUE_ACTIONS[kind](params)[:MAX_VALUE_LEN]
+                    ctx.variables[var_name] = value
+                    step_text = f"{var_name}: {value}"
                     ctx.result.steps.append(step_text)
                 elif kind.startswith("action_"):
                     step_text = self._run_action(kind, params)
@@ -2183,7 +2511,7 @@ class ScenarioEngine:
             )
             if step_text:
                 ctx.last_result = step_text.split(": ", 1)[-1]
-            if kind in ("condition", "condition_group"):
+            if kind in BRANCH_KINDS:
                 branch = "true" if truth else "false"
                 next_ids = [
                     edge["to"]
@@ -2204,6 +2532,18 @@ class ScenarioEngine:
                     and (edge.get("port") or "") in ("", "out", "next")
                 ]
             queue.extend(next_ids)
+
+    def _wait_for(self, params: dict[str, Any], ctx: _RunContext) -> bool:
+        rule = {"check": params.get("check"), "value": params.get("value")}
+        limit = max(1.0, min(float(params.get("timeout") or 30), MAX_DELAY_SECONDS))
+        end = time.perf_counter() + limit
+        while True:
+            self._check_run_state(ctx)
+            if _eval_rule_tree(rule, ctx.variables, ctx.last_result):
+                return True
+            if time.perf_counter() >= end:
+                return False
+            self._sleep_checked(0.5, ctx)
 
     def _run_nested(self, target: str) -> RunResult:
         """Находит команду по id или имени и выполняет её (без циклов)."""
@@ -2255,7 +2595,25 @@ class ScenarioEngine:
             handler = self.actions.minimize_windows or _default_minimize_windows
             handler()
             return "окна свёрнуты"
+        if kind == "action_media":
+            key = _MEDIA_KEYS[str(params.get("command") or "play_pause")]
+            handler = self.actions.press_key or _default_press_key
+            for _ in range(max(1, min(int(params.get("times") or 1), 50))):
+                handler(key)
+            return f"медиа: {key}"
+        if kind == "action_screenshot":
+            import pyautogui  # noqa: PLC0415
+
+            target = _sandbox_path(f"screen_{datetime.now():%Y%m%d_%H%M%S}.png")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            pyautogui.screenshot(str(target))
+            return f"снимок: {target.name}"
         text = str(params.get("text") or "")
+        if kind == "action_clipboard_set":
+            import pyperclip  # noqa: PLC0415
+
+            pyperclip.copy(text)
+            return "скопировано в буфер"
         if kind == "action_notify":
             (self.actions.notify or _default_notify)(text)
             return f"уведомление: {text}"

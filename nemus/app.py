@@ -319,7 +319,20 @@ class NemusApp:
 
         # --- Telegram-бот (запускается после показа окна) ---
         self.telegram: Any = None
+        self._tg_watchdog_last = 0.0
+        self._tg_watchdog = QTimer(self.window)
+        self._tg_watchdog.setInterval(5000)
+        self._tg_watchdog.timeout.connect(self._watchdog_telegram)
+        self._tg_retry_timer = QTimer(self.window)
+        self._tg_retry_timer.setSingleShot(True)
+        self._tg_retry_timer.timeout.connect(self._start_telegram)
         self._setup_telegram()
+
+        # --- NemoGuard: GUI следит, что сторож жив, и поднимает его сама
+        self._guard_watchdog_last = 0.0
+        self._guard_watchdog = QTimer(self.window)
+        self._guard_watchdog.setInterval(10000)
+        self._guard_watchdog.timeout.connect(self._watchdog_nemoguard)
 
     def _apply_window_flags(self) -> None:
         """Применяет оконные флаги из конфига (окно поверх других)."""
@@ -344,23 +357,52 @@ class NemusApp:
         except Exception:  # noqa: BLE001
             logger.exception("Telegram: не удалось создать бота")
 
+    def _telegram_can_start(self) -> bool:
+        """Есть ли включённый Telegram с токеном и владельцем."""
+        cfg = self.config.telegram
+        return bool(
+            cfg.enabled
+            and (cfg.token or "").strip()
+            and cfg.allowed_users
+        )
+
+    def _arm_telegram_retry(self, delay_ms: int = 3000) -> None:
+        """Планирует одну повторную попытку запуска Telegram в GUI."""
+        if getattr(self, "_shutdown_done", False):
+            return
+        timer = getattr(self, "_tg_retry_timer", None)
+        if timer is not None and timer.isActive():
+            return
+        if timer is None:
+            timer = QTimer(self.window)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._start_telegram)
+            self._tg_retry_timer = timer
+        timer.start(delay_ms)
+
     def _start_telegram(self) -> None:
         """Поднимает бота в фоне, не задерживая старт окна."""
+        if getattr(self, "_shutdown_done", False):
+            return
+        if not self._telegram_can_start():
+            return
         if self.telegram is None:
             self._setup_telegram()
         bot = self.telegram
+        if bot is not None and bot.starting:
+            # Бот уже поднимается: второй поток дал бы конфликт getUpdates.
+            return
         if bot is not None and not bot.running:
             try:
                 started = bot.start(wait=False)
             except Exception:  # noqa: BLE001
                 logger.exception("Telegram: не удалось запустить бота")
+                self._arm_telegram_retry()
                 return
             # headless-демон может ещё завершаться (он уступает открытому
-            # GUI) — повторим запуск через пару секунд
-            from nemus.core.telegram_bot import state as tg_state
-
-            if not started and "другом процессе" in (tg_state._last_error or ""):
-                QTimer.singleShot(3000, self._start_telegram)
+            # GUI), а поток бота может упасть при старте — повторим запуск.
+            if not started:
+                self._arm_telegram_retry()
 
     def _restart_telegram(self) -> None:
         """Пересоздаёт бота после смены токена/ID в настройках."""
@@ -372,6 +414,62 @@ class NemusApp:
             self.telegram = None
         self._setup_telegram()
         self._start_telegram()
+
+    def _watchdog_telegram(self) -> None:
+        """Проверяет бота в GUI и поднимает его, если поток polling умер."""
+        if getattr(self, "_shutdown_done", False):
+            return
+        if not self._telegram_can_start():
+            return
+        bot = self.telegram
+        if bot is not None and bot.healthy:
+            self._tg_watchdog_last = 0.0
+            return
+        if bot is not None and bot.starting:
+            # Старт занимает несколько секунд (ядро, сеть). Не мешаем: иначе
+            # старый поток остаётся жив и в процессе поднимаются два бота.
+            return
+        now = time.monotonic()
+        if now - self._tg_watchdog_last < 15.0:
+            self._arm_telegram_retry(3000)
+            return
+        self._tg_watchdog_last = now
+        if bot is not None and bot.running:
+            logger.warning(
+                "Telegram в GUI не отвечает (поток или polling остановлен) — "
+                "перезапускаю бота."
+            )
+            self._restart_telegram()
+            return
+        logger.warning("Telegram в GUI не работает — запускаю бота.")
+        self._start_telegram()
+
+    def _watchdog_nemoguard(self) -> None:
+        """Проверяет сторож NemoGuard и поднимает его, если процесс упал."""
+        if getattr(self, "_shutdown_done", False):
+            return
+        try:
+            from nemoguard import client as guard_client
+        except Exception:  # noqa: BLE001
+            return
+        try:
+            if not guard_client.is_configured():
+                return
+            if guard_client.status().get("daemon_pid"):
+                return
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"GUI: состояние NemoGuard недоступно: {exc}")
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_guard_watchdog_last", 0.0) < 15.0:
+            return
+        self._guard_watchdog_last = now
+        logger.warning("NemoGuard: сторож не запущен — поднимаю.")
+        try:
+            if not guard_client.ensure_daemon_running():
+                logger.warning("NemoGuard: не удалось поднять сторожа.")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"NemoGuard: ошибка запуска сторожа: {exc}")
 
     def _start_autopilot(self) -> None:
         """Поднимает watcher-сервис; выключенный режим просто спит."""
@@ -1062,6 +1160,15 @@ class NemusApp:
         game_timer = getattr(self, "_game_timer", None)
         if game_timer is not None:
             game_timer.stop()
+        tg_watchdog = getattr(self, "_tg_watchdog", None)
+        if tg_watchdog is not None:
+            tg_watchdog.stop()
+        tg_retry_timer = getattr(self, "_tg_retry_timer", None)
+        if tg_retry_timer is not None:
+            tg_retry_timer.stop()
+        guard_watchdog = getattr(self, "_guard_watchdog", None)
+        if guard_watchdog is not None:
+            guard_watchdog.stop()
         live_stop = getattr(self, "_live_stop", None)
         if live_stop is not None:
             live_stop.set()
@@ -1096,6 +1203,27 @@ class NemusApp:
             except Exception:  # noqa: BLE001
                 pass
             self.telegram = None
+        # GUI уступает управление headless-демону: без этого после закрытия
+        # окна бот молчит до следующего входа в Windows (у задачи нет триггера
+        # на закрытие GUI, а надзиратель ждёт снятия gui.lock).
+        if self.config.telegram.enabled:
+            try:
+                from nemus import telegram_autostart
+
+                if telegram_autostart.is_enabled():
+                    ok, error = telegram_autostart.start_now()
+                    if ok:
+                        logger.info(
+                            "GUI закрыт — запускаю headless-демона "
+                            "«Немуся Telegram»."
+                        )
+                    else:
+                        logger.warning(
+                            f"Не удалось поднять headless-демона после выхода "
+                            f"из GUI: {error}"
+                        )
+            except Exception:  # noqa: BLE001
+                logger.debug("Не удалось передать управление headless-демону")
         if self.core is not None and self.core.telegram_memory is not None:
             try:
                 self.core.telegram_memory.close()
@@ -1799,6 +1927,9 @@ class NemusApp:
         QTimer.singleShot(200, self._start_emotions)
         # Telegram-бот стартует после окна: сеть не должна задерживать запуск
         QTimer.singleShot(300, self._start_telegram)
+        self._tg_watchdog.start()
+        self._guard_watchdog.start()
+        QTimer.singleShot(0, self._watchdog_nemoguard)
         self._game_timer.start()
         self._start_hotkeys()
         logger.info(f"Немуся v{__version__} запущена.")

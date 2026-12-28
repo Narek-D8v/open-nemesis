@@ -2376,6 +2376,7 @@ class SettingsDialog(QDialog):
             self._skills_refresh()
         elif widget is self._guard_page:
             self._refresh_guard_status()
+            self._guard_refresh_totp_code()
 
     def _load_voices(self) -> None:
         """Запрашивает полный список голосов выбранного движка (фоновый поток)."""
@@ -3000,6 +3001,9 @@ class SettingsDialog(QDialog):
         self.lbl_tg_autostart.setWordWrap(True)
         self.lbl_tg_autostart.setStyleSheet(_HINT)
         dform.addWidget(self.lbl_tg_autostart)
+        self.btn_tg_daemon_start = QPushButton(i18n.tr("tg.daemon_start"))
+        self.btn_tg_daemon_start.clicked.connect(self._on_tg_daemon_start)
+        dform.addWidget(self.btn_tg_daemon_start)
         v.addWidget(daemon)
         #: реальное состояние задачи на момент открытия — чтобы не трогать её,
         #: если пользователь просто открыл настройки и нажал «Сохранить»
@@ -3052,6 +3056,23 @@ class SettingsDialog(QDialog):
             return
         key = "tg.autostart_pending_on" if checked else "tg.autostart_pending_off"
         self.lbl_tg_autostart.setText(i18n.tr(key))
+
+    def _on_tg_daemon_start(self) -> None:
+        """Поднимает задачу NemusTelegram; надзиратель сам переживёт сбой."""
+        if not telegram_autostart.supported():
+            self.lbl_tg_autostart.setText(i18n.tr("tg.autostart_unsupported"))
+            return
+        self.btn_tg_daemon_start.setEnabled(False)
+        try:
+            ok, message = telegram_autostart.start_now()
+        finally:
+            self.btn_tg_daemon_start.setEnabled(True)
+        self.lbl_tg_autostart.setText(
+            i18n.tr(
+                "tg.daemon_start_ok" if ok else "tg.daemon_start_fail",
+                msg=message,
+            )
+        )
 
     def _apply_tg_autostart(self) -> bool:
         """Применяет галочку автозапуска. False — показали ошибку, диалог открыт."""
@@ -3297,6 +3318,34 @@ class SettingsDialog(QDialog):
         self.lbl_guard_action.setStyleSheet(_HINT)
         v.addWidget(self.lbl_guard_action)
 
+        # --- наблюдение за ПК
+        watch_box = QGroupBox(i18n.tr("guard.watch_box"))
+        wv = QVBoxLayout(watch_box)
+        wv.setSpacing(8)
+        watch_hint = QLabel(i18n.tr("guard.watch_hint"))
+        watch_hint.setWordWrap(True)
+        watch_hint.setStyleSheet(_HINT)
+        wv.addWidget(watch_hint)
+        self.lbl_guard_watch = QLabel("")
+        self.lbl_guard_watch.setWordWrap(True)
+        wv.addWidget(self.lbl_guard_watch)
+        self.txt_guard_events = QPlainTextEdit()
+        self.txt_guard_events.setReadOnly(True)
+        self.txt_guard_events.setMaximumBlockCount(200)
+        self.txt_guard_events.setMinimumHeight(120)
+        self.txt_guard_events.setMaximumHeight(180)
+        wv.addWidget(self.txt_guard_events)
+        watch_row = QHBoxLayout()
+        self.btn_guard_watch_refresh = QPushButton(i18n.tr("guard.watch_refresh"))
+        self.btn_guard_watch_baseline = QPushButton(i18n.tr("guard.watch_baseline"))
+        self.btn_guard_watch_trap = QPushButton(i18n.tr("guard.watch_trap_reset"))
+        watch_row.addWidget(self.btn_guard_watch_refresh)
+        watch_row.addWidget(self.btn_guard_watch_baseline)
+        watch_row.addWidget(self.btn_guard_watch_trap)
+        watch_row.addStretch(1)
+        wv.addLayout(watch_row)
+        v.addWidget(watch_box)
+
         note = QLabel(i18n.tr("guard.note"))
         note.setWordWrap(True)
         note.setStyleSheet(_HINT)
@@ -3307,6 +3356,24 @@ class SettingsDialog(QDialog):
         self.btn_guard_show_totp.clicked.connect(self._guard_show_totp)
         self.btn_guard_check.clicked.connect(self._guard_check_code)
         self.btn_guard_lock.clicked.connect(self._guard_lock_now)
+        self.btn_guard_watch_refresh.clicked.connect(self._refresh_guard_watch)
+        self.btn_guard_watch_baseline.clicked.connect(
+            self._guard_update_integrity_baseline
+        )
+        self.btn_guard_watch_trap.clicked.connect(self._guard_reset_honeypot)
+        # следим за сторожем: если он умер, вкладка поднимет его сама
+        self._guard_poll = QTimer(w)
+        self._guard_poll.setInterval(5000)
+        self._guard_poll.timeout.connect(self._refresh_guard_status)
+        self._guard_poll.start()
+        # «Код сейчас» обновляется раз в секунду, чтобы код и остаток
+        # времени менялись сразу на границе 30-секундного шага TOTP
+        self._guard_totp_secret = ""
+        self._guard_totp_show_code = False
+        self._guard_totp_timer = QTimer(w)
+        self._guard_totp_timer.setInterval(1000)
+        self._guard_totp_timer.timeout.connect(self._guard_refresh_totp_code)
+        self._guard_totp_timer.start()
         self._refresh_guard_status()
         return w
 
@@ -3329,8 +3396,21 @@ class SettingsDialog(QDialog):
             if st.get("daemon_pid")
             else i18n.tr("guard.status_daemon_off"),
         ]
-        self.lbl_guard_status.setText(" · ".join(parts))
         configured = bool(st.get("configured"))
+        if configured and not st.get("daemon_pid"):
+            # не дёргаем перезапуск чаще раза в 30 с, если сторож падает сразу
+            now = time.monotonic()
+            if now - getattr(self, "_guard_heal_at", 0.0) >= 30.0:
+                self._guard_heal_at = now
+                try:
+                    guard_client.ensure_daemon_running()
+                    st = guard_client.status()
+                    parts[-1] = i18n.tr(
+                        "guard.status_daemon_on", pid=st.get("daemon_pid")
+                    ) if st.get("daemon_pid") else i18n.tr("guard.status_daemon_off")
+                except Exception:  # noqa: BLE001
+                    pass
+        self.lbl_guard_status.setText(" · ".join(parts))
         try:
             from nemoguard import auth as guard_auth
 
@@ -3342,6 +3422,7 @@ class SettingsDialog(QDialog):
         # на шаге подтверждения пароль ещё не сохранён — поле кода нужно открыть
         self.edit_guard_code.setEnabled(configured or pending)
         self.btn_guard_lock.setEnabled(configured)
+        self._refresh_guard_watch()
 
     def _guard_format_code(self, text: str) -> None:
         """Ставит дефис после третьей цифры: «123456» → «123-456»."""
@@ -3390,6 +3471,7 @@ class SettingsDialog(QDialog):
         if p1 != p2:
             QMessageBox.warning(self, i18n.tr("guard.password_box"), i18n.tr("guard.err_mismatch"))
             return
+        keep_totp = False
         if guard_auth.is_configured():
             ans = QMessageBox.question(
                 self,
@@ -3400,8 +3482,9 @@ class SettingsDialog(QDialog):
             )
             if ans != QMessageBox.StandardButton.Yes:
                 return
+            keep_totp = True
         try:
-            result = guard_auth.prepare_setup(p1)
+            result = guard_auth.prepare_setup(p1, keep_totp=keep_totp)
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(
                 self, i18n.tr("guard.password_box"), i18n.tr("guard.err_set", msg=str(exc))
@@ -3412,19 +3495,42 @@ class SettingsDialog(QDialog):
         self.edit_guard_code.clear()
         self.lbl_guard_recovery.setVisible(False)
         self.lbl_guard_totp_status.setText("")
-        self._guard_fill_totp(result["totp_secret"])
+        self._guard_fill_totp(result["totp_secret"], show_qr=not keep_totp)
         self.btn_guard_set.setText(i18n.tr("guard.confirm_totp"))
-        self.lbl_guard_action.setText(i18n.tr("guard.confirm_step"))
+        self.lbl_guard_action.setText(
+            i18n.tr("guard.confirm_step_keep" if keep_totp else "guard.confirm_step")
+        )
         self._refresh_guard_status()
 
-    def _guard_fill_totp(self, secret: str, now_code: str | None = None) -> None:
+    def _guard_refresh_totp_code(self) -> None:
+        """Пересчитывает «Код сейчас» и остаток шага TOTP."""
+        from nemoguard import totp as guard_totp
+
+        secret = getattr(self, "_guard_totp_secret", "")
+        if not secret or not getattr(self, "_guard_totp_show_code", False):
+            return
+        if not self.lbl_guard_totp.isVisible():
+            return
+        now = time.time()
+        text = i18n.tr("guard.totp_key", secret=guard_totp.pretty_secret(secret))
+        code = guard_totp.code_at(secret, int(now // guard_totp.PERIOD))
+        text += "\n" + i18n.tr("guard.totp_now", code=code)
+        left = max(1, guard_totp.PERIOD - int(now) % guard_totp.PERIOD)
+        text += "  ·  " + i18n.tr("guard.totp_left", seconds=left)
+        self.lbl_guard_totp.setText(text)
+
+    def _guard_fill_totp(
+        self, secret: str, now_code: str | None = None, show_qr: bool = True
+    ) -> None:
         from nemoguard import qr as guard_qr, totp as guard_totp
 
-        text = i18n.tr("guard.totp_key", secret=guard_totp.pretty_secret(secret))
-        if now_code:
-            text += "\n" + i18n.tr("guard.totp_now", code=now_code)
-        self.lbl_guard_totp.setText(text)
+        self._guard_totp_secret = secret
+        self._guard_totp_show_code = bool(secret)
         self.lbl_guard_totp.setVisible(True)
+        self._guard_refresh_totp_code()
+        if not show_qr:
+            self.lbl_guard_qr.setVisible(False)
+            return
         try:
             pix = QPixmap()
             pix.loadFromData(guard_qr.qr_png(guard_totp.provisioning_uri(secret)), "PNG")
@@ -3440,6 +3546,8 @@ class SettingsDialog(QDialog):
 
         secret = guard_auth.totp_secret()
         if not secret:
+            self._guard_totp_secret = ""
+            self._guard_totp_show_code = False
             self.lbl_guard_totp.setText(i18n.tr("guard.totp_missing"))
             self.lbl_guard_totp.setVisible(True)
             self.lbl_guard_qr.setVisible(False)
@@ -3471,6 +3579,187 @@ class SettingsDialog(QDialog):
         _ok, message = guard_client.request_lock(source="gui", reason="кнопка в настройках")
         self.lbl_guard_action.setText(message)
         self._refresh_guard_status()
+
+    def _refresh_guard_watch(self) -> None:
+        """Показывает снимок наблюдения за ПК и последние события аудита."""
+        try:
+            from nemoguard import monitor as guard_monitor
+
+            state = guard_monitor.read_monitor_state()
+            events = guard_monitor.recent_events(80)
+        except Exception as exc:  # noqa: BLE001
+            self.lbl_guard_watch.setText(i18n.tr("guard.status_error", msg=str(exc)))
+            return
+        autostart = state.get("autostart") if isinstance(state.get("autostart"), dict) else {}
+        tasks = state.get("tasks") if isinstance(state.get("tasks"), list) else []
+        drives = state.get("drives") if isinstance(state.get("drives"), dict) else {}
+        lines = [
+            i18n.tr("guard.watch.autostart", count=len(autostart))
+            + "  ·  "
+            + i18n.tr("guard.watch.tasks", count=len(tasks))
+        ]
+        if drives:
+            shown = [
+                f"{drive} ({label})" if label else str(drive)
+                for drive, label in sorted(drives.items())
+            ]
+            lines.append(i18n.tr("guard.watch.drives", drives=", ".join(shown)))
+        else:
+            lines.append(
+                i18n.tr("guard.watch.drives", drives=i18n.tr("guard.watch.drives_none"))
+            )
+        ssid = str(state.get("wifi") or "")
+        dns = state.get("dns") if isinstance(state.get("dns"), list) else []
+        if ssid or dns:
+            lines.append(
+                i18n.tr(
+                    "guard.watch.network",
+                    ssid=ssid or "—",
+                    dns=", ".join(str(x) for x in dns) or "—",
+                )
+            )
+        else:
+            lines.append(i18n.tr("guard.watch.network_none"))
+        access = state.get("access") if isinstance(state.get("access"), dict) else {}
+        if access:
+            items = []
+            for info in access.values():
+                if not isinstance(info, dict):
+                    continue
+                kind = str(info.get("kind") or "")
+                app = str(info.get("app") or "")
+                kind_text = i18n.tr(f"guard.watch.kind_{kind}") if kind else ""
+                items.append(f"{kind_text}: {app}")
+            lines.append(
+                i18n.tr("guard.watch.access", items="; ".join(sorted(items)))
+                if items
+                else i18n.tr("guard.watch.access_none")
+            )
+        else:
+            lines.append(i18n.tr("guard.watch.access_none"))
+        try:
+            from nemoguard import honeypot as guard_honeypot
+            from nemoguard import integrity as guard_integrity
+            from nemoguard import selfdefense as guard_selfdefense
+
+            lines.append(
+                i18n.tr(
+                    "guard.watch.selfdefense_on"
+                    if guard_selfdefense.watchdog_alive()
+                    else "guard.watch.selfdefense_off"
+                )
+            )
+            hp = guard_honeypot.status()
+            if hp.get("triggered"):
+                lines.append(i18n.tr("guard.watch.honeypot_triggered"))
+            elif hp.get("active"):
+                lines.append(
+                    i18n.tr(
+                        "guard.watch.honeypot_ready",
+                        count=int(hp.get("files") or 0),
+                    )
+                )
+            else:
+                lines.append(i18n.tr("guard.watch.honeypot_none"))
+            ist = guard_integrity.status_summary()
+            lines.append(
+                i18n.tr("guard.watch.integrity", count=int(ist.get("count") or 0))
+                if ist.get("baseline")
+                else i18n.tr("guard.watch.integrity_none")
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        self.lbl_guard_watch.setText("\n".join(lines))
+        if not events:
+            self.txt_guard_events.setPlainText(i18n.tr("guard.watch.empty"))
+            return
+        rendered = [self._format_guard_event(entry) for entry in events]
+        self.txt_guard_events.setPlainText("\n".join(rendered))
+        bar = self.txt_guard_events.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    def _guard_update_integrity_baseline(self) -> None:
+        try:
+            from nemoguard import integrity as guard_integrity
+
+            count = guard_integrity.update_baseline()
+        except Exception as exc:  # noqa: BLE001
+            self.lbl_guard_action.setText(
+                i18n.tr("guard.status_error", msg=str(exc))
+            )
+            return
+        self.lbl_guard_action.setText(
+            i18n.tr("guard.watch.baseline_ok", count=count)
+        )
+        self._refresh_guard_status()
+
+    def _guard_reset_honeypot(self) -> None:
+        from nemoguard import honeypot as guard_honeypot
+
+        ans = QMessageBox.question(
+            self,
+            i18n.tr("guard.watch_box"),
+            i18n.tr("guard.watch_trap_confirm"),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            count = guard_honeypot.reset_trap()
+        except Exception as exc:  # noqa: BLE001
+            self.lbl_guard_action.setText(
+                i18n.tr("guard.status_error", msg=str(exc))
+            )
+            return
+        self.lbl_guard_action.setText(
+            i18n.tr("guard.watch.trap_reset_ok", count=count)
+        )
+        self._refresh_guard_status()
+
+    def _format_guard_event(self, entry: dict[str, Any]) -> str:
+        """Одна строка журнала безопасности на языке интерфейса."""
+        from datetime import datetime
+
+        event = str(entry.get("event") or "")
+        ts = str(entry.get("ts") or "")
+        stamp = ts
+        try:
+            dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            if dt.tzinfo is not None:
+                dt = dt.astimezone()
+            stamp = dt.strftime("%d.%m %H:%M:%S")
+        except ValueError:
+            pass
+        fields: dict[str, str] = {}
+        for key, value in entry.items():
+            if key in ("ts", "event"):
+                continue
+            if isinstance(value, list):
+                text = ", ".join(str(x) for x in value) or "—"
+            elif value is None:
+                text = ""
+            else:
+                text = str(value)
+            fields[key] = text
+        if event in ("access_started", "access_stopped"):
+            kind = fields.get("kind", "")
+            fields["kind"] = i18n.tr(f"guard.watch.kind_{kind}") if kind else ""
+        if event == "ransomware_detected":
+            reason = fields.get("reason", "")
+            fields["reason"] = (
+                i18n.tr(f"guard.watch.reason_{reason}") if reason else ""
+            )
+            if not fields.get("suspects") or fields.get("suspects") == "—":
+                fields["suspects"] = i18n.tr("guard.watch.suspects_none")
+        for key in (
+            "name", "source", "drive", "label", "ssid", "previous",
+            "servers", "kind", "app", "check", "error", "count", "file",
+            "suspects", "reason",
+        ):
+            fields.setdefault(key, "")
+        text = i18n.tr(f"guard.watch.ev.{event}", **fields)
+        return f"{stamp}  {text}".strip()
 
     # ------------------------------------------------- обновления/диагностика
     def _set_update_buttons(self, enabled: bool) -> None:
@@ -4143,6 +4432,7 @@ class SettingsDialog(QDialog):
                 self._tg_autostart_initial = enabled
                 self.chk_tg_autostart.setChecked(enabled)
                 self.chk_tg_autostart.setEnabled(True)
+                self.btn_tg_daemon_start.setEnabled(True)
                 if error:
                     self.lbl_tg_autostart.setText(
                         i18n.tr("tg.autostart_fail", msg=error)
@@ -4156,6 +4446,7 @@ class SettingsDialog(QDialog):
             else:
                 self.chk_tg_autostart.setChecked(False)
                 self.chk_tg_autostart.setEnabled(False)
+                self.btn_tg_daemon_start.setEnabled(False)
                 self.lbl_tg_autostart.setText(i18n.tr("tg.autostart_unsupported"))
         finally:
             self._tg_autostart_loading = False

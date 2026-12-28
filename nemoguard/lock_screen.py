@@ -110,7 +110,7 @@ class LockScreen(QWidget):
         box.addSpacing(10)
 
         hint = QLabel(
-            "Введи пароль Немуси и 6-значный код из Google Authenticator. "
+            "Введи пароль Немуси или 6-значный код из Google Authenticator. "
             "Код восстановления из поля пароля тоже подойдёт.",
             card,
         )
@@ -277,7 +277,8 @@ class LockScreen(QWidget):
         code = self.code_input.text()
         if not password and not code:
             return
-        method = auth.check_unlock(password, code)
+        details = auth.check_unlock_details(password, code)
+        method = str(details["method"])
         self.input.clear()
         self.code_input.clear()
         if method:
@@ -288,7 +289,13 @@ class LockScreen(QWidget):
             self._on_unlock(method)
             return
         self._attempts += 1
-        store.audit("unlock_failed", attempt=self._attempts)
+        store.audit(
+            "unlock_failed",
+            attempt=self._attempts,
+            password_ok=bool(details["password_ok"]),
+            totp_ok=bool(details["totp_ok"]),
+            recovery_ok=bool(details["recovery_ok"]),
+        )
         if self._attempts >= MAX_ATTEMPTS:
             delay = min(BASE_DELAY * (2 ** (self._attempts - MAX_ATTEMPTS)), MAX_DELAY)
             self._backoff_until = time.monotonic() + delay
@@ -299,9 +306,7 @@ class LockScreen(QWidget):
             self._backoff_timer.start()
         else:
             left = MAX_ATTEMPTS - self._attempts
-            self.error.setText(
-                f"Неверный пароль или код Google Authenticator. Осталось попыток: {left}."
-            )
+            self.error.setText(auth.unlock_error_text(details, left))
             self.input.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _update_backoff_text(self) -> None:
@@ -322,6 +327,23 @@ class LockScreen(QWidget):
         self._top_timer.stop()
         self._backoff_timer.stop()
         self.hide()
+
+    def unlock_remote(self, method: str = "remote") -> bool:
+        """Снимает замок по подписанной заявке (Telegram/CLI)."""
+        if not self._locked:
+            return False
+        self._attempts = 0
+        self._unlocking = False
+        self._backoff_until = 0.0
+        self.error.setText("")
+        self.input.clear()
+        self.code_input.clear()
+        self.input.setEnabled(True)
+        self.code_input.setEnabled(True)
+        self.button.setEnabled(True)
+        self._hide_after_unlock()
+        self._on_unlock(method)
+        return True
 
     # ------------------------------------------------ защита от закрытия
     def closeEvent(self, event) -> None:  # noqa: N802

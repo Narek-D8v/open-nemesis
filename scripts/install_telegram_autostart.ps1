@@ -3,7 +3,8 @@
 # Удаление: ... -Uninstall
 #
 # Задача работает от текущего пользователя и не требует прав администратора.
-# Бот поднимается без консольного окна (pythonw) и перезапускается при падении.
+# Бот поднимается без консольного окна (pythonw) под надзирателем, который
+# поднимает его после сбоя и возвращает после закрытия GUI.
 
 param(
     [switch]$Uninstall
@@ -16,9 +17,10 @@ $StartupDir = [Environment]::GetFolderPath("Startup")
 $ShortcutPath = Join-Path $StartupDir $ShortcutName
 
 if ($Uninstall) {
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $ShortcutPath -Force -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
-    Write-Host "Автозапуск '$TaskName' удалён (задача и ярлык)."
+    Write-Host "Автозапуск '$TaskName' удалён (задача, демон и ярлык)."
     exit 0
 }
 
@@ -32,13 +34,21 @@ if (-not (Test-Path $Launcher)) {
     throw "Не найден $Launcher. Обнови папку scripts из репозитория."
 }
 
+# --supervise держит одного долгоживущего надзирателя: он перезапускает
+# бота после сбоя и возвращает его, когда закрывается GUI.
 $Action = New-ScheduledTaskAction `
     -Execute $Pythonw `
-    -Argument "-m nemus --telegram" `
+    -Argument "-m nemus --telegram --supervise" `
     -WorkingDirectory $Root
 
-# Триггера нет: задачу запускает ярлык из автозагрузки. Так она видна
-# в списке автозагрузки Windows, а Планировщик перезапускает её при падении.
+# Запуск при входе + страховка каждые 5 минут: Планировщик не перезапускает
+# задачу, если процесс убили извне (0x40010004) или он завершился с кодом 0,
+# уступив GUI. IgnoreNew не даёт поднять второй экземпляр.
+$AtLogon = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$Every5Min = New-ScheduledTaskTrigger `
+    -Once -At (Get-Date).AddSeconds(-10) `
+    -RepetitionInterval (New-TimeSpan -Minutes 5) `
+    -RepetitionDuration (New-TimeSpan -Days 3650)
 $Settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries `
@@ -51,8 +61,9 @@ $Settings = New-ScheduledTaskSettingsSet `
 Register-ScheduledTask `
     -TaskName $TaskName `
     -Action $Action `
+    -Trigger @($AtLogon, $Every5Min) `
     -Settings $Settings `
-    -Description "Немуся: Telegram-бот без GUI (python -m nemus --telegram)" `
+    -Description "Немуся: Telegram-бот без GUI (python -m nemus --telegram --supervise)" `
     -Force | Out-Null
 
 # Ярлык в Startup: именно его показывает «Автозагрузка» Windows.

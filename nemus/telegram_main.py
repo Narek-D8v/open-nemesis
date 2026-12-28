@@ -55,6 +55,10 @@ RECOVER_EVERY = 15.0
 PING_EVERY = 60.0
 #: как часто напоминать в логе о продолжающемся простое
 NOTICE_EVERY = 30.0
+#: код выхода «уступаю управление открытому GUI» (не ошибка, но и не «всё готово»)
+EXIT_YIELD_TO_GUI = 3
+#: паузы надзирателя между перезапусками упавшего демона
+SUPERVISE_DELAYS = (2.0, 5.0, 10.0, 30.0, 60.0)
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -87,6 +91,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--no-avatar",
         action="store_true",
         help="не показывать окно аватара в headless-режиме",
+    )
+    parser.add_argument(
+        "--supervise",
+        action="store_true",
+        help="держать демона живым: поднимать заново после сбоя и закрытия GUI",
     )
     return parser.parse_args(argv)
 
@@ -307,15 +316,15 @@ def main(argv: list[str] | None = None) -> int:
     gui_pid = gui_running()
     if gui_pid:
         logger.info(
-            f"Открыт GUI (pid {gui_pid}) — headless-бот не запускается."
+            f"Открыт GUI (pid {gui_pid}) — headless-бот уступает управление."
         )
-        return 0
+        return EXIT_YIELD_TO_GUI
     other = headless_running()
     if other and other != os.getpid():
         logger.info(
             f"Headless-бот уже работает (pid {other}) — второй не нужен."
         )
-        return 0
+        return EXIT_YIELD_TO_GUI
 
     logger.info("Запуск Telegram-бота без GUI…")
     core: Core | None = None
@@ -324,6 +333,7 @@ def main(argv: list[str] | None = None) -> int:
     avatar_on = False
     avatar_last_state = "idle"
     stop = threading.Event()
+    yielded_to_gui = {"value": False}
 
     def _avatar_send(state: str) -> None:
         """Пишет состояние персонажа в общий файл — его читает окно аватара."""
@@ -377,6 +387,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"Открыт GUI (pid {pid}) — headless уступает управление "
                 "и завершается, чтобы не дублировать игровой модуль."
             )
+            yielded_to_gui["value"] = True
             stop.set()
             return
 
@@ -441,7 +452,7 @@ def main(argv: list[str] | None = None) -> int:
                 scenario_engine.start()
         if not _start_bot_with_retry(bot, stop):
             if stop.is_set():
-                return 0
+                return EXIT_YIELD_TO_GUI if yielded_to_gui["value"] else 0
             logger.error("Telegram-бот не запустился — смотри лог выше.")
             return 1
         if core.reminder is not None:
@@ -916,7 +927,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"Telegram: недоступен {down_for:.0f} с — перезапуск через "
                     f"{RESTART_AFTER - down_for:.0f} с."
                 )
-        return 0
+        return EXIT_YIELD_TO_GUI if yielded_to_gui["value"] else 0
     except KeyboardInterrupt:
         return 0
     except Exception:  # noqa: BLE001
@@ -984,5 +995,62 @@ def main(argv: list[str] | None = None) -> int:
         logger.info("Headless-бот остановлен.")
 
 
+def supervise(argv: list[str] | None = None, stop: threading.Event | None = None) -> int:
+    """Держит headless-демона живым внутри одной задачи Планировщика.
+
+    ``RestartOnFailure`` не спасает, если процесс убили извне (код
+    0x40010004) или он штатно уступил открытому GUI: задача остаётся в
+    ``Ready`` до следующего входа в Windows. Надзиратель перезапускает
+    :func:`main` при падении, а пока открыт GUI — ждёт его закрытия и
+    поднимает демона обратно, без ручного запуска.
+    """
+    args = _parse_args(argv)
+    if args.check or args.health:
+        return main(argv)
+    own_stop = stop is None
+    stop = stop if stop is not None else threading.Event()
+    if own_stop:
+        _install_signals(stop)
+    attempt = 0
+    while not stop.is_set():
+        other = headless_running()
+        if other and other != os.getpid():
+            logger.info(
+                f"Надзиратель: headless уже работает (pid {other}) — жду."
+            )
+            if stop.wait(10.0):
+                return 0
+            continue
+        started = time.monotonic()
+        try:
+            code = main(argv)
+        except KeyboardInterrupt:
+            return 0
+        except Exception:  # noqa: BLE001
+            logger.exception("Надзиратель: headless-бот упал")
+            code = 1
+        if code == 2 or stop.is_set():
+            return code
+        if code == EXIT_YIELD_TO_GUI or gui_running():
+            attempt = 0
+            logger.info(
+                "Надзиратель: GUI открыт — жду закрытия, затем подниму демона."
+            )
+            while gui_running() and not stop.wait(5.0):
+                pass
+            if stop.is_set():
+                return 0
+            continue
+        attempt = 0 if time.monotonic() - started >= 60.0 else attempt + 1
+        delay = SUPERVISE_DELAYS[min(attempt, len(SUPERVISE_DELAYS)) - 1]
+        logger.warning(
+            f"Надзиратель: демон завершился (код {code}) — "
+            f"поднимаю заново через {int(delay)} с."
+        )
+        if stop.wait(delay):
+            return 0
+    return 0
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(supervise() if "--supervise" in sys.argv else main())

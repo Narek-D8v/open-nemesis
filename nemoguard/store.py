@@ -176,17 +176,104 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
-def daemon_pid() -> int:
-    data = read_json(data_dir() / PID_FILE, {})
+def process_creation_time(pid: int) -> float | None:
+    """Время создания процесса в секундах Unix или None (не Windows)."""
+    if pid <= 0:
+        return None
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        class _FileTime(ctypes.Structure):
+            _fields_ = [
+                ("dwLowDateTime", wintypes.DWORD),
+                ("dwHighDateTime", wintypes.DWORD),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.GetProcessTimes.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_FileTime),
+            ctypes.POINTER(_FileTime),
+            ctypes.POINTER(_FileTime),
+            ctypes.POINTER(_FileTime),
+        ]
+        k32.GetProcessTimes.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, int(pid))
+        if not handle:
+            return None
+        try:
+            creation = _FileTime()
+            exit_time = _FileTime()
+            kernel = _FileTime()
+            user = _FileTime()
+            ok = k32.GetProcessTimes(
+                handle,
+                ctypes.byref(creation),
+                ctypes.byref(exit_time),
+                ctypes.byref(kernel),
+                ctypes.byref(user),
+            )
+            if not ok:
+                return None
+            value = (int(creation.dwHighDateTime) << 32) | int(creation.dwLowDateTime)
+            # FILETIME: 100 нс с 1601 года
+            return value / 10_000_000 - 11644473600.0
+        finally:
+            k32.CloseHandle(handle)
+    return None
+
+
+def pid_from_file(path: Path) -> int:
+    """PID из файла, если процесс жив и это тот же самый процесс.
+
+    После перезагрузки Windows старый PID может достаться другому процессу.
+    Поэтому сверяем время создания процесса с записанным при запуске.
+    """
+    data = read_json(path, {})
     try:
         pid = int(data.get("pid", 0)) if isinstance(data, dict) else 0
     except (TypeError, ValueError):
         pid = 0
-    return pid if pid_alive(pid) else 0
+    if pid <= 0 or not pid_alive(pid):
+        return 0
+    if isinstance(data, dict) and data.get("created") is not None:
+        try:
+            recorded = float(data["created"])
+        except (TypeError, ValueError):
+            recorded = None
+        actual = process_creation_time(pid)
+        if recorded is not None and actual is not None and abs(actual - recorded) > 2.0:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return 0
+    return pid
+
+
+def write_pid_file(path: Path, pid: int | None = None) -> None:
+    target = os.getpid() if pid is None else int(pid)
+    atomic_write_json(
+        path,
+        {
+            "pid": target,
+            "ts": time.time(),
+            "created": process_creation_time(target),
+        },
+    )
+
+
+def daemon_pid() -> int:
+    return pid_from_file(data_dir() / PID_FILE)
 
 
 def write_daemon_pid() -> None:
-    atomic_write_json(data_dir() / PID_FILE, {"pid": os.getpid(), "ts": time.time()})
+    write_pid_file(data_dir() / PID_FILE)
 
 
 def clear_daemon_pid() -> None:
